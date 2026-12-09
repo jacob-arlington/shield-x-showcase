@@ -1,0 +1,58 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:siteguard",
+    "component": {
+        "type": "plugin",
+        "slug": "siteguard"
+    },
+    "type": "full",
+    "sequence": 7,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-6A65663C058F6AFE",
+            "revision": 1,
+            "title": "SiteGuard logout redirect stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-61982"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "siteguard",
+                "affected_versions": "<=1.8.6",
+                "fixed_in": "1.8.7"
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?=[\\s\\S]{0,8192}(?:^|&)action=logout(?:&|$))(?=[\\s\\S]{0,8192}(?:^|&)redirect_to=[^&]{0,4096}(?:(?:%22|%27|\"|')(?:[^&]{0,512})(?:onerror|onload)(?:%3D|=)|(?:<|%3C)(?:script|svg|img|iframe)\\b|javascript(?:%3A|:)))[\\s\\S]+~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/siteguard/siteguard-wp-plugin-186-unauthenticated-stored-cross-site-scripting",
+                    "https://plugins.trac.wordpress.org/browser/siteguard/tags/1.8.6/classes/siteguard-rename-login.php",
+                    "https://plugins.trac.wordpress.org/browser/siteguard/tags/1.8.7/classes/siteguard-rename-login.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "d2edee27c79c012d22e8b1fbab3a7e987c94fac4ab4e7955fa34261b062e7552"
+        }
+    ],
+    "revocations": [],
+    "signature": "JPuM1PvFcUQI9uj3pzKQhcEmLPaWHsW/TjjY42TXcrBJPV2iur71lccQSh6//C6Q2Y7y/l7Aesav0lzCer08jilcp93uL8d3LBTAnCMU1DRXONfmNA6b7E8CBk3wunNYmpKIb9ezArs/YqGm14EAFBcHuwgds+1sQlieBVdsJPy1EcA++7qUu1VM8BiYd9pvdsjN83x6i4+j6cJzIDU1es9mwK6VFb1/SKO4SFQEXyjZLbW67gcQuq7lxk5a3fAAm6AE04ICf4uRxzPN/MniaIxHz1X4Qm089252V9aJ92M5fB0/4YQydUokdmlG3d/6PDno1igB8072CPX0/IAEx1AtT9NHWTNhfZJvHduhjirNP/TIIO8K1uKkHR9CBfS0JroUIjzyG3otU1OxarnxKVvsdK3sr/2dBTIr1xJZayg7uHWE6nOCj8ewsbognco7ojA0YSuVSS7BR63qNXHDMlwaDULDCaUTd4vxP58E2TkyXcYzeXQNLK/EJRPkaAv0"
+}

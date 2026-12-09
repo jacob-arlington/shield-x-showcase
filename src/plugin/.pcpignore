@@ -1,0 +1,3 @@
+# Local Core scans only. The WordPress.org package omits both directories.
+.claude/
+addons/

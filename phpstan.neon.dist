@@ -1,0 +1,42 @@
+includes:
+    - vendor/szepeviktor/phpstan-wordpress/extension.neon
+
+parameters:
+    level: 0
+    phpVersion: 70400
+    paths:
+        - src/plugin
+    scanFiles:
+        - vendor/php-stubs/wp-cli-stubs/wp-cli-stubs.php
+        - tools/phpstan-shieldx-constants.php
+        - src/plugin/addons/shieldx-recovery/templates/bin/isolated-restore-engine.php.tpl
+        - src/plugin/addons/shieldx-recovery/templates/bin/targeted-quarantine.php.tpl
+    excludePaths:
+        analyse:
+            - src/plugin/addons/shieldx-recovery/templates/*
+    tmpDir: .tmp/phpstan
+    parallel:
+        maximumNumberOfProcesses: 4
+    reportUnmatchedIgnoredErrors: false
+    dynamicConstantNames:
+        - SHIELDX_VERSION
+        - SHIELDX_PLUGIN_FILE
+        - SHIELDX_PLUGIN_DIR
+        - SHIELDX_PLUGIN_URL
+        - SHIELDX_PLUGINS_DIR
+        - SHIELDX_CONTENT_DIR
+        - SHIELDX_PLUGIN_BASENAME
+        - SHIELDX_TEXT_DOMAIN
+        - SHIELDX_MANAGE_CAPABILITY
+        - SHIELDX_ADDON_API_VERSION
+        - SHIELDX_NOTIFICATIONS_VERSION
+        - SHIELDX_NOTIFICATIONS_DIR
+        - SHIELDX_PULSE_VERSION
+        - SHIELDX_PULSE_DIR
+        - SHIELDX_RECOVERY_VERSION
+        - SHIELDX_RECOVERY_DIR
+        - SHIELDX_SCHEDULER_VERSION
+        - SHIELDX_SCHEDULER_DIR
+        - SHIELDX_UPDATES_VERSION
+        - SHIELDX_UPDATES_DIR
+        - SHIELDX_UPDATES_FEED_URL

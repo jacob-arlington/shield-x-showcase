@@ -1,0 +1,341 @@
+{
+  "schema": "shieldx.virtual-patch-fixtures.v1",
+  "fixtures": [
+    {
+      "name": "Contact Form 7 executable upload filename",
+      "context": "malicious",
+      "request": {
+        "method": "POST",
+        "path": "/wp-json/contact-form-7/v1/contact-forms/77/feedback",
+        "surfaces": {
+          "body": "Content-Disposition: form-data; name=\"attachment\"; filename=\"invoice.php\""
+        }
+      },
+      "expected_matches": ["SX-VP-3CE99B9DB02115F6"]
+    },
+    {
+      "name": "LiteSpeed callback CSS script URL",
+      "context": "malicious",
+      "request": {
+        "method": "POST",
+        "path": "/wp-json/litespeed/v1/notify_ccss",
+        "surfaces": {
+          "body": "css=.hero%7Bbackground:url(javascript:alert(1))%7D"
+        }
+      },
+      "expected_matches": ["SX-VP-CB6D70CE1F1706D8"]
+    },
+    {
+      "name": "Jetpack contact form reflected script payload",
+      "context": "malicious",
+      "request": {
+        "method": "GET",
+        "path": "/wp-content/plugins/jetpack/modules/contact-form/grunion-form-view.php",
+        "surfaces": {
+          "query": "post_id=%3Cscript%3Ealert%281%29%3C%2Fscript%3E"
+        }
+      },
+      "expected_matches": ["SX-VP-4C59454674131FB6"]
+    },
+    {
+      "name": "WPCode XML-RPC snippet creation",
+      "context": "malicious",
+      "request": {
+        "method": "POST",
+        "path": "/xmlrpc.php",
+        "surfaces": {
+          "body": "<?xml version=\"1.0\"?><methodCall><methodName>wp.newPost</methodName><params><struct><member><name>post_type</name><value><string>wpcode</string></value></member></struct></params></methodCall>"
+        }
+      },
+      "expected_matches": ["SX-VP-BC3DB305A6B970BD"]
+    },
+    {
+      "name": "W3 Total Cache comment-author lazy-load XSS payload",
+      "context": "malicious",
+      "request": {
+        "method": "POST",
+        "path": "/wp-comments-post.php",
+        "surfaces": {
+          "body": "comment_post_ID=1&author=attacker%22+src%3Dx+onerror%3Dalert%281%29&email=a%40example.test&comment=Hello"
+        }
+      },
+      "expected_matches": ["SX-VP-27B6FFF4087740F1"]
+    },
+    {
+      "name": "Fluent Forms notification smartcode XSS payload",
+      "context": "malicious",
+      "request": {
+        "method": "POST",
+        "path": "/wp-admin/admin-ajax.php",
+        "surfaces": {
+          "body": "action=fluentform_submit&form_id=10&account_password=%3Csvg+onload%3Dalert%281%29%3E"
+        }
+      },
+      "expected_matches": ["SX-VP-D504356649D71FB1"]
+    },
+    {
+      "name": "SiteGuard logout redirect XSS payload",
+      "context": "malicious",
+      "request": {
+        "method": "GET",
+        "path": "/my-secret-login/",
+        "surfaces": {
+          "query": "action=logout&redirect_to=%22+onload%3Dalert%281%29+x%3D%22"
+        }
+      },
+      "expected_matches": ["SX-VP-6A65663C058F6AFE"]
+    },
+    {
+      "name": "WP Statistics UTM source stored XSS payload",
+      "context": "malicious",
+      "request": {
+        "method": "GET",
+        "path": "/landing-page/",
+        "surfaces": {
+          "query": "utm_source=%3Csvg%20onload%3Dalert%281%29%3E&utm_medium=referral"
+        }
+      },
+      "expected_matches": ["SX-VP-240F01AC56B6AD16"]
+    },
+    {
+      "name": "W3 Total Cache minify source path traversal",
+      "context": "malicious",
+      "request": {
+        "method": "GET",
+        "path": "/wp-content/cache/minify/manual.js",
+        "surfaces": {
+          "query": "f_array%5B%5D=..%2F..%2Fwp-config.php"
+        }
+      },
+      "expected_matches": ["SX-VP-FC279D1118429984"]
+    },
+    {
+      "name": "Benign Elementor update",
+      "context": "benign",
+      "request": {
+        "method": "PATCH",
+        "path": "/wp-json/wp/v2/pages/123",
+        "surfaces": {
+          "body": "_elementor_data=%5B%7B%22elType%22%3A%22section%22%7D%5D"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Benign image upload",
+      "context": "benign",
+      "request": {
+        "method": "POST",
+        "path": "/wp-json/contact-form-7/v1/contact-forms/77/feedback",
+        "surfaces": {
+          "body": "Content-Disposition: form-data; name=\"attachment\"; filename=\"receipt.jpg\""
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Benign LiteSpeed CSS callback",
+      "context": "benign",
+      "request": {
+        "method": "POST",
+        "path": "/wp-json/litespeed/v1/notify_ucss",
+        "surfaces": {
+          "body": "css=.hero%7Bbackground:url(%2Fimages%2Fhero.webp)%7D"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Normal comment author containing technical text",
+      "context": "benign",
+      "request": {
+        "method": "POST",
+        "path": "/wp-comments-post.php",
+        "surfaces": {
+          "body": "comment_post_ID=1&author=src%3Dmanual+reference&email=reader%40example.test&comment=Helpful+article"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Normal Fluent Forms password field",
+      "context": "benign",
+      "request": {
+        "method": "POST",
+        "path": "/wp-admin/admin-ajax.php",
+        "surfaces": {
+          "body": "action=fluentform_submit&form_id=10&account_password=correct-horse-battery-staple"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Fluent Forms code example outside risky smartcodes",
+      "context": "benign",
+      "request": {
+        "method": "POST",
+        "path": "/wp-admin/admin-ajax.php",
+        "surfaces": {
+          "body": "action=fluentform_submit&form_id=10&code_sample=%3Cscript%3Eexample%3C%2Fscript%3E"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Normal SiteGuard logout redirect",
+      "context": "benign",
+      "request": {
+        "method": "GET",
+        "path": "/my-secret-login/",
+        "surfaces": {
+          "query": "action=logout&redirect_to=https%3A%2F%2Fexample.test%2F"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Unrelated SiteGuard action with hostile redirect text",
+      "context": "benign",
+      "request": {
+        "method": "GET",
+        "path": "/my-secret-login/",
+        "surfaces": {
+          "query": "action=login&redirect_to=%22+onload%3Dalert%281%29+x%3D%22"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Normal WP Statistics campaign source",
+      "context": "benign",
+      "request": {
+        "method": "GET",
+        "path": "/landing-page/",
+        "surfaces": {
+          "query": "utm_source=google&utm_medium=organic&utm_campaign=spring"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "WP Statistics source containing harmless JavaScript word",
+      "context": "benign",
+      "request": {
+        "method": "GET",
+        "path": "/docs/",
+        "surfaces": {
+          "query": "utm_source=javascript-framework&utm_medium=docs"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Normal W3 Total Cache manual minify source",
+      "context": "benign",
+      "request": {
+        "method": "GET",
+        "path": "/wp-content/cache/minify/manual.js",
+        "surfaces": {
+          "query": "f_array%5B%5D=wp-content%2Fthemes%2Fstorefront%2Fstyle.css"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Unrelated traversal-looking query parameter",
+      "context": "benign",
+      "request": {
+        "method": "GET",
+        "path": "/docs/",
+        "surfaces": {
+          "query": "example=..%2Fwp-config.php"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Normal WordPress admin heartbeat",
+      "context": "admin",
+      "request": {
+        "method": "POST",
+        "path": "/wp-admin/admin-ajax.php",
+        "surfaces": {
+          "body": "action=heartbeat&screen_id=dashboard"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "WordPress login",
+      "context": "login",
+      "request": {
+        "method": "POST",
+        "path": "/wp-login.php",
+        "surfaces": {
+          "body": "log=administrator&pwd=not-a-real-password"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Ordinary REST post read",
+      "context": "rest",
+      "request": {
+        "method": "GET",
+        "path": "/wp-json/wp/v2/posts/123",
+        "surfaces": {
+          "query": "context=view"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "Unrelated public AJAX request",
+      "context": "ajax",
+      "request": {
+        "method": "POST",
+        "path": "/wp-admin/admin-ajax.php",
+        "surfaces": {
+          "body": "action=load_more_posts&page=2"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "WordPress cron request",
+      "context": "cron",
+      "request": {
+        "method": "POST",
+        "path": "/wp-cron.php",
+        "surfaces": {
+          "query": "doing_wp_cron=1723593600.123"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "WooCommerce checkout",
+      "context": "checkout",
+      "request": {
+        "method": "POST",
+        "path": "/checkout/",
+        "surfaces": {
+          "body": "billing_email=buyer%40example.com&payment_method=cod"
+        }
+      },
+      "expected_matches": []
+    },
+    {
+      "name": "SHIELD-X emergency recovery",
+      "context": "recovery",
+      "request": {
+        "method": "GET",
+        "path": "/index.php",
+        "surfaces": {
+          "query": "shieldx_recovery=1"
+        }
+      },
+      "expected_matches": []
+    }
+  ]
+}

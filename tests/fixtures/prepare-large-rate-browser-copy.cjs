@@ -1,0 +1,16 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const root = path.resolve(__dirname, '../..');
+const artifacts = path.join(root, 'artifacts/targeted-backups-cas-test');
+const name = 'browser-large-rate-' + crypto.randomBytes(8).toString('hex');
+const destination = path.join(artifacts, name);
+fs.cpSync(path.join(root, 'src/plugin'), destination, { recursive: true, errorOnExist: true, force: false });
+const gate = path.join(destination, 'includes/Maintenance/ExperimentalGuardedRateReadiness.php');
+const source = fs.readFileSync(gate, 'utf8');
+if ((source.match(/return false;/g) || []).length !== 1) throw new Error('Unexpected staging readiness source.');
+fs.writeFileSync(gate, source.replace('return false;', 'return true; // Disposable benchmark fixture only.'));
+const override = path.join(artifacts, name + '.override.yml');
+fs.writeFileSync(override, 'services:\n  wordpress:\n    volumes:\n      - ./' + name + ':/var/www/html/wp-content/plugins/xerotact-shield-x-security:ro\n      - ../../tests/fixtures/browser-targeted-local-flags.php:/var/www/html/wp-content/mu-plugins/shieldx-benchmark-fixture.php:ro\n');
+process.stdout.write(JSON.stringify({ name, override }) + '\n');

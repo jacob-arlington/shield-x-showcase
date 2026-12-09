@@ -1,0 +1,1817 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Scanner;
+
+defined('ABSPATH') || exit;
+
+// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir,WordPress.WP.AlternativeFunctions.rename_rename,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.I18n.NonSingularStringLiteralText -- Malware remediation needs controlled quarantine/restore filesystem moves under SHIELD-X storage after admin approval.
+
+use ShieldX\Maintenance\FileShadowCopyManager;
+use ShieldX\Maintenance\BackupStorageManager;
+use ShieldX\Maintenance\ConfigCleanupBackup;
+use ShieldX\Maintenance\QuarantineBackup;
+use ShieldX\Maintenance\RemoteSettingsSave;
+use ShieldX\Maintenance\ReviewedFileBackup;
+use ShieldX\Maintenance\RestorePointManager;
+use ShieldX\Maintenance\RestorePointSettings;
+use ShieldX\Maintenance\ScannerTrustBackup;
+use ShieldX\Maintenance\ScopedLocalFile;
+use ShieldX\Maintenance\ShadowIndexBusy;
+use ShieldX\Maintenance\SetupScopeRestore;
+use ShieldX\Maintenance\WordPressRewriteRepair;
+use ShieldX\Storage\FileStorage;
+use ShieldX\Storage\FilesystemAdapter;
+use ShieldX\Support\WordPressPaths;
+
+final class ScannerRemediation
+{
+    private const CONTENT_STREAM_THRESHOLD = 131072;
+
+    // Quarantining these files can take WordPress offline. The admin UI offers
+    // review, compare, repair, or manual cleanup actions for them instead.
+    /** @var array<int,string> */
+    private const PROTECTED_QUARANTINE_PATHS = [
+        '.htaccess',
+        '.user.ini',
+        'index.php',
+        '.env',
+        'php.ini',
+        'user.ini',
+        'web.config',
+        'wp-activate.php',
+        'wp-blog-header.php',
+        'wp-comments-post.php',
+        'wp-config-docker.php',
+        'wp-config.php',
+        'wp-cron.php',
+        'wp-links-opml.php',
+        'wp-load.php',
+        'wp-login.php',
+        'wp-mail.php',
+        'wp-settings.php',
+        'wp-signup.php',
+        'wp-trackback.php',
+        'xmlrpc.php',
+    ];
+
+    /** @var array<int,string> */
+    private const PROTECTED_QUARANTINE_PREFIXES = [
+        'wp-admin/',
+        'wp-content/mu-plugins/',
+        'wp-content/plugins/xerotact-shield-x-extensions/',
+        'wp-content/plugins/xerotact-shield-x-security/',
+        'wp-includes/',
+    ];
+
+    // Drop-ins are single-file bootstrap integrations. Treat them like critical
+    // WordPress files even though they live under wp-content.
+    /** @var array<int,string> */
+    private const PROTECTED_QUARANTINE_DROP_INS = [
+        'wp-content/advanced-cache.php',
+        'wp-content/blog-deleted.php',
+        'wp-content/blog-inactive.php',
+        'wp-content/blog-suspended.php',
+        'wp-content/db-error.php',
+        'wp-content/db.php',
+        'wp-content/fatal-error-handler.php',
+        'wp-content/install.php',
+        'wp-content/maintenance.php',
+        'wp-content/object-cache.php',
+        'wp-content/sunrise.php',
+    ];
+
+    /** @var ScanRepository */
+    private $repository;
+
+    /** @var FileStorage */
+    private $storage;
+
+    /** @var string */
+    private $rootDir;
+
+    /** @var FilesystemAdapter */
+    private $filesystem;
+
+    /** @var FileShadowCopyManager|null */
+    private $shadowCopyManager;
+    private $wordpressTrust = false;
+
+    public function __construct(ScanRepository $repository, FileStorage $storage, string $rootDir, ?FilesystemAdapter $filesystem = null)
+    {
+        $this->repository = $repository;
+        $this->storage = $storage;
+        $this->rootDir = rtrim($rootDir, '/\\');
+        $this->filesystem = $filesystem ?: FilesystemAdapter::fromWordPress();
+        $this->shadowCopyManager = new FileShadowCopyManager($storage, $this->rootDir);
+    }
+
+    public static function fromWordPress(): self
+    {
+        $root = WordPressPaths::root();
+        if ($root === '' || !is_dir($root) || !is_readable($root)) {
+            throw new \RuntimeException('WordPress root directory is unavailable for scanner remediation.');
+        }
+
+        $service = new self(
+            ScanRepository::fromWordPress(),
+            FileStorage::fromWordPress(),
+            $root
+        );
+        $service->wordpressTrust = true;
+        return $service;
+    }
+
+    public static function isProtectedQuarantinePath(string $path): bool
+    {
+        $path = ScanRuleEngine::normalizePath($path);
+        if ($path === '' || strpos($path, 'db:') === 0) {
+            return false;
+        }
+
+        $path = strtolower($path);
+        if (in_array($path, self::PROTECTED_QUARANTINE_PATHS, true) || in_array($path, self::PROTECTED_QUARANTINE_DROP_INS, true)) {
+            return true;
+        }
+
+        foreach (self::PROTECTED_QUARANTINE_PREFIXES as $prefix) {
+            if (strpos($path, $prefix) === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static function isProtectedShadowPath(string $path): bool
+    {
+        $path = ScanRuleEngine::normalizePath($path);
+        if ($path === '' || strpos($path, 'db:') === 0) {
+            return false;
+        }
+
+        return in_array(strtolower($path), [
+            '.env',
+            'wp-config-docker.php',
+            'wp-config-sample.php',
+            'wp-config.php',
+        ], true);
+    }
+
+    public function useShadowCopyManager(FileShadowCopyManager $manager): void
+    {
+        $this->shadowCopyManager = $manager;
+    }
+
+    public function hasExistingFile(string $path): bool
+    {
+        return $this->existingFilePath($path) !== '';
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function quarantine(string $threatId, int $userId = 0, string $nonceAction = 'shieldx_quarantine_scan_issue', string $nonce = '', string $expectedHash = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError);
+        }
+        if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
+            return $this->result(false, $this->text('Quarantine requires a targeted file and scanner-metadata workflow that is not yet available.'));
+        }
+
+        $issue = $this->repository->issueByThreatId($threatId);
+        if (!$issue) {
+            return $this->result(false, $this->text('Scanner issue was not found.'));
+        }
+
+        $path = (string) ($issue['affected_path'] ?? '');
+        if (self::isProtectedQuarantinePath($path)) {
+            return $this->result(false, $this->text('This critical WordPress file is protected from quarantine. Use review, compare, or manual repair instead.'), $path);
+        }
+
+        $source = $this->existingFilePath($path);
+        if ($source === '') {
+            return $this->result(false, $this->text('The affected file is missing, outside the site root, or cannot be quarantined.'), $path);
+        }
+
+        $restoreId = '';
+        $target = '';
+        if (defined('WPINC') && RestorePointSettings::fromWordPress()->enabled()) {
+            try {
+                $capture = QuarantineBackup::save($path, $threatId, $userId, $expectedHash);
+                if (!empty($capture['backup_job_id'])) {
+                    return $this->result(true, $this->text('Quarantine is waiting for its required backup.'), $path, $capture);
+                }
+                $restoreId = $capture['restore_id'];
+                $hash = $capture['sha256'];
+                $size = $capture['size'];
+            } catch (\Throwable $error) {
+                return $this->result(false, $this->text('SHIELD-X could not complete protected quarantine. Review the file, finding, and any prepared point in Backup.') . ' ' . $error->getMessage(), $path);
+            }
+        } else {
+            $directory = $this->quarantineDirectory($threatId);
+            $this->storage->ensure();
+            $this->makeDirectory($directory);
+            $target = $directory . '/' . basename($path) . '.quarantine';
+            if (file_exists($target)) {
+                $target = $directory . '/' . gmdate('His') . '-' . basename($path) . '.quarantine';
+            }
+            $target = $this->storage->newSensitiveFile($target);
+            $hash = hash_file('sha256', $source);
+            $size = filesize($source);
+            if ($expectedHash !== '' && (!is_string($hash) || !hash_equals($expectedHash, $hash))) {
+                return $this->result(false, $this->text('The file changed after the scanner review.'), $path);
+            }
+            if (!$this->moveFile($source, $target)) {
+                return $this->result(false, $this->text('SHIELD-X could not move the file into quarantine. Check filesystem permissions or active lockdown rules.'), $path);
+            }
+            $this->repository->markIssueStatus($threatId, 'quarantined', $userId);
+        }
+
+        $this->recordQuarantine($threatId, $path, $issue, ['target' => $target, 'restore_id' => $restoreId, 'sha256' => $hash, 'size' => $size], $userId);
+
+        $message = $this->text('File moved to SHIELD-X quarantine.');
+        $backupDisabled = $restoreId === '' && defined('WPINC');
+        if ($backupDisabled) {
+            $message .= ' ' . $this->text('Automatic restore points are disabled. Quarantine retained its own copy.');
+        }
+        return $this->result(true, $message, $path, ['restore_id' => $restoreId, 'automatic_backup_disabled' => $backupDisabled]);
+    }
+
+    public function recordProtectedQuarantine(string $restoreId, array $receipt, int $userId): void
+    {
+        $threatId = $receipt['finding'];
+        $issue = $this->repository->issueByThreatId($threatId) ?? [];
+        $this->recordQuarantine($threatId, $receipt['path'], $issue, [
+            'target' => '',
+            'restore_id' => $restoreId,
+            'sha256' => $receipt['file']['sha256'],
+            'size' => $receipt['file']['size'],
+        ], $userId);
+    }
+
+    private function recordQuarantine(string $threatId, string $path, array $issue, array $capture, int $userId): void
+    {
+        $directory = $this->quarantineDirectory($threatId);
+        $this->makeDirectory($directory);
+        $this->writeMetadata($directory, [
+            'status' => 'quarantined',
+            'threat_id' => $threatId,
+            'rule_id' => (string) ($issue['rule_id'] ?? ''),
+            'type' => (string) ($issue['type'] ?? ''),
+            'severity' => (string) ($issue['severity'] ?? ''),
+            'original_path' => $path,
+            'quarantined_path' => $capture['target'],
+            'restore_id' => $capture['restore_id'],
+            'sha256' => is_string($capture['sha256']) ? $capture['sha256'] : '',
+            'size' => is_int($capture['size']) ? $capture['size'] : 0,
+            'quarantined_at' => gmdate('c'),
+            'quarantined_by' => $userId,
+            'history' => [
+                [
+                    'event' => 'quarantined',
+                    'at' => gmdate('c'),
+                    'by' => $userId,
+                    'message' => $this->text('File moved to quarantine.'),
+                ],
+            ],
+        ]);
+
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function restore(string $threatId, int $userId = 0, string $nonceAction = 'shieldx_restore_quarantined_issue', string $nonce = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError);
+        }
+        if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
+            return $this->result(false, $this->text('Quarantine restoration requires a targeted file and scanner-metadata workflow that is not yet available.'));
+        }
+
+        $metadata = $this->metadata($threatId);
+        if (!$metadata) {
+            return $this->result(false, $this->text('Quarantine metadata was not found for this issue.'));
+        }
+        if (!empty($metadata['restore_id'])) {
+            $path = (string) ($metadata['original_path'] ?? '');
+            $id = (string) $metadata['restore_id'];
+            try {
+                $local = RestorePointManager::fromWordPress()->completedSetupManifest($id);
+                if ($local === [] || isset($local['scope_file_archive'])) {
+                    $source = $local === [] ? 'google' : 'local';
+                    $scope = $local === [] ? BackupStorageManager::fromWordPress()->scopedSetupRemoteSummary($id) : $local;
+                    if (($scope['scope_status'] ?? '') !== 'sealed' || ($scope['scope_mode'] ?? $scope['setup_mode'] ?? '') !== RestorePointManager::SCANNER_QUARANTINE
+                        || ($scope['scope_quarantine']['path'] ?? '') !== $path || ($scope['scope_quarantine']['finding'] ?? '') !== $threatId) {
+                        throw new \RuntimeException('The verified quarantine backup is unavailable.');
+                    }
+                    (new SetupScopeRestore())->start($id, $source, $userId);
+                    return $this->result(true, $this->text('The quarantine restore is waiting for its encrypted file to be verified.'), $path, ['restore_job_id' => $id]);
+                }
+                QuarantineBackup::restoreFromPoint($id, $threatId);
+                return $this->result(true, $this->text('Quarantined file and its scanner finding were restored.'), $path);
+            } catch (\Throwable $error) {
+                return $this->result(false, $error->getMessage(), $path);
+            }
+        }
+
+        $path = (string) ($metadata['original_path'] ?? '');
+        $source = (string) ($metadata['quarantined_path'] ?? '');
+        $target = $this->restoreTargetPath($path);
+
+        if ($source === '' || !is_file($source) || $target === '') {
+            $this->recordQuarantineEvent($threatId, $metadata, 'restore_failed', $userId, $this->text('Quarantined file or restore target was unavailable.'));
+            return $this->result(false, $this->text('The quarantined file or restore target is no longer available.'), $path);
+        }
+
+        if (!$this->quarantinedFileMatchesMetadata($metadata, $source)) {
+            $this->recordQuarantineEvent($threatId, $metadata, 'restore_failed', $userId, $this->text('Quarantined file hash did not match the signed restore metadata.'));
+            return $this->result(false, $this->text('SHIELD-X blocked this restore because the quarantined file no longer matches its signed integrity hash.'), $path);
+        }
+
+        if (file_exists($target)) {
+            $this->recordQuarantineEvent($threatId, $metadata, 'restore_blocked', $userId, $this->text('A file already exists at the original path.'));
+            return $this->result(false, $this->text('A file already exists at the original path. Remove it or review it before restoring quarantine.'), $path);
+        }
+
+        $parent = dirname($target);
+        if (!is_dir($parent)) {
+            $this->makeDirectory($parent);
+        }
+        if (!is_dir($parent) || !$this->pathIsWritable($parent)) {
+            $this->recordQuarantineEvent($threatId, $metadata, 'restore_failed', $userId, $this->text('Restore parent directory could not be recreated.'));
+            return $this->result(false, $this->text('SHIELD-X could not recreate the restore directory. Check filesystem permissions.'), $path);
+        }
+
+        if (!$this->moveFile($source, $target)) {
+            $this->recordQuarantineEvent($threatId, $metadata, 'restore_failed', $userId, $this->text('Filesystem move failed during restore.'));
+            return $this->result(false, $this->text('SHIELD-X could not restore the quarantined file. Check filesystem permissions.'), $path);
+        }
+
+        $metadata['status'] = 'restored';
+        $metadata['restored_at'] = gmdate('c');
+        $metadata['restored_by'] = $userId;
+        $metadata = $this->appendQuarantineHistory($metadata, 'restored', $userId, $this->text('Quarantined file restored to original path.'));
+        $this->writeMetadata($this->quarantineDirectory($threatId), $metadata);
+        $this->repository->markIssueStatus($threatId, 'restored', $userId);
+
+        return $this->result(true, $this->text('Quarantined file restored to its original path.'), $path);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function ignore(string $threatId, string $scope, int $userId = 0, string $nonceAction = 'shieldx_ignore_scan_issue', string $nonce = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError);
+        }
+
+        $scope = in_array($scope, ['once', 'file', 'rule'], true) ? $scope : 'once';
+        $ok = $this->repository->ignoreIssue($threatId, $scope, $userId);
+
+        if (!$ok) {
+            return $this->result(false, $this->text('SHIELD-X could not ignore that scanner issue.'));
+        }
+
+        if ($scope === 'file') {
+            return $this->result(true, $this->text('This file path was added to the scanner ignore list.'));
+        }
+
+        if ($scope === 'rule') {
+            return $this->result(true, $this->text('This scanner rule was added to the ignore list.'));
+        }
+
+        return $this->result(true, $this->text('This scanner issue was ignored for now.'));
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function removeIgnore(string $type, string $value, int $userId = 0, string $nonceAction = 'shieldx_remove_scan_ignore', string $nonce = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError);
+        }
+
+        $type = $type === 'rule' ? 'rule' : 'path';
+        $value = trim($value);
+        if ($value === '') {
+            return $this->result(false, $this->text('Ignored scanner item was not provided.'));
+        }
+
+        $ok = $this->repository->removeIgnoredItem($type, $value, $userId);
+        if (!$ok) {
+            return $this->result(false, $this->text('SHIELD-X could not remove that scanner ignore item.'));
+        }
+
+        return $this->result(true, $this->text('Scanner ignore item was removed.'), $value);
+    }
+
+    /**
+     * @return array<int,array<string,mixed>>
+     */
+    public function quarantineHistory(int $limit = 20): array
+    {
+        $root = $this->storage->baseDir() . '/quarantine/';
+        $files = array_merge(glob($root . '*/metadata.json') ?: [], glob($root . '*/*-metadata.json') ?: []);
+
+        $items = [];
+        foreach ($files as $file) {
+            $metadata = $this->readJson($file);
+            if (empty($metadata)) {
+                continue;
+            }
+
+            $items[] = $this->formatQuarantineHistoryItem($metadata, $file);
+        }
+
+        usort($items, static function (array $left, array $right): int {
+            return strtotime((string) ($right['last_event_at'] ?? '')) <=> strtotime((string) ($left['last_event_at'] ?? ''));
+        });
+
+        return array_slice($items, 0, max(1, min(100, $limit)));
+    }
+
+    /**
+     * @return array<int,array<string,mixed>>
+     */
+    public function quarantineHistoryForPath(string $path, int $limit = 8): array
+    {
+        $path = $this->normalizeRelativePath($path);
+        if ($path === '') {
+            return [];
+        }
+
+        $items = array_values(array_filter($this->quarantineHistory(100), static function (array $item) use ($path): bool {
+            return (string) ($item['original_path'] ?? '') === $path;
+        }));
+
+        return array_slice($items, 0, max(1, min(50, $limit)));
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function repairHtaccess(int $userId = 0, string $nonceAction = 'shieldx_repair_htaccess', string $nonce = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError, '.htaccess');
+        }
+        if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
+            return $this->result(false, $this->text('The .htaccess repair requires a targeted file and scanner-metadata workflow that is not yet available.'), '.htaccess');
+        }
+        if (defined('WPINC')) {
+            try {
+                global $wp_rewrite;
+                $rules = !is_multisite() && $wp_rewrite instanceof \WP_Rewrite ? $wp_rewrite->mod_rewrite_rules() : '';
+                if (!is_string($rules) || trim($rules) === '') {
+                    return $this->result(false, $this->text('WordPress did not supply rewrite rules for this permalink configuration.'), '.htaccess');
+                }
+                $block = '# BEGIN WordPress' . "\n" . rtrim($rules) . "\n# END WordPress";
+                $repair = WordPressRewriteRepair::save($block, $userId);
+            } catch (\Throwable $error) {
+                return $this->result(false, $this->text('The rewrite repair, its sandbox check, or its required backup could not be completed. Review the current file and Backup before retrying.'), '.htaccess');
+            }
+            if (!empty($repair['backup_job_id'])) {
+                return $this->result(true, $this->text('The rewrite repair is waiting for its required backup.'), '.htaccess', $repair);
+            }
+            $result = ['restore_id' => $repair['restore_id'], 'recheck' => $this->recheckFileAfterGuard('.htaccess', false)];
+            if (!$repair['changed']) {
+                $result['targeted_status'] = 'rewrite_repair_unchanged';
+            } elseif (!$repair['protected']) {
+                $result['targeted_status'] = 'rewrite_repair_unprotected';
+            }
+            return $this->result(true, $this->text('WordPress rewrite rules were checked.'), '.htaccess', $result);
+        }
+
+        $path = $this->rootDir . '/.htaccess';
+        $existing = is_file($path) ? file_get_contents($path) : '';
+        $existing = is_string($existing) ? $existing : '';
+        $next = $this->replaceWordPressHtaccessBlock($existing);
+        $backup = '';
+
+        if ($existing === $next && is_file($path)) {
+            $this->recordTrustedBaseline('.htaccess', $path, $userId);
+            $recheck = $this->recheckFileAfterGuard('.htaccess');
+
+            return $this->result(true, $this->text('.htaccess already contains the default WordPress rewrite block.'), '.htaccess', ['recheck' => $recheck]);
+        }
+
+        if (is_file($path)) {
+            $this->storage->ensure();
+            $suffix = $this->backupTimestamp();
+            if ($suffix === '') {
+                return $this->result(false, $this->text('SHIELD-X could not create a unique .htaccess backup name.'), '.htaccess');
+            }
+            $backup = $this->storage->baseDir() . '/restore/htaccess-repair/' . $suffix . '/.htaccess';
+            $this->makeDirectory(dirname($backup));
+            $backupCopy = $this->filesystem->copy($path, $backup, 0600);
+            if (empty($backupCopy['ok'])) {
+                return $this->result(false, $this->text('SHIELD-X could not back up .htaccess before repair.'), '.htaccess');
+            }
+        }
+
+        $write = $this->filesystem->putContents($path, $next, 0644);
+        if (empty($write['ok'])) {
+            return $this->result(false, $this->text('SHIELD-X could not write the repaired .htaccess file.'), '.htaccess');
+        }
+
+        $written = file_get_contents($path);
+        if (!is_string($written) || $written !== $next) {
+            if ($backup !== '' && is_file($backup)) {
+                $this->filesystem->copy($backup, $path, 0644);
+            }
+
+            return $this->result(false, $this->text('SHIELD-X could not verify the repaired .htaccess file; the previous copy was restored.'), '.htaccess');
+        }
+
+        $this->recordTrustedBaseline('.htaccess', $path, $userId);
+
+        $recheck = $this->recheckFileAfterGuard('.htaccess');
+
+        return $this->result(true, $this->text('.htaccess WordPress rewrite block was repaired and backed up.'), '.htaccess', ['recheck' => $recheck]);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function trustCurrentFile(string $path, int $userId = 0, string $nonceAction = 'shieldx_trust_scanner_file', string $nonce = '', string $expectedHash = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError, $path);
+        }
+
+        $path = $this->normalizeRelativePath($path);
+        $source = $this->existingFilePath($path);
+        if ($path === '' || $source === '') {
+            return $this->result(false, $this->text('The selected file could not be found or trusted.'), $path);
+        }
+        if ($this->wordpressTrust && RestorePointSettings::fromWordPress()->enabled()) {
+            return $this->protectedTrust($path, $userId, $expectedHash);
+        }
+        if ($expectedHash !== '' && !hash_equals($expectedHash, (string) hash_file('sha256', $source))) {
+            return $this->result(false, $this->text('The selected file changed after review.'), $path);
+        }
+
+        try {
+            if (!$this->recordTrustedBaseline($path, $source, $userId)) {
+                return $this->result(false, $this->text('SHIELD-X could not update the trusted shadow copy.'), $path);
+            }
+        } catch (ShadowIndexBusy $error) {
+            return $this->result(false, $error->getMessage(), $path);
+        }
+
+        $recheck = $this->recheckFileAfterGuard($path);
+        if ((int) ($recheck['remaining_count'] ?? 0) > 0) {
+            $this->repository->markScannerIssuesForPath($path, 'resolved', $userId);
+            $recheck['status'] = 'trusted';
+            $recheck['trusted_override'] = true;
+            $recheck['remaining_count'] = 0;
+        }
+
+        return $this->result(true, $this->text('Current file hash was trusted and scanner findings for this path were resolved.'), $path,
+            ['recheck' => $recheck, 'automatic_backup_disabled' => $this->wordpressTrust]);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function acknowledgeMissingFile(string $path, int $userId = 0, string $nonceAction = 'shieldx_confirm_shadow_copy', string $nonce = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError, $path);
+        }
+
+        if ($this->wordpressTrust && RestorePointSettings::fromWordPress()->enabled()) {
+            return $this->protectedMissingAcknowledgement($path, $userId);
+        }
+        try {
+            $result = $this->shadowCopyManager()->acknowledgeMissing($path, $userId);
+            return $result + ['automatic_backup_disabled' => !empty($result['ok']) && $this->wordpressTrust];
+        } catch (ShadowIndexBusy $error) {
+            return $this->result(false, $error->getMessage(), $path);
+        }
+    }
+
+    /**
+     * Trust an administrator-reviewed group without running the malware engine
+     * again for every path. The explicit trust action resolves those findings.
+     *
+     * @param array<int,string> $paths
+     * @return array<string,mixed>
+     */
+    public function trustCurrentFiles(array $paths, int $userId = 0, string $nonceAction = 'shieldx_confirm_shadow_session', string $nonce = '', bool $acknowledgeMissing = false, array $reviewedHashes = [], string $scanId = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError, '', [
+                'confirmed_count' => 0,
+                'failed_count' => count($paths),
+                'confirmed_paths' => [],
+                'failed_paths' => array_values(array_map('strval', $paths)),
+            ]);
+        }
+
+        $paths = array_values(array_unique(array_map('strval', $paths)));
+        $confirmedPaths = [];
+        $missingPaths = [];
+        $failedPaths = [];
+        $failures = [];
+        $shadowManager = $this->shadowCopyManager();
+        if ($this->wordpressTrust && RestorePointSettings::fromWordPress()->enabled()) {
+            return $this->queueProtectedTrustBatch($paths, $reviewedHashes, $acknowledgeMissing, $userId, $scanId);
+        }
+        try {
+            $shadowManager->beginIndexBatch();
+        } catch (ShadowIndexBusy $error) {
+            return $this->result(false, $error->getMessage(), '', [
+                'confirmed_count' => 0, 'failed_count' => count($paths), 'confirmed_paths' => [], 'failed_paths' => $paths,
+            ]);
+        }
+
+        try {
+            foreach ($paths as $candidate) {
+                $path = $this->normalizeRelativePath($candidate);
+                $state = $shadowManager->currentFileState($path);
+                if ($acknowledgeMissing && $state === 'missing') {
+                    $missingResult = $shadowManager->acknowledgeMissing($path, $userId);
+                    if (!empty($missingResult['ok'])) {
+                        $missingPaths[] = $path;
+                        continue;
+                    }
+                    $failedPaths[] = $path;
+                    $failures[$path] = (string) $missingResult['message'];
+                    continue;
+                }
+                $source = $this->existingFilePath($path);
+                if ($path === '' || $state !== 'available' || $source === '') {
+                    $failedPaths[] = $path !== '' ? $path : $candidate;
+                    $failures[$path !== '' ? $path : $candidate] = $state === 'missing'
+                        ? $this->text('File is missing; acknowledge its deletion from the shadow review.')
+                        : $this->text('File is unreadable, is not a regular file, or its path cannot be safely inspected. Check filesystem permissions and links.');
+                    continue;
+                }
+                if (!$this->recordTrustedBaseline($path, $source, $userId, false)) {
+                    $failedPaths[] = $path;
+                    $failures[$path] = $this->text('Could not read the file or write its shadow copy. Check file readability and private shadow storage permissions.');
+                    continue;
+                }
+                $confirmedPaths[] = $path;
+            }
+        } finally {
+            $shadowManager->commitIndexBatch();
+        }
+
+        if ($confirmedPaths !== []) {
+            $this->repository->resolveScannerIssuesForInspectedPaths([], $confirmedPaths);
+        }
+
+        $failedCount = count($failedPaths);
+
+        return $this->result(
+            $failedCount === 0,
+            $failedCount === 0
+                ? $this->text('Shadow review completed. Existing files were trusted; missing files were acknowledged separately.')
+                : $this->text('Some reviewed files could not be trusted.'),
+            '',
+            [
+                'confirmed_count' => count($confirmedPaths),
+                'missing_acknowledged_count' => count($missingPaths),
+                'failed_count' => $failedCount,
+                'confirmed_paths' => $confirmedPaths,
+                'missing_acknowledged_paths' => $missingPaths,
+                'failed_paths' => $failedPaths,
+                'failures' => $failures,
+                'restore_ids' => [],
+                'automatic_backup_disabled' => $this->wordpressTrust && ($confirmedPaths !== [] || $missingPaths !== []),
+            ]
+        );
+    }
+
+    private function queueProtectedTrustBatch(array $paths, array $reviewedHashes, bool $acknowledgeMissing, int $userId, string $scanId): array
+    {
+        $targets = [];
+        $manager = $this->shadowCopyManager();
+        foreach ($paths as $candidate) {
+            $path = $this->normalizeRelativePath($candidate);
+            $state = $manager->currentFileState($path);
+            if ($acknowledgeMissing && $state === 'missing') {
+                $targets[] = ['path' => $path, 'missing' => true];
+                continue;
+            }
+            if ($path === '' || $state !== 'available') {
+                continue;
+            }
+            $hash = $reviewedHashes[$path] ?? '';
+            try {
+                $target = ScopedLocalFile::target($path);
+                $identity = ScopedLocalFile::currentIdentity($target);
+                if ($identity === null) {
+                    continue;
+                }
+                if ($hash === '' && $identity['size'] <= ScopedLocalFile::MAX_INLINE_BYTES) {
+                    $file = ScopedLocalFile::read($target);
+                    if (($file['identity'] ?? null) !== $identity) {
+                        continue;
+                    }
+                    $hash = $file['state']['sha256'];
+                }
+            } catch (\RuntimeException $error) {
+                continue;
+            }
+            if (is_string($hash) && ($hash === '' || preg_match('/^[a-f0-9]{64}$/D', $hash) === 1)) {
+                $targets[] = ['path' => $path, 'missing' => false, 'sha256' => $hash, 'identity' => $identity, 'is_core' => $this->isLikelyCoreFile($path)];
+            }
+        }
+        if ($paths === []) {
+            return $this->result(true, $this->text('There are no remaining files to review.'), '', ['confirmed_count' => 0, 'failed_count' => 0]);
+        }
+        try {
+            $id = RemoteSettingsSave::queueTrustBatch($targets, count($paths) - count($targets), $userId, $scanId);
+            return $this->result(true, $this->text('The shadow review is waiting for its required backups.'), '', ['backup_job_id' => $id]);
+        } catch (\RuntimeException $error) {
+            return $this->result(false, $error->getMessage(), '', ['confirmed_count' => 0, 'failed_count' => count($paths)]);
+        }
+    }
+
+    private function protectedTrust(string $path, int $userId, string $expectedHash = ''): array
+    {
+        try {
+            $result = ScannerTrustBackup::apply($path, $userId, $this->isLikelyCoreFile($path), $expectedHash);
+            if (!empty($result['backup_job_id'])) {
+                return $this->result(true, $this->text('File trust is waiting for its required backup.'), $path, $result);
+            }
+            return $this->result(true, $this->text('Current file hash was trusted and the affected scanner findings were resolved.'), $path,
+                $result + ['recheck' => ['status' => 'trusted', 'remaining_count' => 0, 'trusted_override' => true]]);
+        } catch (\Throwable $error) {
+            return $this->result(false, $error->getMessage(), $path);
+        }
+    }
+
+    private function protectedMissingAcknowledgement(string $path, int $userId): array
+    {
+        try {
+            $result = ScannerTrustBackup::acknowledgeMissing($path, $userId);
+            if (!empty($result['backup_job_id'])) {
+                return $this->result(true, $this->text('The missing-file acknowledgement is waiting for its required backup.'), $path, $result);
+            }
+            return $this->result(true, $this->text('Missing file acknowledged. The trusted shadow and scanner records were preserved.'), $path, $result);
+        } catch (\Throwable $error) {
+            return $this->result(false, $error->getMessage(), $path);
+        }
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function previewProtectedConfigCleanup(string $path): array
+    {
+        $guardError = $this->adminReadGuard();
+        if ($guardError !== '') {
+            return [
+                'ok' => false,
+                'path' => $this->normalizeRelativePath($path),
+                'message' => $guardError,
+                'candidates' => [],
+                'candidate_count' => 0,
+            ];
+        }
+
+        $path = $this->normalizeRelativePath($path);
+        if (!$this->isConfigCleanupPath($path)) {
+            return [
+                'ok' => false,
+                'path' => $path,
+                'message' => $this->text('Guided cleanup is available for the active wp-config.php file only.'),
+                'candidates' => [],
+                'candidate_count' => 0,
+            ];
+        }
+
+        $source = $this->existingFilePath($path);
+        if ($source === '') {
+            return [
+                'ok' => false,
+                'path' => $path,
+                'message' => $this->text('The selected wp-config.php file could not be found.'),
+                'candidates' => [],
+                'candidate_count' => 0,
+            ];
+        }
+
+        $lines = $this->readConfigLines($source);
+        if (!is_array($lines)) {
+            return [
+                'ok' => false,
+                'path' => $path,
+                'message' => $this->text('SHIELD-X could not read wp-config.php for cleanup preview.'),
+                'candidates' => [],
+                'candidate_count' => 0,
+            ];
+        }
+
+        $candidates = $this->protectedConfigCleanupCandidates($lines);
+
+        return [
+            'ok' => true,
+            'path' => $path,
+            'message' => '',
+            'candidates' => $candidates,
+            'candidate_count' => count($candidates),
+            'config_hash' => hash('sha256', implode('', $lines)),
+        ];
+    }
+
+    /**
+     * @param array<int,int|string> $selectedLines
+     * @return array<string,mixed>
+     */
+    public function cleanupProtectedConfig(string $path, array $selectedLines, int $userId = 0, string $nonceAction = 'shieldx_cleanup_config_file', string $nonce = '', string $expectedHash = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError, $path);
+        }
+        if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
+            return $this->result(false, $this->text('Configuration cleanup requires a targeted file and scanner-metadata workflow that is not yet available.'), $path);
+        }
+
+        $path = $this->normalizeRelativePath($path);
+        if (!$this->isConfigCleanupPath($path)) {
+            return $this->result(false, $this->text('Guided cleanup is available for the active wp-config.php file only.'), $path);
+        }
+
+        $source = $this->existingFilePath($path);
+        if ($source === '') {
+            return $this->result(false, $this->text('The selected wp-config.php file could not be found.'), $path);
+        }
+
+        $lines = $this->readConfigLines($source);
+        if (!is_array($lines)) {
+            return $this->result(false, $this->text('SHIELD-X could not read wp-config.php for cleanup.'), $path);
+        }
+        if (defined('WPINC') && !hash_equals(hash('sha256', implode('', $lines)), $expectedHash)) {
+            return $this->result(false, $this->text('wp-config.php changed since this cleanup was reviewed.'), $path);
+        }
+
+        $candidates = $this->protectedConfigCleanupCandidates($lines);
+        $candidateLines = [];
+        foreach ($candidates as $candidate) {
+            if (!defined('WPINC') || empty($candidate['manual_only'])) {
+                $candidateLines[(int) ($candidate['line'] ?? 0)] = true;
+            }
+        }
+
+        $selected = [];
+        foreach ($selectedLines as $line) {
+            $line = is_numeric($line) ? (int) $line : 0;
+            if ($line > 0 && isset($candidateLines[$line])) {
+                $selected[$line] = true;
+            }
+        }
+
+        if (empty($selected)) {
+            return $this->result(false, $this->text('No selected cleanup lines matched the current wp-config.php preview.'), $path);
+        }
+
+        $nextLines = [];
+        foreach ($lines as $index => $line) {
+            $lineNumber = $index + 1;
+            if (!isset($selected[$lineNumber])) {
+                $nextLines[] = $line;
+            }
+        }
+
+        $next = implode('', $nextLines);
+        if (!$this->wpConfigLooksBootable($next)) {
+            return $this->result(false, $this->text('SHIELD-X refused to write wp-config.php because the selected removal would break the WordPress bootstrap markers.'), $path);
+        }
+        if (defined('WPINC')) {
+            try {
+                $result = ConfigCleanupBackup::save($source, $lines, $selected, $next, $userId);
+            } catch (\Throwable $error) {
+                return $this->result(false, $this->text('Guided cleanup or its required backup could not be completed. Review wp-config.php and Backup before retrying.'), $path);
+            }
+            if (!empty($result['backup_job_id'])) {
+                return $this->result(true, $this->text('The configuration cleanup is waiting for its required backup.'), $path, $result);
+            }
+            return $this->result(true, $this->text('Selected wp-config.php lines were removed.'), $path, [
+                'restore_id' => $result['restore_id'],
+                'targeted_status' => $result['protected'] ? 'config_cleanup_protected' : 'config_cleanup_unprotected',
+                'removed_count' => count($selected),
+                'recheck' => $this->recheckFileAfterGuard($path, false),
+            ]);
+        }
+
+        $backup = $this->backupFile($source, $path, 'wp-config-cleanup');
+        if ($backup === '') {
+            return $this->result(false, $this->text('SHIELD-X could not back up wp-config.php before cleanup.'), $path);
+        }
+
+        $write = $this->filesystem->putContents($source, $next, 0644);
+        if (empty($write['ok'])) {
+            return $this->result(false, $this->text('SHIELD-X could not write the cleaned wp-config.php file.'), $path);
+        }
+
+        $recheck = $this->recheckFileAfterGuard($path);
+
+        return $this->result(true, $this->text('Selected wp-config.php lines were removed after creating a backup.'), $path, [
+            'backup_path' => $backup,
+            'removed_count' => count($selected),
+            'recheck' => $recheck,
+        ]);
+    }
+
+    /**
+     * Replace one complete administrator-reviewed text file. The caller must
+     * bind the request to the exact displayed SHA-256 so a stale comparison
+     * cannot overwrite a changed file.
+     *
+     * @return array<string,mixed>
+     */
+    public function replaceCurrentTextFile(string $path, string $expectedHash, string $replacement, int $userId = 0, string $nonceAction = 'shieldx_save_compared_plugin_file', string $nonce = ''): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return $this->result(false, $guardError, $path);
+        }
+
+        if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
+            return $this->result(false, $this->text('Reviewed file edits require the targeted file workflow, which is not yet available on this server.'), $path);
+        }
+
+        $path = $this->normalizeRelativePath($path);
+        $source = $this->existingFilePath($path);
+        if ($path === '' || $source === '') {
+            return $this->result(false, $this->text('The selected file could not be found for editing.'), $path);
+        }
+
+        $expectedHash = strtolower(trim($expectedHash));
+        $deferHash = defined('WPINC') && RestorePointSettings::fromWordPress()->enabled() && filesize($source) > ScopedLocalFile::MAX_INLINE_BYTES;
+        $currentHash = $deferHash ? '' : hash_file('sha256', $source);
+        if (preg_match('/^[a-f0-9]{64}$/', $expectedHash) !== 1 || (!$deferHash && (!is_string($currentHash) || !hash_equals($expectedHash, $currentHash)))) {
+            return $this->result(false, $this->text('SHIELD-X blocked this save because the file changed since it was compared.'), $path);
+        }
+
+        if (!$this->isEditableTextContents($replacement)) {
+            return $this->result(false, $this->text('SHIELD-X can save only complete valid text content without binary bytes.'), $path);
+        }
+        $replacementHash = hash('sha256', $replacement);
+        if (is_string($currentHash) && hash_equals($currentHash, $replacementHash)) {
+            return $this->result(true, $this->text('The file is unchanged.'), $path);
+        }
+        if (defined('WPINC')) {
+            try {
+                $saved = ReviewedFileBackup::save($path, $expectedHash, $replacement, $userId);
+            } catch (\Throwable $error) {
+                return $this->result(false, $error->getMessage(), $path);
+            }
+            if (!empty($saved['backup_job_id'])) {
+                return $this->result(true, $this->text('The reviewed edit is waiting for its required backup.'), $path, $saved);
+            }
+            $saved['recheck'] = $this->recheckFileAfterGuard($path, false);
+            return $this->result(true, $this->text('The edited file was saved and rechecked.'), $path, $saved);
+        }
+        $backup = $this->backupFile($source, $path, 'plugin-compare-edit');
+        if ($backup === '') {
+            return $this->result(false, $this->text('SHIELD-X could not back up the current file before saving edits.'), $path);
+        }
+
+        $write = $this->filesystem->putContents($source, $replacement, 0644);
+        $writtenHash = is_file($source) ? hash_file('sha256', $source) : false;
+        if (empty($write['ok']) || !is_string($writtenHash) || !hash_equals($replacementHash, $writtenHash)) {
+            $this->filesystem->copy($backup, $source, 0644);
+
+            return $this->result(false, $this->text('SHIELD-X could not verify the saved file and restored the pre-change copy.'), $path);
+        }
+
+        $recheck = $this->recheckFileAfterGuard($path);
+
+        return $this->result(true, $this->text('The edited file was saved, backed up, and rechecked.'), $path, [
+            'backup_path' => $backup,
+            'recheck' => $recheck,
+        ]);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    public function recheckFile(string $path, string $nonceAction = 'shieldx_recheck_scanner_file', string $nonce = '', bool $persist = true): array
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        if ($guardError !== '') {
+            return [
+                'ok' => false,
+                'status' => 'security_check_failed',
+                'message' => $guardError,
+                'remaining_count' => 0,
+                'path' => $this->normalizeRelativePath($path),
+                'issues' => [],
+            ];
+        }
+
+        return $this->recheckFileAfterGuard($path, $persist);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function recheckFileAfterGuard(string $path, bool $persist = true): array
+    {
+        $path = $this->normalizeRelativePath($path);
+        $source = $this->existingFilePath($path);
+
+        if ($path === '' || $source === '') {
+            return [
+                'ok' => true,
+                'status' => 'missing',
+                'message' => $this->text('Recheck skipped because the selected file no longer exists.'),
+                'remaining_count' => 0,
+                'path' => $path,
+                'issues' => [],
+            ];
+        }
+
+        $file = $this->filePayloadForRecheck($path, $source);
+        if (empty($file)) {
+            return [
+                'ok' => true,
+                'status' => 'missing',
+                'message' => $this->text('Recheck skipped because SHIELD-X could not read file metadata.'),
+                'remaining_count' => 0,
+                'path' => $path,
+                'issues' => [],
+            ];
+        }
+
+        $engine = new ScanRuleEngine();
+        $issues = [];
+        $activeThreatIds = [];
+
+        $evaluatedIssues = !empty($file['content_stream']) && method_exists($engine, 'evaluateFileStream')
+            ? $engine->evaluateFileStream($file)
+            : $engine->evaluateFile($file);
+        foreach ($evaluatedIssues as $issue) {
+            $issue['evidence'] = trim((string) ($issue['evidence'] ?? '') . '; scan reason: targeted_recheck', '; ');
+            $issues[] = $issue;
+            $activeThreatIds[] = (string) ($issue['threat_id'] ?? '');
+            if ($persist) {
+                $this->repository->upsertIssue($issue);
+            }
+        }
+
+        if ($persist) {
+            $this->repository->recordFileBaseline($file);
+            $this->repository->resolveScannerIssuesForInspectedPaths($activeThreatIds, [$path]);
+        }
+
+        return [
+            'ok' => true,
+            'status' => empty($issues) ? 'clean' : 'remaining',
+            'message' => empty($issues)
+                ? $this->text('Recheck completed. No remaining file finding was found.')
+                : sprintf($this->text('Recheck completed. %d file finding still matches.'), count($issues)),
+            'remaining_count' => count($issues),
+            'path' => $path,
+            'issues' => $issues,
+        ];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function result(bool $ok, string $message, string $path = '', array $extra = []): array
+    {
+        return array_merge([
+            'ok' => $ok,
+            'message' => $message,
+            'path' => $path,
+        ], $extra);
+    }
+
+    private function text(string $message): string
+    {
+        return $message;
+    }
+
+    private function adminReadGuard(): string
+    {
+        if (!function_exists('current_user_can')) {
+            return $this->text('Administrator permission could not be verified for scanner remediation.');
+        }
+
+        $capability = defined('SHIELDX_MANAGE_CAPABILITY') ? (string) SHIELDX_MANAGE_CAPABILITY : 'manage_options';
+
+        return current_user_can($capability)
+            ? ''
+            : $this->text('Administrator permission is required for scanner remediation.');
+    }
+
+    private function adminWriteGuard(string $nonceAction, string $nonce = ''): string
+    {
+        if (defined('WP_CLI') && WP_CLI) {
+            if (getenv('SHIELDX_CLI_CONFIRM') === 'yes') {
+                return $this->adminReadGuard() === ''
+                    ? ''
+                    : $this->text('WP-CLI scanner remediation requires an administrator context. Re-run with --user=<admin>.');
+            }
+
+            return $this->text('WP-CLI scanner remediation requires SHIELDX_CLI_CONFIRM=yes and an administrator-gated command.');
+        }
+
+        $readGuard = $this->adminReadGuard();
+        if ($readGuard !== '') {
+            return $readGuard;
+        }
+
+        if ($nonceAction === '') {
+            return $this->text('Missing security token context.');
+        }
+
+        if (!function_exists('wp_verify_nonce')) {
+            return $this->text('WordPress nonce verification is not available.');
+        }
+
+        if ($nonce === '') {
+            $nonce = $this->requestNonce();
+        }
+
+        return $nonce !== '' && wp_verify_nonce($nonce, $nonceAction) !== false
+            ? ''
+            : $this->text('Security check failed. Refresh the page and try again.');
+    }
+
+    private function requestNonce(): string
+    {
+        foreach (['_wpnonce', '_ajax_nonce'] as $key) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- This helper is retrieving the nonce value so adminWriteGuard() can verify it immediately.
+            if (isset($_REQUEST[$key]) && is_scalar($_REQUEST[$key])) {
+                // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized, WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Nonce value is unslashed and sanitized below before wp_verify_nonce().
+                $value = $_REQUEST[$key];
+                if (function_exists('wp_unslash')) {
+                    $value = wp_unslash($value);
+                }
+                $value = (string) $value;
+
+                return function_exists('sanitize_text_field') ? sanitize_text_field($value) : trim($value);
+            }
+        }
+
+        return '';
+    }
+
+    private function existingFilePath(string $path): string
+    {
+        $path = $this->normalizeRelativePath($path);
+        if ($path === '' || strpos($path, 'db:') === 0) {
+            return '';
+        }
+
+        $root = realpath($this->rootDir);
+        $target = realpath($this->rootDir . '/' . $path);
+
+        if (!$root || !$target || !is_file($target)) {
+            return '';
+        }
+
+        return $this->isInsideRoot($root, $target) ? $target : '';
+    }
+
+    private function restoreTargetPath(string $path): string
+    {
+        $path = $this->normalizeRelativePath($path);
+        if ($path === '' || strpos($path, 'db:') === 0) {
+            return '';
+        }
+
+        $root = realpath($this->rootDir);
+        if (!$root) {
+            return '';
+        }
+
+        $target = $root . '/' . $path;
+        $parent = $this->nearestExistingParent(dirname($target));
+
+        return ($parent === '' || !$this->isInsideRoot($root, $parent)) ? '' : $target;
+    }
+
+    private function nearestExistingParent(string $path): string
+    {
+        $candidate = $path;
+        while ($candidate !== '' && !is_dir($candidate)) {
+            $next = dirname($candidate);
+            if ($next === $candidate) {
+                return '';
+            }
+            $candidate = $next;
+        }
+
+        $resolved = realpath($candidate);
+
+        return is_string($resolved) ? $resolved : '';
+    }
+
+    private function normalizeRelativePath(string $path): string
+    {
+        $path = ScanRuleEngine::normalizePath($path);
+
+        if ($path === '' || strpos($path, "\0") !== false || strpos($path, '../') !== false || strpos($path, '..\\') !== false) {
+            return '';
+        }
+
+        return $path;
+    }
+
+    private function recordTrustedBaseline(string $path, string $source, int $userId, bool $resolveIssues = true): bool
+    {
+        clearstatcache(true, $source);
+        $hash = is_file($source) ? hash_file('sha256', $source) : '';
+        if (!is_string($hash) || $hash === '') {
+            return false;
+        }
+
+        $baseline = [
+            'path' => $path,
+            'hash' => $hash,
+            'size' => is_file($source) ? (int) filesize($source) : 0,
+            'modified_at' => is_file($source) ? gmdate('Y-m-d H:i:s', (int) filemtime($source)) : gmdate('Y-m-d H:i:s'),
+            'plugin_slug' => '',
+            'is_core' => $this->isLikelyCoreFile($path),
+        ];
+        if (!self::isProtectedShadowPath($path)) {
+            $shadowResult = $this->shadowCopyManager()->confirmCurrent($path, $userId);
+            if (empty($shadowResult['ok'])) {
+                return false;
+            }
+        }
+        $this->repository->recordFileBaseline($baseline);
+
+        if ($resolveIssues) {
+            $this->repository->markScannerIssuesForPath($path, 'resolved', $userId);
+        }
+
+        return true;
+    }
+
+    private function shadowCopyManager(): FileShadowCopyManager
+    {
+        if (!$this->shadowCopyManager instanceof FileShadowCopyManager) {
+            $this->shadowCopyManager = FileShadowCopyManager::fromWordPress();
+        }
+
+        return $this->shadowCopyManager;
+    }
+
+    private function isConfigCleanupPath(string $path): bool
+    {
+        return $path === 'wp-config.php';
+    }
+
+    private function readConfigLines(string $path): ?array
+    {
+        $contents = file_get_contents($path, false, null, 0, ConfigCleanupBackup::MAX_BYTES + 1);
+        return is_string($contents) ? ConfigCleanupBackup::splitLines($contents) : null;
+    }
+
+    /**
+     * @param array<int,string> $lines
+     * @return array<int,array{line:int,reason:string,snippet:string,manual_only:bool}>
+     */
+    private function protectedConfigCleanupCandidates(array $lines): array
+    {
+        $candidates = [];
+        $constants = implode('|', ConfigCleanupBackup::BOOTSTRAP_CONSTANTS);
+
+        foreach ($lines as $index => $line) {
+            $reason = $this->configCleanupReason((string) $line);
+            if ($reason === '') {
+                continue;
+            }
+
+            $candidates[] = [
+                'line' => $index + 1,
+                'reason' => $reason,
+                'snippet' => $this->redactedConfigSnippet((string) $line),
+                'manual_only' => preg_match('~\b(?:' . $constants . ')\b|\$table_prefix\b|wp-settings\.php~i', $line) === 1,
+            ];
+        }
+
+        return $candidates;
+    }
+
+    private function configCleanupReason(string $line): string
+    {
+        $line = $this->withoutSecretConfigDefinitions($line);
+        if (trim($line) === '') {
+            return '';
+        }
+
+        if (preg_match('~\b(?:eval|assert)\s*\(~i', $line)) {
+            return $this->text('Dynamic PHP execution');
+        }
+
+        if (preg_match('~\b(?:base64_decode|gzinflate|str_rot13)\s*\(~i', $line)) {
+            return $this->text('Encoded or obfuscated payload');
+        }
+
+        if (preg_match('~\b(?:shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $line) || preg_match('~`[^`]+`~', $line)) {
+            return $this->text('Operating system command execution');
+        }
+
+        if (preg_match('~\b(?:file_get_contents|wp_remote_get|wp_remote_post|wp_remote_request|fopen|readfile|curl_init|curl_setopt|curl_exec)\s*\([^;]{0,220}https?://~i', $line)) {
+            return $this->text('Remote payload fetch');
+        }
+
+        if (preg_match('~\b(?:include|include_once|require|require_once)\s*\([^;]{0,220}(?:https?://|\$[a-z_][a-z0-9_]*)~i', $line)) {
+            return $this->text('Dynamic or remote include');
+        }
+
+        if (preg_match('~preg_replace\s*\([^;]{0,220}/[a-z]*e[a-z]*[\'"]~is', $line)) {
+            return $this->text('Legacy regex code execution');
+        }
+
+        if (preg_match('~\$_(?:GET|POST|REQUEST|COOKIE)\b[^;]{0,220}\b(?:call_user_func|create_function|include|require)\s*\(~i', $line)) {
+            return $this->text('Request-controlled execution path');
+        }
+
+        return '';
+    }
+
+    private function withoutSecretConfigDefinitions(string $line): string
+    {
+        $filtered = preg_replace(
+            '~define\s*\(\s*["\'](?:DB_PASSWORD|AUTH_KEY|SECURE_AUTH_KEY|LOGGED_IN_KEY|NONCE_KEY|AUTH_SALT|SECURE_AUTH_SALT|LOGGED_IN_SALT|NONCE_SALT)["\']\s*,\s*(?:"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')\s*\)\s*;?~i',
+            '',
+            $line
+        );
+
+        return is_string($filtered) ? $filtered : $line;
+    }
+
+    private function redactedConfigSnippet(string $line): string
+    {
+        $line = trim($line);
+        $line = (string) preg_replace(
+            '~(define\s*\(\s*["\'](?:DB_PASSWORD|AUTH_KEY|SECURE_AUTH_KEY|LOGGED_IN_KEY|NONCE_KEY|AUTH_SALT|SECURE_AUTH_SALT|LOGGED_IN_SALT|NONCE_SALT)["\']\s*,\s*)["\'].*?["\'](\s*\)\s*;?)~i',
+            '$1"[redacted]"$2',
+            $line
+        );
+
+        if (strlen($line) > 220) {
+            return substr($line, 0, 217) . '...';
+        }
+
+        return $line;
+    }
+
+    private function wpConfigLooksBootable(string $contents): bool
+    {
+        $required = [
+            'DB_NAME',
+            'DB_USER',
+            'DB_PASSWORD',
+            'DB_HOST',
+            'ABSPATH',
+            'wp-settings.php',
+        ];
+
+        foreach ($required as $marker) {
+            if (strpos($contents, $marker) === false) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function backupFile(string $source, string $path, string $purpose): string
+    {
+        $this->storage->ensure();
+        $safePurpose = preg_replace('~[^a-z0-9_-]+~i', '-', $purpose) ?: 'repair';
+        $suffix = $this->backupTimestamp();
+        if ($suffix === '') {
+            return '';
+        }
+        $backup = $this->storage->baseDir() . '/restore/' . $safePurpose . '/' . $suffix . '/' . basename($path);
+        $this->makeDirectory(dirname($backup));
+        $copy = $this->filesystem->copy($source, $backup, 0600);
+
+        return !empty($copy['ok']) ? $backup : '';
+    }
+
+    private function backupTimestamp(): string
+    {
+        try {
+            return gmdate('Ymd-His') . '-' . bin2hex(random_bytes(16));
+        } catch (\Throwable $error) {
+            return '';
+        }
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    private function filePayloadForRecheck(string $path, string $source): ?array
+    {
+        clearstatcache(true, $source);
+        $hash = is_file($source) ? hash_file('sha256', $source) : false;
+        if (!is_string($hash) || $hash === '') {
+            return null;
+        }
+
+        $size = is_file($source) ? (int) filesize($source) : 0;
+        $modified = is_file($source) ? (int) filemtime($source) : 0;
+
+        return [
+            'path' => $path,
+            'absolute_path' => $source,
+            'size' => $size,
+            'modified_at' => $modified > 0 ? gmdate('Y-m-d H:i:s', $modified) : $this->nowMysql(),
+            'plugin_slug' => $this->pluginSlug($path),
+            'is_core' => $this->isLikelyCoreFile($path),
+            'contents' => $size <= self::CONTENT_STREAM_THRESHOLD ? $this->readTextContents($source) : '',
+            'content_stream' => $size > self::CONTENT_STREAM_THRESHOLD && $this->isTextCandidate($source),
+            'content_stream_path' => $source,
+            'content_stream_size' => $size,
+            'hash' => $hash,
+            'official_core_verified' => $this->isOfficialCoreMatch($path, $hash),
+            'official_plugin_verified' => $this->isOfficialPluginMatch($path, $hash),
+        ];
+    }
+
+    private function isOfficialCoreMatch(string $path, string $hash): bool
+    {
+        if ($hash === '' || !$this->isLikelyCoreFile($path)) {
+            return false;
+        }
+
+        $version = function_exists('get_bloginfo') ? (string) get_bloginfo('version') : '';
+
+        try {
+            return (new CoreFileVerifier($this->storage, $this->rootDir, $version))->isOfficialCoreMatch($path, $hash);
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
+    private function isOfficialPluginMatch(string $path, string $hash): bool
+    {
+        if ($hash === '' || strpos($path, 'wp-content/plugins/') !== 0) {
+            return false;
+        }
+
+        try {
+            return PluginFileVerifier::fromWordPress()->isOfficialPluginMatch($path, $hash);
+        } catch (\Throwable $error) {
+            return false;
+        }
+    }
+
+    private function readTextContents(string $source): string
+    {
+        if (!$this->isTextCandidate($source)) {
+            return '';
+        }
+
+        $contents = file_get_contents($source);
+
+        return is_string($contents) ? $contents : '';
+    }
+
+    private function isEditableTextContents(string $contents): bool
+    {
+        if (strpos($contents, "\0") !== false) {
+            return false;
+        }
+
+        return preg_match('//u', $contents) === 1;
+    }
+
+    private function isTextCandidate(string $filePath): bool
+    {
+        $basename = strtolower(basename($filePath));
+        $extension = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
+
+        if ($basename === '.env' || strpos($basename, '.env.') === 0 || $basename === '.htaccess' || $basename === '.user.ini') {
+            return true;
+        }
+
+        return in_array($extension, ['php', 'phtml', 'phar', 'inc', 'js', 'html', 'htm', 'txt', 'log', 'sql', 'xml', 'json', 'md', 'bak', 'old', 'orig', 'save', 'swp'], true);
+    }
+
+    private function pluginSlug(string $path): string
+    {
+        if (preg_match('~^wp-content/plugins/([^/]+)/~', $path, $matches)) {
+            return (string) $matches[1];
+        }
+
+        return '';
+    }
+
+    private function nowMysql(): string
+    {
+        return function_exists('current_time') ? (string) current_time('mysql', true) : gmdate('Y-m-d H:i:s');
+    }
+
+    private function replaceWordPressHtaccessBlock(string $contents): string
+    {
+        $block = $this->defaultWordPressHtaccessBlock();
+        if (preg_match('~# BEGIN WordPress\b.*?# END WordPress~is', $contents) === 1) {
+            $updated = preg_replace('~# BEGIN WordPress\b.*?# END WordPress~is', $block, $contents, 1);
+            return is_string($updated) ? rtrim($updated) . "\n" : $contents;
+        }
+
+        return $block . "\n\n" . ltrim($contents);
+    }
+
+    private function defaultWordPressHtaccessBlock(): string
+    {
+        return <<<'HTACCESS'
+# BEGIN WordPress
+# The directives (lines) between "BEGIN WordPress" and "END WordPress" are
+# dynamically generated, and should only be modified via WordPress filters.
+# Any changes to the directives between these markers will be overwritten.
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+RewriteBase /
+RewriteRule ^index\.php$ - [L]
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule . /index.php [L]
+</IfModule>
+# END WordPress
+HTACCESS;
+    }
+
+    private function isLikelyCoreFile(string $path): bool
+    {
+        return strpos($path, 'wp-admin/') === 0
+            || strpos($path, 'wp-includes/') === 0
+            || (strpos($path, 'wp-content/') !== 0 && strpos($path, '/') === false);
+    }
+
+    private function isInsideRoot(string $root, string $path): bool
+    {
+        $root = rtrim(str_replace('\\', '/', $root), '/');
+        $path = rtrim(str_replace('\\', '/', $path), '/');
+
+        return $path === $root || strpos($path, $root . '/') === 0;
+    }
+
+    private function quarantineDirectory(string $threatId): string
+    {
+        return $this->storage->baseDir() . '/quarantine/' . preg_replace('/[^a-z0-9_-]/i', '-', $threatId);
+    }
+
+    private function metadataPath(string $threatId): string
+    {
+        return $this->storage->sensitiveFile($this->quarantineDirectory($threatId) . '/metadata.json');
+    }
+
+    /**
+     * @return array<string,mixed>|null
+     */
+    private function metadata(string $threatId): ?array
+    {
+        $path = $this->metadataPath($threatId);
+        $decoded = $this->readJson($path);
+
+        if (empty($decoded) || !$this->verifyMetadataSignature($decoded)) {
+            return null;
+        }
+
+        return $decoded;
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     * @return array<string,mixed>
+     */
+    private function appendQuarantineHistory(array $metadata, string $event, int $userId, string $message): array
+    {
+        $history = isset($metadata['history']) && is_array($metadata['history']) ? $metadata['history'] : [];
+        $history[] = [
+            'event' => $event,
+            'at' => gmdate('c'),
+            'by' => $userId,
+            'message' => $message,
+        ];
+        $metadata['history'] = $history;
+        $metadata['last_event'] = $event;
+        $metadata['last_event_at'] = gmdate('c');
+
+        return $metadata;
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     */
+    private function recordQuarantineEvent(string $threatId, array $metadata, string $event, int $userId, string $message): void
+    {
+        $metadata['status'] = $event;
+        $metadata = $this->appendQuarantineHistory($metadata, $event, $userId, $message);
+        $this->writeMetadata($this->quarantineDirectory($threatId), $metadata);
+    }
+
+    public function recordProtectedQuarantineRestore(string $threatId, string $path, string $restoreId, int $userId): void
+    {
+        $metadata = $this->metadata($threatId);
+        if (($metadata['restore_id'] ?? '') === $restoreId && ($metadata['original_path'] ?? '') === $path
+            && ($metadata['status'] ?? '') !== 'restored') {
+            $metadata['restored_at'] = gmdate('c');
+            $metadata['restored_by'] = $userId;
+            $this->recordQuarantineEvent($threatId, $metadata, 'restored', $userId, $this->text('Quarantined file and its scanner finding were restored.'));
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     */
+    private function quarantinedFileMatchesMetadata(array $metadata, string $source): bool
+    {
+        $expectedHash = strtolower(trim((string) ($metadata['sha256'] ?? '')));
+        if ($expectedHash === '' || !preg_match('/^[a-f0-9]{64}$/', $expectedHash)) {
+            return false;
+        }
+
+        $actualHash = is_file($source) ? hash_file('sha256', $source) : false;
+        if (!is_string($actualHash) || $actualHash === '') {
+            return false;
+        }
+
+        return hash_equals($expectedHash, strtolower($actualHash));
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function readJson(string $path): array
+    {
+        if (!is_file($path)) {
+            return [];
+        }
+
+        $contents = file_get_contents($path);
+        if (!is_string($contents)) {
+            return [];
+        }
+
+        $decoded = \ShieldX\Support\Json::decodeArray($contents);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     * @return array<string,mixed>
+     */
+    private function formatQuarantineHistoryItem(array $metadata, string $file): array
+    {
+        $history = isset($metadata['history']) && is_array($metadata['history']) ? array_values(array_filter($metadata['history'], 'is_array')) : [];
+        $last = !empty($history) ? (array) $history[count($history) - 1] : [];
+        $lastAt = (string) ($last['at'] ?? ($metadata['restored_at'] ?? ($metadata['quarantined_at'] ?? '')));
+
+        return [
+            'threat_id' => (string) ($metadata['threat_id'] ?? basename(dirname($file))),
+            'rule_id' => (string) ($metadata['rule_id'] ?? ''),
+            'type' => (string) ($metadata['type'] ?? ''),
+            'severity' => (string) ($metadata['severity'] ?? ''),
+            'status' => (string) ($metadata['status'] ?? (!empty($metadata['restored_at']) ? 'restored' : 'quarantined')),
+            'original_path' => (string) ($metadata['original_path'] ?? ''),
+            'quarantined_path' => (string) ($metadata['quarantined_path'] ?? ''),
+            'sha256' => (string) ($metadata['sha256'] ?? ''),
+            'size' => (int) ($metadata['size'] ?? 0),
+            'quarantined_at' => (string) ($metadata['quarantined_at'] ?? ''),
+            'restored_at' => (string) ($metadata['restored_at'] ?? ''),
+            'last_event' => (string) ($last['event'] ?? ($metadata['last_event'] ?? 'quarantined')),
+            'last_event_at' => $lastAt,
+            'last_message' => (string) ($last['message'] ?? ''),
+            'history' => $history,
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     */
+    private function writeMetadata(string $directory, array $metadata): void
+    {
+        $metadata['signature'] = [
+            'alg' => 'hmac-sha256',
+            'value' => $this->signMetadata($metadata),
+        ];
+        $json = wp_json_encode($metadata, JSON_PRETTY_PRINT);
+        if (is_string($json)) {
+            $path = $this->storage->sensitiveFile($directory . '/metadata.json', true);
+            if ($path === '' || file_put_contents($path, $json . "\n", LOCK_EX) === false) {
+                throw new \RuntimeException('Quarantine metadata could not be saved.');
+            }
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     */
+    private function signMetadata(array $metadata): string
+    {
+        unset($metadata['signature']);
+        $this->sortRecursive($metadata);
+        $json = wp_json_encode($metadata, JSON_UNESCAPED_SLASHES);
+
+        return is_string($json) ? hash_hmac('sha256', $json, $this->metadataSignatureKey()) : '';
+    }
+
+    /**
+     * @param array<string,mixed> $metadata
+     */
+    private function verifyMetadataSignature(array $metadata): bool
+    {
+        $signature = isset($metadata['signature']) && is_array($metadata['signature'])
+            ? $metadata['signature']
+            : [];
+        $value = (string) ($signature['value'] ?? '');
+
+        return $value !== '' && hash_equals($this->signMetadata($metadata), $value);
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     */
+    private function sortRecursive(array &$payload): void
+    {
+        ksort($payload);
+        foreach ($payload as &$value) {
+            if (is_array($value)) {
+                $this->sortRecursive($value);
+            }
+        }
+        unset($value);
+    }
+
+    private function metadataSignatureKey(): string
+    {
+        $salt = function_exists('wp_salt') ? (string) wp_salt('auth') : '';
+
+        return hash('sha256', $salt . '|shieldx-quarantine|' . $this->storage->baseDir(), true);
+    }
+
+    private function makeDirectory(string $path): void
+    {
+        if (is_dir($path)) {
+            return;
+        }
+
+        if (function_exists('wp_mkdir_p')) {
+            wp_mkdir_p($path);
+            return;
+        }
+
+        mkdir($path, 0755, true);
+    }
+
+    private function pathIsWritable(string $path): bool
+    {
+        if (function_exists('wp_is_writable')) {
+            return wp_is_writable($path);
+        }
+
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_is_writable -- Unit tests can run without WordPress; production uses wp_is_writable() above.
+        return is_writable($path);
+    }
+
+    private function moveFile(string $source, string $target): bool
+    {
+        $permissions = is_file($source) ? (fileperms($source) & 0777) : null;
+
+        if (rename($source, $target)) {
+            return true;
+        }
+
+        if (copy($source, $target)) {
+            if (is_int($permissions)) {
+                $this->filesystem->chmod($target, $permissions, $this->rootDir);
+            }
+
+            if (unlink($source)) {
+                return true;
+            }
+
+            unlink($target);
+            return false;
+        }
+
+        return false;
+    }
+}

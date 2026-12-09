@@ -1,0 +1,9 @@
+{
+  "schema": "shieldx.threat-intelligence-release.v1",
+  "catalog_sequence": 9,
+  "version": "2026.12.03.1",
+  "candidates": "scripts/threat-intelligence/curation/2026-10-memory-release/candidates-2026-11-21.json",
+  "approvals": "scripts/threat-intelligence/curation/2026-10-memory-release/approvals-2026-11-21.json",
+  "test_report": "scripts/threat-intelligence/curation/2026-10-memory-release/test-report-2026-11-21.json",
+  "require_legacy_bundle": true
+}

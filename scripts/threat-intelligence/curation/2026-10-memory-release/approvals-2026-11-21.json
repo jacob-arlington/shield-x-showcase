@@ -1,0 +1,159 @@
+{
+    "schema": "shieldx.virtual-patch-approvals.v1",
+    "approvals": [
+        {
+            "id": "SX-VP-3CE99B9DB02115F6",
+            "definition_hash": "1194114113640cb6e191700133aa6d1d756aab6fdc787e261d56043db5fbae0c",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "6f08cce7fbc3bf4f3d91c033e0cdf03c38d2881ec64c66a8e8ac7ae85d6e4a5f",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-CB6D70CE1F1706D8",
+            "definition_hash": "700480ba38c996825773696342110d746bb548ff0406f42a9b70c12d0674f4c6",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "9484bcba37d361092c2fa98acd8ddd215c919b6d22be9e6595cc23d961b2c9cf",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-4C59454674131FB6",
+            "definition_hash": "d9fcc0522e92ccdc0926d5c2e3321ec6e6071f7ebffd025a7ccc1420e5e3cf3b",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "d064c09a34ad550c5ca5f6af5e1930e379d31c133edb849aabc8385337487968",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-BC3DB305A6B970BD",
+            "definition_hash": "af59d79a7fc062df951b62e1871062be4b0de18324c07bb29df4d75d49439380",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "568d6cb7c3fa5eacfe8d010ab6c360668a7ca03984624fd2ab8ddb454605e10e",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-27B6FFF4087740F1",
+            "definition_hash": "74defc338e34e66d0514e04c513272a6b7887f721a79bdf9dcb2ba37de29a6d0",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "0ccede49eb352b81372ebdadbfe65185de7c508d29524730198c57f995411016",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-D504356649D71FB1",
+            "definition_hash": "b3b1bf642e6cba5f5871a48149724f01d5b51de7bd42cc310c7ea99da9f7c0b5",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "5b8cb435a2574235e4a8ad73ca5522d697b51ca6cf49c1310e890b2805d94413",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-6A65663C058F6AFE",
+            "definition_hash": "d2edee27c79c012d22e8b1fbab3a7e987c94fac4ab4e7955fa34261b062e7552",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "5d2ab59f941dfbab20da0233ae371971d776c1fdb069ef4304beb0e3016c0142",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-240F01AC56B6AD16",
+            "definition_hash": "104390dad5b6fb3036524efa683525e928f12dd6ac58540b841185309cdd3fd2",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "8000e1b9dc5ab22e8b29c959c70c959489fbd114509098e18d40cae242751e0a",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        },
+        {
+            "id": "SX-VP-FC279D1118429984",
+            "definition_hash": "3f3c7b975ad59d42ffeee6a76f9e51e1413e0a670c46d7a939df0256be916972",
+            "approved": true,
+            "approved_by": "Codex security review: expiry-only renewal of unchanged previously approved matcher",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_approval": {
+                "approved_by": "Codex release maintenance: expiry-only renewal of unchanged approved matcher",
+                "definition_hash": "b2de9d436b2ca923b744ef9504c0c9bcae25c183ea82f8d90675426bba89e948",
+                "test_report": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+            }
+        }
+    ],
+    "revocations": [
+        {
+            "id": "SX-VP-FF2AFD2FF311A0BC",
+            "revision": 1,
+            "repository_id": "plugin:elementor",
+            "selector": "<4.0.5",
+            "reason": "Withdrawn because the matcher could block legitimate script-bearing Elementor editor content.",
+            "approved": true,
+            "approved_by": "Codex security review: unchanged previously approved revocation",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-656F6C0CEE31A12E",
+            "revision": 1,
+            "repository_id": "plugin:hostinger",
+            "selector": "<1.9.8",
+            "reason": "Withdrawn because the route-only matcher could block the legitimate Hostinger publish action.",
+            "approved": true,
+            "approved_by": "Codex security review: unchanged previously approved revocation",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-74AC02EC9E3ACBF4",
+            "revision": 3,
+            "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+            "selector": "<5.9.9.8",
+            "reason": "Withdrawn because the route-only matcher could block legitimate notification deletion.",
+            "approved": true,
+            "approved_by": "Codex security review: unchanged previously approved revocation",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-F0647E588631FE66",
+            "revision": 2,
+            "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+            "selector": "<5.9.9.8",
+            "reason": "Superseded by the reproducible curated definition.",
+            "approved": true,
+            "approved_by": "Codex security review: unchanged previously approved revocation",
+            "test_report": "07a63b94a041fb9d97176eeb7081f6f1e440299862de5d4f2ac6989f4f7978eb",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        }
+    ]
+}

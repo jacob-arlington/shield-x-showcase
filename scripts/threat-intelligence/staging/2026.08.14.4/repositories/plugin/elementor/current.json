@@ -1,0 +1,58 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:elementor",
+    "component": {
+        "type": "plugin",
+        "slug": "elementor"
+    },
+    "type": "full",
+    "sequence": 1,
+    "base_sequence": 0,
+    "version": "2026.08.14.4",
+    "issued_at": "2026-08-14T06:12:35+00:00",
+    "expires_at": "2026-08-21T06:12:35+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-FF2AFD2FF311A0BC",
+            "revision": 1,
+            "title": "Elementor form-encoded REST stored XSS",
+            "severity": "medium",
+            "cves": [
+                "CVE-2026-6127"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "elementor",
+                "affected_versions": "<4.0.5",
+                "fixed_in": "4.0.5"
+            },
+            "matcher": {
+                "methods": [
+                    "PATCH",
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-json/wp/v2/"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:_elementor_data|%5Felementor%5Fdata)[\\s\\S]{0,32768}(?:<|%3C)(?:script|svg|img|iframe)\\b~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2026-6127",
+                    "https://plugins.trac.wordpress.org/browser/elementor/tags/4.0.4/modules/wp-rest/classes/elementor-post-meta.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-09-30T00:00:00+00:00",
+            "definition_hash": "4c5fa5fcdacfc348ec3432265cae93342a9880c2f5fe3b84066407cfd2d42785"
+        }
+    ],
+    "revocations": [],
+    "signature": "jfRp4Zv/fgBl+8uS74OlHy3gL/dvLwiZP1eeKud+EJucfNUbn7C4nsJFlkxnx4cu63dPVYMeKJ2H6KGQPDtdYJ2Wh/OMh6K+0rvZfV/p0h7InECC7jIoKU+pDyXXCwtN8i3iO3FGt+suDEkcDUxonKOalMaCph+oE6mMWkrEyNszDkvKjRc/9C2w2P6KQAcLWudhUFtZNI8zMIT+6oPEkXk6DE5RHgP/fTiG8kR9Ofpq5zBgGUtaYE7OuC1jT1UuzNbcuFlTJBDSVXcHga4/L6HN8TcywRwjBBh2TPVxc8NmrMxJRfA+PS/UsDwGyGN+KoKRfwXKmeEJSGNhJVVG1g7WTlxnHvaOZ3kuiG4lxVXDYjzzlFQpVIR5UwG94Xn8xgtcyEqu7Vg/Ol/UIuSjzXet57l6qKYCxsQ1fcR4nf/9UzXYLGcoIDn1u2bUJbdzPIhDX37kMdmmR/o++iKqjFyWWDVZ01jkzHCzBuJaSaFAE9gcIrD9C5J6QTcMt9pk"
+}

@@ -1,0 +1,804 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Storage;
+
+defined('ABSPATH') || exit;
+
+// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_is_writable,WordPress.WP.AlternativeFunctions.file_system_operations_mkdir,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- SHIELD-X manages its own local storage tree under uploads for logs, cache, quarantine, and restore data.
+
+use ShieldX\Support\Json;
+use ShieldX\Support\WordPressPaths;
+
+final class FileStorage
+{
+    public const EXPOSURE_OPTION = 'shieldx_storage_exposed';
+    public const FALLBACK_NAMES_OPTION = 'shieldx_fallback_names_used';
+    private const MARKER_FILE = '.shield-x-storage.json';
+    private const MARKER_VERSION = 2;
+
+    /**
+     * Per-request guard. Most SHIELD-X request paths need storage paths, but
+     * only the first call should touch every directory/protection file.
+     *
+     * @var array<string,bool>
+     */
+    private static $ensured = [];
+
+    /** @var string|null */
+    private static $wordpressBaseDir;
+    private static $wordpressExposed = false;
+    private $exposed;
+
+    /** @var string */
+    private $baseDir;
+
+    /**
+     * @var string[]
+     */
+    private $children = ['cache', 'logs', 'profiles', 'jobs', 'jobs-v2', 'restore', 'restore-points', 'lockdown', 'quarantine', 'db-backups', 'shadow', 'remote-storage', 'addons', 'tmp'];
+
+    public function __construct(string $baseDir, bool $exposed = false)
+    {
+        $this->exposed = $exposed;
+        $this->baseDir = rtrim($baseDir, '/\\');
+    }
+
+    public static function fromWordPress(): self
+    {
+        if (self::$wordpressBaseDir !== null) {
+            return new self(self::$wordpressBaseDir, self::$wordpressExposed);
+        }
+
+        $configured = defined('SHIELDX_STORAGE_DIR') ? (string) constant('SHIELDX_STORAGE_DIR') : '';
+        $configured = self::safeConfiguredStoragePath($configured);
+        if ($configured !== '') {
+            return self::selectStorage($configured, false);
+        }
+
+        $uploadsStorage = self::uploadsStoragePath();
+        $outsideWebRoot = self::outsideWebRootStoragePath();
+
+        if ($outsideWebRoot !== '' && $uploadsStorage !== '' && self::isRecognizedStorageRootAt($outsideWebRoot) && self::isRecognizedStorageRootAt($uploadsStorage)) {
+            if (!self::storagePathHasUserData($outsideWebRoot) && self::storagePathHasUserData($uploadsStorage)) {
+                return self::selectStorage($uploadsStorage, true);
+            }
+
+            return self::selectStorage($outsideWebRoot, false);
+        }
+
+        if ($outsideWebRoot !== '' && self::isRecognizedStorageRootAt($outsideWebRoot)) {
+            return self::selectStorage($outsideWebRoot, false);
+        }
+
+        if ($uploadsStorage !== '' && self::isRecognizedStorageRootAt($uploadsStorage)) {
+            return self::selectStorage($uploadsStorage, true);
+        }
+
+        if ($outsideWebRoot !== '') {
+            return self::selectStorage($outsideWebRoot, false);
+        }
+
+        return self::selectStorage($uploadsStorage !== '' ? $uploadsStorage : sys_get_temp_dir() . '/.shield-x', true);
+    }
+
+    private static function selectStorage(string $path, bool $exposed): self
+    {
+        self::$wordpressBaseDir = $path;
+        self::$wordpressExposed = $exposed;
+        if (!function_exists('get_option')) {
+            return new self($path, $exposed);
+        }
+        if ((bool) get_option(self::EXPOSURE_OPTION, false) !== $exposed) {
+            update_option(self::EXPOSURE_OPTION, $exposed ? 1 : 0, false);
+        }
+        if ($exposed && !get_option(self::FALLBACK_NAMES_OPTION, false)) {
+            update_option(self::FALLBACK_NAMES_OPTION, 1, false);
+        }
+        return new self($path, $exposed);
+    }
+
+    public function ensure(): void
+    {
+        $key = $this->ensureKey();
+        if (isset(self::$ensured[$key])) {
+            return;
+        }
+
+        $this->makeDirectory($this->baseDir);
+
+        foreach ($this->expectedDirectories() as $directory) {
+            $this->makeDirectory($directory);
+        }
+
+        $this->writeProtectionFiles();
+        $this->writeMarkerFile();
+        self::$ensured[$key] = true;
+    }
+
+    public function baseDir(): string
+    {
+        return $this->baseDir;
+    }
+
+    /**
+     * @return string[]
+     */
+    public function expectedDirectories(): array
+    {
+        return array_map(
+            function (string $child): string {
+                return $this->baseDir . '/' . $child;
+            },
+            $this->children
+        );
+    }
+
+    public function isWritable(): bool
+    {
+        return is_dir($this->baseDir) && is_writable($this->baseDir);
+    }
+
+    public function isInsideWebRoot(): bool
+    {
+        $root = WordPressPaths::root();
+        if ($root === '') {
+            return false;
+        }
+
+        $baseReal = realpath($this->baseDir);
+        $rootReal = realpath($root);
+        $base = is_string($baseReal) ? $baseReal : $this->baseDir;
+        $root = is_string($rootReal) ? $rootReal : $root;
+
+        return self::pathStartsWith($base, $root);
+    }
+
+    public function logFile(?int $timestamp = null): string
+    {
+        $timestamp = $timestamp ?: time();
+        $date = function_exists('wp_date') ? wp_date('Y-m-d', $timestamp) : gmdate('Y-m-d', $timestamp);
+
+        return $this->sensitiveFile($this->logDirectory() . '/' . $date . '.log', true);
+    }
+
+    public static function logicalFilename(string $path): string
+    {
+        return (string) preg_replace('/^[0-9a-f]{32}-/', '', basename($path));
+    }
+
+    /** Locate manifests in both generations of restore-point storage. */
+    public static function restoreManifests(string $directory): array
+    {
+        $pattern = rtrim($directory, '/\\') . '/restore-*/';
+        $files = array_merge(glob($pattern . 'manifest.json') ?: [], glob($pattern . '*-manifest.json') ?: []);
+        return array_values(array_filter($files, static function (string $path): bool {
+            return self::logicalFilename($path) === 'manifest.json' && !is_link($path) && is_file($path);
+        }));
+    }
+
+    public function restoreManifest(string $directory, bool $forWrite = false): string
+    {
+        return $this->sensitiveFile($directory . '/manifest.json', $forWrite);
+    }
+
+    /** Create a private, same-directory staging file for an atomic write. */
+    public static function temporaryFile(string $directory, string $label): ?string
+    {
+        $path = rtrim($directory, '/\\') . '/' . bin2hex(random_bytes(16)) . '-' . basename($label) . '.tmp';
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Exclusive creation reserves the destination for this writer.
+        $handle = @fopen($path, 'xb');
+        if ($handle === false) {
+            return null;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the empty staging file before returning its path.
+        fclose($handle);
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- The staging file must be private before a caller writes its content.
+        if (!chmod($path, 0600)) {
+            wp_delete_file($path);
+            return null;
+        }
+        return $path;
+    }
+
+    /** Use when the creating operation records the physical path in its manifest. */
+    public function newSensitiveFile(string $path): string
+    {
+        if (!$this->exposed) {
+            return $path;
+        }
+        $name = basename($path);
+        if (strlen($name) > 222) {
+            $name = hash('sha256', $name) . '.data';
+        }
+        return dirname($path) . '/' . bin2hex(random_bytes(16)) . '-' . $name;
+    }
+
+    public function isExposed(): bool
+    {
+        return $this->exposed;
+    }
+
+    /** Preserve names referenced by signed remote manifests, including names at the filesystem length limit. */
+    public function importedFile(string $logical, bool $create = false): string
+    {
+        if (is_link($logical)) {
+            return '';
+        }
+        if (is_file($logical) || (!$create && !is_dir(dirname($logical) . '/.shieldx-imported')) || ($create && !$this->exposed)) {
+            return $logical;
+        }
+        $container = dirname($logical) . '/.shieldx-imported';
+        $directory = $container . '/' . basename($logical);
+        if (is_link($container) || is_link($directory)) {
+            return '';
+        }
+        if (!is_dir($directory)) {
+            if (!$create) {
+                return $logical;
+            }
+            if (!wp_mkdir_p($directory)) {
+                return '';
+            }
+        }
+        $entries = scandir($directory);
+        if ($entries === false) {
+            return '';
+        }
+        $entries = array_values(array_diff($entries, ['.', '..']));
+        if ($entries === []) {
+            return $create ? $directory . '/' . bin2hex(random_bytes(16)) . '-data' : $logical;
+        }
+        $path = $directory . '/' . $entries[0];
+        return count($entries) === 1 && preg_match('/^[a-f0-9]{32}-data$/D', $entries[0]) && is_file($path) && !is_link($path) ? $path : '';
+    }
+
+    public static function importedRelativePath(string $relative): string
+    {
+        return (string) preg_replace('#(?:^|(?<=/))\.shieldx-imported/([^/]+)/[a-f0-9]{32}-data$#D', '$1', $relative);
+    }
+
+    /** Resolve a mandatory file for a resumable operation which cannot proceed without it. */
+    public function requiredSensitiveFile(string $path, bool $forWrite = false): string
+    {
+        $resolved = $this->sensitiveFile($path, $forWrite);
+        if ($resolved === '') {
+            throw new \RuntimeException('The private storage path is unsafe or unavailable.');
+        }
+        return $resolved;
+    }
+
+    /** Resolve a storage-owned logical path. Existing archives can predate the filename index. */
+    public function sensitiveFile(string $path, bool $forWrite = false): string
+    {
+        if (is_link($path)) {
+            return '';
+        }
+        if (is_file($path) || (!$this->exposed && !get_option(self::FALLBACK_NAMES_OPTION, false))) {
+            return $path;
+        }
+        $name = basename($path);
+        if (!preg_match('/^[a-zA-Z0-9._-]+$/D', $name) || !self::pathStartsWith($path, $this->baseDir)) {
+            return '';
+        }
+        $option = 'shieldx_private_name_' . hash('sha256', $path);
+        $prefix = get_option($option, '');
+        $indexedPath = '';
+        if (is_string($prefix) && preg_match('/^[a-f0-9]{32}$/D', $prefix)) {
+            $indexedPath = dirname($path) . '/' . $prefix . '-' . $name;
+            if (is_link($indexedPath)) {
+                return '';
+            }
+            if (is_file($indexedPath)) {
+                return $indexedPath;
+            }
+        }
+        foreach (glob(dirname($path) . '/*-' . $name) ?: [] as $candidate) {
+            if (self::logicalFilename($candidate) === $name && !is_link($candidate) && is_file($candidate)) {
+                return $candidate;
+            }
+        }
+        if ($indexedPath !== '') {
+            return $indexedPath;
+        }
+        if (!$forWrite || !$this->exposed) {
+            return $path;
+        }
+        $prefix = bin2hex(random_bytes(16));
+        global $wpdb;
+        if (isset($wpdb->options) && is_callable([$wpdb, 'prepare']) && is_callable([$wpdb, 'query']) && is_callable([$wpdb, 'get_var'])) {
+            // The unique option_name indexes the first writer. add_option can replace the winner on a duplicate key.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- A unique option row elects one filename prefix across concurrent writers.
+            $inserted = $wpdb->query($wpdb->prepare("INSERT IGNORE INTO %i (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $wpdb->options, $option, $prefix));
+            if ($inserted === false) {
+                return '';
+            }
+            if (!$inserted) {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read the winning prefix directly by unique name after losing the insert race.
+                $prefix = $wpdb->get_var($wpdb->prepare('SELECT LEFT(option_value, 33) FROM %i WHERE option_name = %s', $wpdb->options, $option));
+            }
+            wp_cache_delete('notoptions', 'options');
+            wp_cache_delete($option, 'options');
+        } elseif (!add_option($option, $prefix, '', false)) {
+            $prefix = get_option($option, '');
+        }
+        if (!is_string($prefix) || !preg_match('/^[a-f0-9]{32}$/D', $prefix)) {
+            return '';
+        }
+        $indexedPath = dirname($path) . '/' . $prefix . '-' . $name;
+        return is_link($indexedPath) ? '' : $indexedPath;
+    }
+
+    public function logDirectory(): string
+    {
+        return $this->baseDir . '/logs';
+    }
+
+    public function remove(): void
+    {
+        if (!$this->isManagedStorageRoot()) {
+            return;
+        }
+
+        $this->removePath($this->baseDir);
+        unset(self::$ensured[$this->ensureKey()]);
+        if (self::$wordpressBaseDir === $this->baseDir) {
+            self::$wordpressBaseDir = null;
+        }
+    }
+
+    public static function clearRuntimeCache(): void
+    {
+        self::$ensured = [];
+        self::$wordpressBaseDir = null;
+    }
+
+    public function isManagedStorageRoot(): bool
+    {
+        $marker = $this->markerPath();
+        if ($marker === '') {
+            return false;
+        }
+
+        $raw = file_get_contents($marker);
+        $decoded = Json::decodeArray($raw);
+
+        return is_array($decoded) && $this->markerIsValid($decoded);
+    }
+
+    private function makeDirectory(string $path): void
+    {
+        if (is_dir($path)) {
+            return;
+        }
+
+        if (function_exists('wp_mkdir_p')) {
+            wp_mkdir_p($path);
+            return;
+        }
+
+        mkdir($path, 0755, true);
+    }
+
+    private function writeProtectionFiles(): void
+    {
+        $htaccess = $this->baseDir . '/.htaccess';
+        $apacheRules = $this->apacheDenyRules();
+        $existingHtaccess = is_file($htaccess) ? file_get_contents($htaccess) : '';
+        if (!is_string($existingHtaccess) || strpos($existingHtaccess, 'SHIELD-X private storage') === false || strpos($existingHtaccess, 'Require all denied') === false) {
+            // Storage can be pointed at a pre-existing private directory.
+            // Keep unrelated host directives intact and append only the
+            // SHIELD-X protection block.
+            $existingHtaccess = is_string($existingHtaccess) ? rtrim($existingHtaccess) : '';
+            file_put_contents($htaccess, ($existingHtaccess !== '' ? $existingHtaccess . "\n\n" : '') . $apacheRules);
+        }
+
+        $webConfig = $this->baseDir . '/web.config';
+        $iisRules = $this->iisDenyRules();
+        $existingWebConfig = is_file($webConfig) ? file_get_contents($webConfig) : '';
+        if (!is_string($existingWebConfig) || strpos($existingWebConfig, '<authorization>') === false) {
+            file_put_contents($webConfig, $iisRules);
+        }
+
+        $index = $this->baseDir . '/index.php';
+        if (!file_exists($index)) {
+            file_put_contents($index, "<?php\n// Silence is golden.\n");
+        }
+    }
+
+    private function writeMarkerFile(): void
+    {
+        $markerPath = $this->baseDir . '/' . self::MARKER_FILE;
+        $createdAt = gmdate('c');
+        if (is_file($markerPath)) {
+            $existing = file_get_contents($markerPath);
+            $decoded = Json::decodeArray($existing);
+            if (is_array($decoded) && $this->markerIsValid($decoded) && isset($decoded['created_at']) && is_scalar($decoded['created_at'])) {
+                $createdAt = (string) $decoded['created_at'];
+            }
+        }
+
+        $marker = [
+            'product' => 'SHIELD-X',
+            'purpose' => 'private-plugin-storage',
+            'base_dir' => $this->normalizedBaseDir(),
+            'marker_version' => self::MARKER_VERSION,
+            'created_at' => $createdAt,
+            'updated_at' => gmdate('c'),
+        ];
+        $hmac = $this->markerHmac($marker);
+        if ($hmac !== '') {
+            $marker['hmac'] = $hmac;
+        }
+        $json = wp_json_encode($marker, JSON_PRETTY_PRINT);
+        if (is_string($json)) {
+            file_put_contents($markerPath, $json . "\n");
+        }
+    }
+
+    private function ensureKey(): string
+    {
+        return strtolower(str_replace('\\', '/', $this->baseDir));
+    }
+
+    private static function outsideWebRootStoragePath(): string
+    {
+        $root = WordPressPaths::root();
+        if ($root === '') {
+            return '';
+        }
+
+        $rootReal = realpath($root);
+        $root = is_string($rootReal) ? $rootReal : $root;
+        $root = rtrim($root, '/\\');
+        if ($root === '') {
+            return '';
+        }
+
+        $parent = dirname($root);
+        if ($parent === '' || $parent === '.' || self::pathStartsWith($parent, $root)) {
+            return '';
+        }
+
+        $candidate = $parent . DIRECTORY_SEPARATOR . 'shield-x-storage';
+        if (!self::privateCandidate($candidate)) {
+            return '';
+        }
+        if (is_dir($candidate)) {
+            return is_writable($candidate) ? $candidate : '';
+        }
+
+        return is_writable($parent) ? $candidate : '';
+    }
+
+    private static function uploadsStoragePath(): string
+    {
+        $base = self::uploadsBaseDir();
+
+        return $base !== '' ? rtrim($base, '/\\') . '/.shield-x' : '';
+    }
+
+    private static function isRecognizedStorageRootAt(string $path): bool
+    {
+        return (new self($path))->hasRecognizedStorageMarker();
+    }
+
+    private function hasRecognizedStorageMarker(): bool
+    {
+        $marker = $this->markerPath();
+        if ($marker === '') {
+            return false;
+        }
+
+        $raw = file_get_contents($marker);
+        $decoded = Json::decodeArray($raw);
+
+        return is_array($decoded) && $this->markerIsValid($decoded);
+    }
+
+    /**
+     * @param array<string,mixed> $marker
+     */
+    private function markerIsValid(array $marker): bool
+    {
+        if (
+            (string) ($marker['product'] ?? '') !== 'SHIELD-X'
+            || (string) ($marker['purpose'] ?? '') !== 'private-plugin-storage'
+            || (string) ($marker['base_dir'] ?? '') !== $this->normalizedBaseDir()
+        ) {
+            return false;
+        }
+
+        if ((int) ($marker['marker_version'] ?? 0) !== self::MARKER_VERSION || !isset($marker['hmac']) || !is_scalar($marker['hmac'])) {
+            return false;
+        }
+
+        $expected = $this->markerHmac($marker);
+
+        return $expected !== '' && hash_equals($expected, (string) $marker['hmac']);
+    }
+
+    /**
+     * @param array<string,mixed> $marker
+     */
+    private function markerHmac(array $marker): string
+    {
+        $key = function_exists('wp_salt') ? (string) wp_salt('secure_auth') : '';
+        if ($key === '') {
+            return '';
+        }
+
+        $payload = implode("\n", [
+            'v' . self::MARKER_VERSION,
+            (string) ($marker['product'] ?? ''),
+            (string) ($marker['purpose'] ?? ''),
+            (string) ($marker['base_dir'] ?? ''),
+            (string) ($marker['created_at'] ?? ''),
+            (string) ($marker['updated_at'] ?? ''),
+        ]);
+
+        return hash_hmac('sha256', $payload, $key);
+    }
+
+    private static function storagePathHasUserData(string $path): bool
+    {
+        if (!is_dir($path)) {
+            return false;
+        }
+
+        try {
+            $iterator = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::SELF_FIRST
+            );
+        } catch (\Exception $error) {
+            return false;
+        }
+
+        $root = rtrim(str_replace('\\', '/', $path), '/');
+        foreach ($iterator as $item) {
+            if (!$item instanceof \SplFileInfo || !$item->isFile()) {
+                continue;
+            }
+
+            $itemPath = str_replace('\\', '/', $item->getPathname());
+            $relative = ltrim(substr($itemPath, strlen($root)), '/');
+            if (in_array($relative, ['.htaccess', 'web.config', 'index.php', self::MARKER_FILE], true)) {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    private static function safeConfiguredStoragePath(string $path): string
+    {
+        $path = trim($path);
+        if ($path === '' || strpos($path, "\0") !== false) {
+            return '';
+        }
+
+        $path = rtrim(str_replace('\\', '/', $path), '/');
+        if ($path === '' || preg_match('~^(?:[A-Za-z]:)?/$~', $path) === 1) {
+            return '';
+        }
+        if (preg_match('~(?:^|/)\.\.(?:/|$)~', $path) === 1) {
+            return '';
+        }
+
+        $basename = strtolower(basename($path));
+        if (strpos($basename, 'shield-x') === false) {
+            return '';
+        }
+
+        $blocked = array_filter([
+            WordPressPaths::root(),
+            WordPressPaths::contentDir(),
+            self::uploadsBaseDir(),
+            sys_get_temp_dir(),
+        ]);
+
+        foreach ($blocked as $blockedPath) {
+            if (self::sameNormalizedPath($path, (string) $blockedPath)) {
+                return '';
+            }
+        }
+
+        // Never let an opt-in override turn the plugin directory (or the
+        // WordPress plugins directory that contains it) into runtime storage.
+        // Unlike the exact-match root/temp guards above, descendants are also
+        // unsafe here because plugin updates replace plugin files.
+        $pluginsDirectory = WordPressPaths::pluginParentDir();
+        if ($pluginsDirectory !== '' && self::pathStartsWith($path, $pluginsDirectory)) {
+            return '';
+        }
+
+        return self::privateCandidate($path) ? $path : '';
+    }
+
+    private static function ownSiteConfigDirectory(string $siteRoot): string
+    {
+        $root = $siteRoot !== '' ? realpath($siteRoot) : false;
+        if ($root === false || is_file($root . '/wp-config.php')) {
+            return '';
+        }
+        $parent = dirname($root);
+        return is_file($parent . '/wp-config.php') && !is_file($parent . '/wp-settings.php') ? $parent : '';
+    }
+
+    private static function privateCandidate(string $path, string $siteRoot = ''): bool
+    {
+        if (!preg_match('~^(?:/|[A-Za-z]:[/\\\\])~', $path)) {
+            return false;
+        }
+        $ancestor = $path;
+        $missing = [];
+        while (!is_dir($ancestor)) {
+            if (is_link($ancestor) || file_exists($ancestor) || dirname($ancestor) === $ancestor) {
+                return false;
+            }
+            array_unshift($missing, basename($ancestor));
+            $ancestor = dirname($ancestor);
+        }
+        $canonical = realpath($ancestor);
+        if ($canonical === false || is_link($path)) {
+            return false;
+        }
+        $target = $canonical . ($missing ? '/' . implode('/', $missing) : '');
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Canonical host path used for a directory boundary check.
+        $documentRoot = (string) ($_SERVER['DOCUMENT_ROOT'] ?? '');
+        foreach (array_filter([$documentRoot, WordPressPaths::root()]) as $root) {
+            $realRoot = realpath($root);
+            if ($realRoot === false || self::pathStartsWith($target, $realRoot)) {
+                return false;
+            }
+        }
+        $ownConfig = self::ownSiteConfigDirectory($siteRoot !== '' ? $siteRoot : WordPressPaths::root());
+        for ($dir = $canonical; ; $dir = dirname($dir)) {
+            if ((is_file($dir . '/wp-config.php') && ($ownConfig === '' || !self::sameNormalizedPath($dir, $ownConfig))) || is_file($dir . '/wp-load.php') || is_dir($dir . '/wp-includes')
+                || (is_file($dir . '/index.php') && !($dir === $canonical && !$missing && self::isRecognizedStorageRootAt($dir)))) {
+                return false;
+            }
+            if ($dir === dirname($dir)) {
+                return true;
+            }
+        }
+    }
+
+    private static function uploadsBaseDir(): string
+    {
+        $uploads = function_exists('wp_upload_dir') ? wp_upload_dir(null, false) : [];
+
+        return isset($uploads['basedir']) && is_string($uploads['basedir']) ? $uploads['basedir'] : '';
+    }
+
+    private static function sameNormalizedPath(string $left, string $right): bool
+    {
+        $leftReal = realpath($left);
+        $rightReal = realpath($right);
+        $left = is_string($leftReal) ? $leftReal : $left;
+        $right = is_string($rightReal) ? $rightReal : $right;
+
+        return rtrim(str_replace('\\', '/', $left), '/') === rtrim(str_replace('\\', '/', $right), '/');
+    }
+
+    private static function pathStartsWith(string $path, string $prefix): bool
+    {
+        $path = rtrim(str_replace('\\', '/', $path), '/');
+        $prefix = rtrim(str_replace('\\', '/', $prefix), '/');
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $path = strtolower($path);
+            $prefix = strtolower($prefix);
+        }
+
+        return $path === $prefix || strpos($path, $prefix . '/') === 0;
+    }
+
+    private function markerPath(): string
+    {
+        $marker = $this->baseDir . '/' . self::MARKER_FILE;
+
+        return is_file($marker) ? $marker : '';
+    }
+
+    private function apacheDenyRules(): string
+    {
+        return "# SHIELD-X private storage\n"
+            . "<IfModule mod_authz_core.c>\n"
+            . "    Require all denied\n"
+            . "</IfModule>\n"
+            . "<IfModule !mod_authz_core.c>\n"
+            . "    Order allow,deny\n"
+            . "    Deny from all\n"
+            . "</IfModule>\n";
+    }
+
+    private function iisDenyRules(): string
+    {
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            . "<configuration>\n"
+            . "  <system.webServer>\n"
+            . "    <directoryBrowse enabled=\"false\" />\n"
+            . "    <security>\n"
+            . "      <authorization>\n"
+            . "        <remove users=\"*\" roles=\"\" verbs=\"\" />\n"
+            . "        <add accessType=\"Deny\" users=\"*\" />\n"
+            . "      </authorization>\n"
+            . "    </security>\n"
+            . "  </system.webServer>\n"
+            . "</configuration>\n";
+    }
+
+    private function removePath(string $path): void
+    {
+        if (!file_exists($path)) {
+            return;
+        }
+
+        if (is_file($path) || is_link($path)) {
+            if (!$this->canDeletePath($path)) {
+                return;
+            }
+
+            if (function_exists('wp_delete_file')) {
+                wp_delete_file($path);
+            } else {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Unit tests can run without WordPress; production uses wp_delete_file() above.
+                unlink($path);
+            }
+            return;
+        }
+
+        $items = scandir($path);
+        if ($items === false) {
+            return;
+        }
+
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+
+            $this->removePath($path . DIRECTORY_SEPARATOR . $item);
+        }
+
+        if ($this->canDeletePath($path) && $this->directoryIsEmpty($path)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Storage cleanup removes SHIELD-X-owned directories after child files are removed.
+            rmdir($path);
+        }
+    }
+
+    private function canDeletePath(string $path): bool
+    {
+        $parent = dirname($path);
+
+        return is_writable($path) || ($parent !== '' && is_writable($parent));
+    }
+
+    private function normalizedBaseDir(): string
+    {
+        $real = realpath($this->baseDir);
+        $path = is_string($real) && $real !== '' ? $real : $this->baseDir;
+
+        return rtrim(str_replace('\\', '/', $path), '/');
+    }
+
+    private function directoryIsEmpty(string $path): bool
+    {
+        $items = scandir($path);
+        if ($items === false) {
+            return false;
+        }
+
+        foreach ($items as $item) {
+            if ($item !== '.' && $item !== '..') {
+                return false;
+            }
+        }
+
+        return true;
+    }
+}

@@ -1,0 +1,607 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Tests;
+
+use PHPUnit\Framework\TestCase;
+use ShieldX\Scanner\PluginFileVerifier;
+use ShieldX\Scanner\ComponentProvenance;
+use ShieldX\Storage\FileStorage;
+
+final class PluginFileVerifierTest extends TestCase
+{
+    /** @var string */
+    private $rootDir;
+
+    /** @var string */
+    private $storageDir;
+
+    /** @var string */
+    private $archivePath;
+
+    protected function setUp(): void
+    {
+        if (!class_exists('\ZipArchive')) {
+            self::markTestSkipped('ZipArchive extension is required for plugin package verifier tests.');
+        }
+
+        $base = sys_get_temp_dir() . '/shieldx-plugin-verify-test-' . bin2hex(random_bytes(6));
+        $this->rootDir = $base . '/site';
+        $this->storageDir = $base . '/storage';
+        $this->archivePath = $base . '/example.1.2.3.zip';
+
+        mkdir($this->rootDir . '/wp-content/plugins/example', 0777, true);
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', "<?php\n// official plugin\n");
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/large.log', $this->largePluginText('official'));
+
+        $this->createArchive($this->archivePath, [
+            'example/example.php' => "<?php\n// official plugin\n",
+            'example/readme.txt' => "Example plugin\n",
+            'example/assets/pad.txt' => str_repeat('x', 512),
+            'example/large.log' => $this->largePluginText('official'),
+        ]);
+
+        $GLOBALS['shieldx_test_plugins'] = [
+            'example/example.php' => [
+                'Name' => 'Example Plugin',
+                'Version' => '1.2.3',
+                'PluginURI' => 'https://wordpress.org/plugins/example/',
+            ],
+        ];
+        $GLOBALS['shieldx_test_current_user_can'] = true;
+    }
+
+    protected function tearDown(): void
+    {
+        unset($GLOBALS['shieldx_test_plugins'], $GLOBALS['shieldx_test_current_user_can']);
+        $this->removePath(dirname($this->rootDir));
+    }
+
+    public function testPrepareBuildsOfficialPluginHashesAndMatchesInstalledFile(): void
+    {
+        $verifier = $this->verifier();
+        $state = $verifier->prepareAllInstalled(true);
+
+        self::assertSame(1, $state['installed_count']);
+        self::assertSame(1, $state['prepared_count']);
+        self::assertGreaterThanOrEqual(2, $state['hash_count']);
+        self::assertTrue($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testPrepareRetainsOnlyHashMetadataInPrivateStorage(): void
+    {
+        $state = $this->verifier()->prepareAllInstalled(true);
+
+        self::assertFileExists((string) ($state['state_file'] ?? ''));
+        self::assertFalse(is_dir($this->storageDir . '/cache/plugin-packages'));
+        self::assertFalse(is_dir($this->storageDir . '/cache/plugin-hashes/example'));
+    }
+
+    public function testPreparedPluginStateIsMemoizedWithinTheVerifierInstance(): void
+    {
+        $verifier = $this->verifier();
+        $state = $verifier->prepareAllInstalled(true);
+        self::assertFileExists((string) ($state['state_file'] ?? ''));
+
+        unlink((string) $state['state_file']);
+
+        self::assertTrue($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testTamperedPluginHashManifestIsTreatedAsAbsent(): void
+    {
+        $verifier = $this->verifier();
+        $state = $verifier->prepareAllInstalled(true);
+        $statePath = (string) ($state['state_file'] ?? '');
+        $manifest = json_decode((string) file_get_contents($statePath), true);
+        self::assertIsArray($manifest);
+        $manifest['plugins']['example']['hashes']['example.php'] = str_repeat('0', 64);
+        file_put_contents($statePath, (string) json_encode($manifest, JSON_PRETTY_PRINT) . "\n");
+
+        $fresh = $this->verifier();
+
+        self::assertSame(0, $fresh->state()['prepared_count']);
+        self::assertFalse($fresh->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testChangedPluginFileDoesNotMatchOfficialPackageHash(): void
+    {
+        $verifier = $this->verifier();
+        $verifier->prepareAllInstalled(true);
+
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', "<?php\n// modified plugin\n");
+
+        self::assertFalse($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testCompareFileShowsInstalledAndOfficialPluginCopies(): void
+    {
+        $verifier = $this->verifier();
+        $verifier->prepareAllInstalled(true);
+
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', "<?php\n// modified plugin\n");
+
+        $compare = $verifier->compareFile('wp-content/plugins/example/example.php');
+
+        self::assertTrue($compare['eligible']);
+        self::assertTrue($compare['local_exists']);
+        self::assertTrue($compare['clean_exists']);
+        self::assertFalse($compare['matches']);
+        self::assertSame('Example Plugin', $compare['plugin_name']);
+        self::assertSame('1.2.3', $compare['plugin_version']);
+        self::assertSame(2, $compare['first_changed_line']);
+        self::assertNotSame($compare['local_hash'], $compare['clean_hash']);
+        self::assertNotEmpty($compare['local_excerpt']);
+        self::assertNotEmpty($compare['clean_excerpt']);
+    }
+
+    public function testCompareFileUsesWindowedExcerptForLargeTextFiles(): void
+    {
+        $verifier = $this->verifier();
+        $verifier->prepareAllInstalled(true);
+
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/large.log', $this->largePluginText('modified', 650));
+
+        $compare = $verifier->compareFile('wp-content/plugins/example/large.log');
+        $localLines = array_map(static function (array $line): int {
+            return (int) $line['line'];
+        }, $compare['local_excerpt']);
+
+        self::assertSame(650, $compare['first_changed_line']);
+        self::assertSame(720, $compare['local_line_count']);
+        self::assertTrue($compare['excerpt_windowed']);
+        self::assertContains(1, $localLines);
+        self::assertContains(500, $localLines);
+        self::assertContains(650, $localLines);
+        self::assertLessThan(560, count($compare['local_excerpt']));
+    }
+
+    public function testPrepareUploadedPluginPackageRequiresMatchingPluginHeader(): void
+    {
+        $pluginBody = "<?php\n/*\nPlugin Name: Example Plugin\nVersion: 1.2.3\n*/\n// uploaded clean plugin\n";
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', $pluginBody);
+        $manualArchive = dirname($this->archivePath) . '/manual-example.zip';
+        $this->createArchive($manualArchive, [
+            'example/example.php' => $pluginBody,
+            'example/readme.txt' => "Manual example package\n",
+        ]);
+
+        $verifier = $this->verifier();
+        $entry = $verifier->prepareUploadedPluginPackage('example', $manualArchive, 'example.zip');
+
+        self::assertSame('manual_upload', $entry['source']);
+        self::assertSame('1.2.3', $entry['version']);
+        self::assertTrue($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+        self::assertFalse(is_dir($this->storageDir . '/cache/plugin-packages'));
+    }
+
+    public function testPrepareUploadedPluginPackageRejectsWrongVersion(): void
+    {
+        $manualArchive = dirname($this->archivePath) . '/wrong-version.zip';
+        $this->createArchive($manualArchive, [
+            'example/example.php' => "<?php\n/*\nPlugin Name: Example Plugin\nVersion: 9.9.9\n*/\n",
+        ]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('does not match the installed version 1.2.3');
+
+        $this->verifier()->prepareUploadedPluginPackage('example', $manualArchive, 'wrong-version.zip');
+    }
+
+    public function testPrepareUploadedPluginPackageRejectsOversizedArchiveBeforeCopying(): void
+    {
+        $oversizedArchive = dirname($this->archivePath) . '/oversized.zip';
+        $handle = fopen($oversizedArchive, 'c+b');
+        self::assertIsResource($handle);
+        fseek($handle, 67108864);
+        fwrite($handle, 'x');
+        fclose($handle);
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('64 MB safety limit');
+
+        $this->verifier()->prepareUploadedPluginPackage('example', $oversizedArchive, 'oversized.zip');
+    }
+
+    public function testPluginPackageExtractionRefusesDestinationOutsidePrivateStorage(): void
+    {
+        $outside = dirname($this->rootDir) . '/outside-extraction';
+        mkdir($outside, 0777, true);
+        $method = new \ReflectionMethod(PluginFileVerifier::class, 'assertTemporaryWorkspaceDestination');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('inside a SHIELD-X temporary workspace');
+
+        $method->invoke($this->verifier(), $outside);
+    }
+
+    public function testTrustInstalledPluginVersionPersistsHashesWithoutCopyingPluginFiles(): void
+    {
+        $trustedBody = "<?php\n// trusted installed plugin\n";
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', $trustedBody);
+
+        $verifier = $this->verifier();
+        $entry = $verifier->trustInstalledPluginVersion('example');
+
+        self::assertSame('installed_trusted', $entry['source']);
+        self::assertTrue($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+        self::assertFalse(is_dir($this->storageDir . '/cache/plugin-packages'));
+        self::assertFalse(is_dir($this->storageDir . '/cache/plugin-hashes/example'));
+
+        $freshVerifier = $this->verifier();
+        self::assertSame('trusted_installed', (new ComponentProvenance($freshVerifier))->all()[0]['status']);
+        self::assertTrue($freshVerifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', "<?php\n// modified after trust\n");
+
+        self::assertFalse($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testRefreshKeepsAnExplicitInstalledTrustWithoutRecreatingItsPackageFailure(): void
+    {
+        $verifier = $this->verifierWithoutOfficialPackage();
+        $initial = $verifier->prepareAllInstalled(true);
+
+        self::assertCount(1, (array) ($initial['last_result']['errors'] ?? []));
+
+        $verifier->trustInstalledPluginVersion('example');
+
+        $refresh = $this->verifierWithoutOfficialPackage()->prepareAllInstalled(true);
+
+        self::assertSame(1, (int) ($refresh['last_result']['prepared'] ?? 0));
+        self::assertSame([], (array) ($refresh['last_result']['errors'] ?? []));
+        self::assertSame('trusted_installed', (new ComponentProvenance($this->verifier()))->all()[0]['status']);
+    }
+
+    public function testStateAndFailureDetailsExcludePluginsUninstalledSincePackageRefresh(): void
+    {
+        $initial = $this->verifierWithoutOfficialPackage()->prepareAllInstalled(true);
+        $errors = (array) ($initial['last_result']['errors'] ?? []);
+
+        self::assertCount(1, $errors);
+
+        $GLOBALS['shieldx_test_plugins'] = [];
+        $fresh = $this->verifierWithoutOfficialPackage();
+        $state = $fresh->state();
+
+        self::assertSame(0, (int) ($state['installed_count'] ?? -1));
+        self::assertSame([], (array) ($state['last_result']['errors'] ?? []));
+        self::assertSame([], $fresh->packageFailureDetails($errors));
+    }
+
+    public function testStaleRefreshCannotOverwriteAnExplicitInstalledTrust(): void
+    {
+        $staleRefresh = $this->verifierWithoutOfficialPackage();
+        $staleRefresh->state();
+
+        $this->verifier()->trustInstalledPluginVersion('example');
+        $staleRefresh->prepareAllInstalled(true);
+
+        self::assertSame('trusted_installed', (new ComponentProvenance($this->verifier()))->all()[0]['status']);
+    }
+
+    public function testRepeatedInstalledTrustsDoNotRewriteOrResetTheRefreshState(): void
+    {
+        $slugs = ['alpha', 'beta', 'gamma', 'delta'];
+        foreach ($slugs as $index => $slug) {
+            mkdir($this->rootDir . '/wp-content/plugins/' . $slug, 0777, true);
+            file_put_contents(
+                $this->rootDir . '/wp-content/plugins/' . $slug . '/' . $slug . '.php',
+                "<?php\n// installed plugin " . $slug . "\n"
+            );
+            $GLOBALS['shieldx_test_plugins'][$slug . '/' . $slug . '.php'] = [
+                'Name' => ucfirst($slug) . ' Plugin',
+                'Version' => '2.0.' . (string) ($index + 1),
+                'PluginURI' => 'https://example.test/' . $slug,
+            ];
+        }
+
+        $initial = $this->verifierWithoutOfficialPackage()->prepareAllInstalled(true);
+        $statePath = (string) ($initial['state_file'] ?? '');
+        $refreshStateHash = hash_file('sha256', $statePath);
+        self::assertIsString($refreshStateHash);
+        self::assertCount(5, (array) ($initial['last_result']['errors'] ?? []));
+
+        foreach (array_slice($slugs, 0, 3) as $trustedIndex => $slug) {
+            $this->verifierWithoutOfficialPackage()->trustInstalledPluginVersion($slug);
+            $state = $this->verifierWithoutOfficialPackage()->state();
+
+            self::assertSame($trustedIndex + 1, (int) ($state['prepared_count'] ?? 0));
+            self::assertCount(4 - $trustedIndex, (array) ($state['last_result']['errors'] ?? []));
+            self::assertFileExists($this->storageDir . '/profiles/plugin-trust/' . $slug . '.json');
+            self::assertSame($refreshStateHash, hash_file('sha256', $statePath));
+        }
+
+        $provenance = [];
+        foreach ((new ComponentProvenance($this->verifierWithoutOfficialPackage()))->all() as $entry) {
+            $provenance[(string) ($entry['slug'] ?? '')] = (string) ($entry['status'] ?? '');
+        }
+        foreach (array_slice($slugs, 0, 3) as $slug) {
+            self::assertSame('trusted_installed', $provenance[$slug] ?? '');
+        }
+        self::assertSame('unverified', $provenance['delta'] ?? '');
+    }
+
+    public function testIndependentInstalledTrustSurvivesInvalidRefreshState(): void
+    {
+        $this->verifierWithoutOfficialPackage()->prepareAllInstalled(true);
+        $this->verifierWithoutOfficialPackage()->trustInstalledPluginVersion('example');
+
+        $statePath = $this->storageDir . '/cache/plugin-hashes/plugins.json';
+        file_put_contents($statePath, "{invalid refresh state\n");
+
+        $freshVerifier = $this->verifierWithoutOfficialPackage();
+
+        self::assertSame(1, (int) ($freshVerifier->state()['prepared_count'] ?? 0));
+        self::assertSame('trusted_installed', (new ComponentProvenance($freshVerifier))->all()[0]['status']);
+        self::assertTrue($freshVerifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testLargeTrustedInstalledManifestPersistsBeyondTheGenericJsonLimit(): void
+    {
+        $hashes = $this->largeHashManifest();
+        $entry = [
+            'slug' => 'example',
+            'name' => 'Example Plugin',
+            'version' => '1.2.3',
+            'source' => 'installed_trusted',
+            'package_url' => '',
+            'prepared_at' => gmdate('c'),
+            'hashes' => $hashes,
+        ];
+        $method = new \ReflectionMethod(PluginFileVerifier::class, 'writeTrustedInstalledEntry');
+        $method->invoke($this->verifierWithoutOfficialPackage(), $entry);
+
+        $manifestPath = $this->storageDir . '/profiles/plugin-trust/example.json';
+        self::assertFileExists($manifestPath);
+        self::assertGreaterThan(1048576, (int) filesize($manifestPath));
+
+        $freshVerifier = $this->verifierWithoutOfficialPackage();
+        self::assertSame(count($hashes), (int) ($freshVerifier->state()['hash_count'] ?? 0));
+        self::assertSame('trusted_installed', (new ComponentProvenance($freshVerifier))->all()[0]['status']);
+    }
+
+    public function testLargeOfficialPluginStatePersistsBeyondTheGenericJsonLimit(): void
+    {
+        $hashes = $this->largeHashManifest();
+        $entry = [
+            'slug' => 'example',
+            'name' => 'Example Plugin',
+            'version' => '1.2.3',
+            'source' => 'wordpress.org',
+            'package_url' => 'https://downloads.wordpress.org/plugin/example.1.2.3.zip',
+            'prepared_at' => gmdate('c'),
+            'hashes' => $hashes,
+        ];
+        $method = new \ReflectionMethod(PluginFileVerifier::class, 'writeState');
+        $method->invoke($this->verifier(), ['plugins' => ['example' => $entry]]);
+
+        $statePath = $this->storageDir . '/cache/plugin-hashes/plugins.json';
+        self::assertFileExists($statePath);
+        self::assertGreaterThan(1048576, (int) filesize($statePath));
+
+        $freshVerifier = $this->verifier();
+        self::assertSame(count($hashes), (int) ($freshVerifier->state()['hash_count'] ?? 0));
+        self::assertSame('wordpress_org', (new ComponentProvenance($freshVerifier))->all()[0]['status']);
+    }
+
+    public function testPrepareDoesNotInventWordPressOrgPackageUrlWhenMetadataHasNoPackage(): void
+    {
+        $verifier = new PluginFileVerifier(
+            new FileStorage($this->storageDir),
+            $this->rootDir,
+            $this->rootDir . '/wp-content/plugins',
+            static function (): array {
+                return isset($GLOBALS['shieldx_test_plugins']) && is_array($GLOBALS['shieldx_test_plugins'])
+                    ? $GLOBALS['shieldx_test_plugins']
+                    : [];
+            },
+            static function (): object {
+                return (object) [
+                    'version' => '1.2.3',
+                    'versions' => [],
+                ];
+            }
+        );
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('did not provide an official plugin package');
+
+        $verifier->preparePlugin('example', true);
+    }
+
+    public function testStalePackageHashDoesNotApplyAfterPluginVersionChanges(): void
+    {
+        $verifier = $this->verifier();
+        $verifier->prepareAllInstalled(true);
+        $GLOBALS['shieldx_test_plugins']['example/example.php']['Version'] = '1.2.4';
+
+        self::assertFalse($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testPluginProvenanceInvalidatesWhenInstalledVersionChanges(): void
+    {
+        $verifier = $this->verifier();
+        $verifier->prepareAllInstalled(true);
+        $provenance = new ComponentProvenance($verifier);
+
+        self::assertSame('wordpress_org', $provenance->all()[0]['status']);
+
+        $GLOBALS['shieldx_test_plugins']['example/example.php']['Version'] = '1.2.4';
+
+        self::assertSame('unverified', $provenance->all()[0]['status']);
+    }
+
+    public function testPrepareRequiresAdministratorCapability(): void
+    {
+        $GLOBALS['shieldx_test_current_user_can'] = false;
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Administrator permission is required');
+
+        $this->verifier()->prepareAllInstalled(true);
+    }
+
+    public function testRequestNonceUsesExplicitRequestArraysInsteadOfRequestCookieMerge(): void
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- This test deliberately snapshots and replaces request superglobals to verify requestNonce().
+        $originalServer = $_SERVER;
+        $originalPost = $_POST;
+        $originalGet = $_GET;
+        $originalRequest = $_REQUEST;
+
+        try {
+            $method = new \ReflectionMethod(PluginFileVerifier::class, 'requestNonce');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            $_SERVER['REQUEST_METHOD'] = 'POST';
+            $_POST = ['_wpnonce' => 'post-token'];
+            $_GET = ['_wpnonce' => 'get-token'];
+            $_REQUEST = ['_wpnonce' => 'cookie-token'];
+
+            self::assertSame('post-token', $method->invoke($this->verifier()));
+
+            $_SERVER['REQUEST_METHOD'] = 'GET';
+
+            self::assertSame('get-token', $method->invoke($this->verifier()));
+
+            $_SERVER['REQUEST_METHOD'] = 'G<E>T';
+
+            self::assertSame('post-token', $method->invoke($this->verifier()));
+        } finally {
+            $_SERVER = $originalServer;
+            $_POST = $originalPost;
+            $_GET = $originalGet;
+            $_REQUEST = $originalRequest;
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+    }
+
+    private function verifier(): PluginFileVerifier
+    {
+        $archivePath = $this->archivePath;
+
+        return new PluginFileVerifier(
+            new FileStorage($this->storageDir),
+            $this->rootDir,
+            $this->rootDir . '/wp-content/plugins',
+            static function (): array {
+                return isset($GLOBALS['shieldx_test_plugins']) && is_array($GLOBALS['shieldx_test_plugins'])
+                    ? $GLOBALS['shieldx_test_plugins']
+                    : [];
+            },
+            static function (array $plugin): object {
+                $version = (string) ($plugin['version'] ?? '1.2.3');
+
+                return (object) [
+                    'version' => $version,
+                    'download_link' => 'https://downloads.wordpress.org/plugin/example.' . $version . '.zip',
+                    'versions' => [
+                        $version => 'https://downloads.wordpress.org/plugin/example.' . $version . '.zip',
+                    ],
+                ];
+            },
+            static function (string $url, string $archive) use ($archivePath): void {
+                if (!copy($archivePath, $archive)) {
+                    throw new \RuntimeException('Could not copy test plugin archive.');
+                }
+            }
+        );
+    }
+
+    private function verifierWithoutOfficialPackage(): PluginFileVerifier
+    {
+        return new PluginFileVerifier(
+            new FileStorage($this->storageDir),
+            $this->rootDir,
+            $this->rootDir . '/wp-content/plugins',
+            static function (): array {
+                return isset($GLOBALS['shieldx_test_plugins']) && is_array($GLOBALS['shieldx_test_plugins'])
+                    ? $GLOBALS['shieldx_test_plugins']
+                    : [];
+            },
+            static function (): object {
+                return (object) [
+                    'version' => '1.2.3',
+                    'versions' => [],
+                ];
+            }
+        );
+    }
+
+    /**
+     * @return array<string,string>
+     */
+    private function largeHashManifest(): array
+    {
+        $hashes = [];
+        for ($index = 0; $index < 9000; $index++) {
+            $relative = sprintf(
+                'wp-content/plugins/example/assets/generated/%04d-%s.js',
+                $index,
+                str_repeat('x', 40)
+            );
+            $hashes[$relative] = hash('sha256', $relative);
+        }
+
+        return $hashes;
+    }
+
+    private function largePluginText(string $label, int $changedLine = 0): string
+    {
+        $lines = [];
+        for ($line = 1; $line <= 720; $line++) {
+            $lines[] = $line === $changedLine
+                ? 'line ' . $line . ' ' . $label . ' changed payload'
+                : 'line ' . $line . ' official payload';
+        }
+
+        return implode("\n", $lines) . "\n";
+    }
+
+    /**
+     * @param array<string,string> $files
+     */
+    private function createArchive(string $archivePath, array $files): void
+    {
+        $zip = new \ZipArchive();
+        self::assertTrue($zip->open($archivePath, \ZipArchive::CREATE));
+        foreach ($files as $path => $contents) {
+            $zip->addFromString($path, $contents);
+        }
+        $zip->close();
+    }
+
+    private function removePath(string $path): void
+    {
+        if (!file_exists($path)) {
+            return;
+        }
+
+        if (is_file($path) || is_link($path)) {
+            @unlink($path);
+            return;
+        }
+
+        $items = scandir($path);
+        if (!is_array($items)) {
+            return;
+        }
+
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+
+            $this->removePath($path . DIRECTORY_SEPARATOR . $item);
+        }
+
+        @rmdir($path);
+    }
+}

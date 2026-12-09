@@ -1,0 +1,2119 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Tests;
+
+use PHPUnit\Framework\TestCase;
+use ShieldX\Security\MinimalWaf;
+use ShieldX\Security\WafSettings;
+
+final class MinimalWafTest extends TestCase
+{
+    protected function tearDown(): void
+    {
+        $_POST = [];
+        $_FILES = [];
+    }
+
+    public function testRequestTextSanitizerRemovesUnicodeLineSeparators(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'sanitizeRequestText');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        self::assertSame('first second', $method->invoke(null, "first\u{2028}second"));
+        self::assertSame('first second', $method->invoke(null, "first\u{2029}second"));
+    }
+
+    public function testRawUriAndHeaderSurfacesAreInspectedBeforeDisplaySanitization(): void
+    {
+        $server = $_SERVER;
+
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/?q=<script>alert(1)</script>',
+                'QUERY_STRING' => 'q=<script>alert(1)</script>',
+                'REQUEST_METHOD' => 'GET',
+                'REMOTE_ADDR' => '203.0.113.20',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'HTTP_X_TEST' => "safe\r\nX-Injected: yes",
+            ];
+
+            $request = MinimalWaf::requestFromGlobals(new WafSettings(), false);
+            $result = (new MinimalWaf(null, new WafSettings(['mode' => 'enforce'])))->evaluate($request);
+        } finally {
+            $_SERVER = $server;
+        }
+
+        self::assertStringContainsString('<script>', $request['query_string']);
+        self::assertSame('/', $request['path']);
+        self::assertStringContainsString("\r\n", $request['headers']['x-test']);
+        self::assertTrue($result['matched']);
+        self::assertSame('block', $result['action']);
+        self::assertContains('SX-WAF-CRS-003', $result['rules']);
+        self::assertContains('SX-WAF-CRS-006', $result['rules']);
+    }
+
+    public function testBudgetExhaustionBlocksInEnforcingModesAndLogsInMonitorMode(): void
+    {
+        $rules = [
+            [
+                'id' => 'SX-WAF-TEST-BUDGET',
+                'name' => 'Budget probe',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => array_fill(0, 513, '~\\Anever-match\\z~'),
+                'score' => 0,
+                'action' => 'log',
+            ],
+        ];
+
+        foreach (['enforce', 'temporary', 'monitor'] as $mode) {
+            $result = (new MinimalWaf($rules, new WafSettings(['mode' => $mode])))->evaluate([
+                'uri' => '/',
+                'query_string' => 'safe=value',
+                'method' => 'GET',
+            ]);
+
+            self::assertTrue($result['matched'], $mode);
+            self::assertTrue($result['budget_exhausted'], $mode);
+            self::assertSame('pattern_limit', $result['budget_exhausted_reason'], $mode);
+            $expectedAction = in_array($mode, ['enforce', 'temporary'], true) ? 'block' : 'log';
+            self::assertSame($expectedAction, $result['action'], $mode);
+            self::assertTrue($result['would_block'], $mode);
+            self::assertContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['rules'], $mode);
+            if (in_array($mode, ['enforce', 'temporary'], true)) {
+                self::assertContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['blocking_rules'], $mode);
+                self::assertNotContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['challenge_rules'], $mode);
+            } else {
+                self::assertNotContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['blocking_rules'], $mode);
+                self::assertNotContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['challenge_rules'], $mode);
+            }
+        }
+    }
+
+    public function testBudgetExhaustionDoesNotOverrideAGenuineBlockingRule(): void
+    {
+        $rules = [
+            [
+                'id' => 'SX-WAF-TEST-ATTACK',
+                'name' => 'Attack probe',
+                'category' => 'test',
+                'severity' => 'high',
+                'fields' => ['query_string'],
+                'patterns' => ['~dangerous_payload~'],
+                'score' => 100,
+                'action' => 'block',
+            ],
+            [
+                'id' => 'SX-WAF-TEST-BUDGET',
+                'name' => 'Budget probe',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => array_fill(0, 513, '~\Anever-match\z~'),
+                'score' => 0,
+                'action' => 'log',
+            ],
+        ];
+
+        $result = (new MinimalWaf($rules, new WafSettings(['mode' => 'enforce'])))->evaluate([
+            'uri' => '/',
+            'query_string' => 'dangerous_payload',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['budget_exhausted']);
+        self::assertSame('pattern_limit', $result['budget_exhausted_reason']);
+        self::assertSame('block', $result['action']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SX-WAF-TEST-ATTACK', $result['blocking_rules']);
+        self::assertContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['blocking_rules']);
+    }
+
+    public function testEvaluationBudgetReportsTheSpecificExhaustionReason(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'evaluationBudgetReason');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        self::assertSame('pattern_limit', $method->invoke(null, 200.0, 512, 100.0));
+        self::assertSame('time_limit', $method->invoke(null, 100.0, 0, 100.0));
+        self::assertSame('', $method->invoke(null, 200.0, 0, 100.0));
+    }
+
+    public function testPcreFailuresChallengeInEnforceModeInsteadOfFailingOpen(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-PCRE',
+                'name' => 'Broken test rule',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~[~'],
+                'score' => 0,
+                'action' => 'log',
+            ],
+        ], new WafSettings(['mode' => 'enforce']));
+
+        $result = $waf->evaluate([
+            'uri' => '/',
+            'query_string' => 'safe=value',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('challenge', $result['action']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SHIELDX-WAF-PCRE-ERROR', $result['rules']);
+        self::assertContains('SHIELDX-WAF-PCRE-ERROR', $result['challenge_rules']);
+        self::assertNotEmpty($result['pcre_errors']);
+        self::assertSame('SX-WAF-TEST-PCRE', $result['pcre_errors'][0]['rule']);
+        self::assertSame('query_string', $result['pcre_errors'][0]['field']);
+        self::assertNotSame('', $result['pcre_errors'][0]['message']);
+    }
+
+    public function testPcreFailuresRemainLogOnlyOutsideEnforcingModes(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-PCRE',
+                'name' => 'Broken test rule',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~[~'],
+                'score' => 0,
+                'action' => 'log',
+            ],
+        ], new WafSettings(['mode' => 'log_only']));
+
+        $result = $waf->evaluate([
+            'uri' => '/',
+            'query_string' => 'safe=value',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('log', $result['action']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SHIELDX-WAF-PCRE-ERROR', $result['rules']);
+        self::assertNotContains('SHIELDX-WAF-PCRE-ERROR', $result['challenge_rules']);
+        self::assertNotEmpty($result['pcre_errors']);
+    }
+
+    public function testSensitiveParsedFormValuesAreInspectedWithoutReturningTheirContents(): void
+    {
+        $previousServer = $_SERVER;
+        $_SERVER = [
+            'REQUEST_METHOD' => 'POST',
+            'REQUEST_URI' => '/wp-admin/admin-ajax.php',
+            'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+            'HTTP_USER_AGENT' => 'Mozilla',
+        ];
+        $settings = new WafSettings(['mode' => 'enforce']);
+        $waf = new MinimalWaf([[
+            'id' => 'fixture-form-value',
+            'fields' => ['body'],
+            'patterns' => ['~fixture-form-marker~'],
+        ]], $settings);
+
+        try {
+            foreach (['email', 'token', 'first_name', 'pwd'] as $field) {
+                $_POST = ['action' => 'fixture_save', $field => 'fixture-form-marker'];
+                $result = $waf->evaluate(MinimalWaf::requestFromGlobals($settings));
+
+                self::assertSame('block', $result['action'], $field);
+                self::assertSame(['fixture-form-value'], $result['rules']);
+                self::assertStringNotContainsString('fixture-form-marker', (string) json_encode($result));
+            }
+
+            $_POST = ['profile' => ['token' => str_repeat(' ', $settings->maxBodyInspectionBytes() + 1)]];
+            $request = MinimalWaf::requestFromGlobals($settings);
+            self::assertSame($settings->maxBodyInspectionBytes(), strlen($request['body']));
+            self::assertTrue($request['body_truncated']);
+            self::assertContains(MinimalWaf::TRUNCATED_BODY_RULE, $waf->evaluate($request)['blocking_rules']);
+        } finally {
+            $_SERVER = $previousServer;
+        }
+    }
+
+    public function testUrlEncodedBodyRehydrationOnlyFillsAnEmptyPostSurface(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'rehydratePostedFields');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- This regression test exercises the post-body restoration guard directly.
+        $originalPost = $_POST;
+        try {
+            $_POST = [];
+            $method->invoke(null, [
+                'action' => 'checkout',
+                'coupon_code' => 'summer',
+            ], 'POST');
+            self::assertSame([
+                'action' => 'checkout',
+                'coupon_code' => 'summer',
+            ], $_POST);
+
+            $_POST = ['action' => 'already-parsed'];
+            $method->invoke(null, ['action' => 'replacement'], 'POST');
+            self::assertSame(['action' => 'already-parsed'], $_POST);
+
+            $_POST = [];
+            $method->invoke(null, ['action' => 'put'], 'PUT');
+            self::assertSame([], $_POST);
+        } finally {
+            $_POST = $originalPost;
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+    }
+
+    public function testBenignRequestDoesNotMatch(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/about/',
+            'query_string' => 'page=1',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertFalse($result['matched']);
+        self::assertSame('log_only', $result['mode']);
+        self::assertSame(MinimalWaf::ENGINE_VERSION, $result['engine_version']);
+        self::assertArrayHasKey('pattern_evaluations', $result);
+        self::assertArrayHasKey('budget_exhausted', $result);
+        self::assertArrayHasKey('budget_exhausted_reason', $result);
+        self::assertArrayHasKey('body_truncated', $result);
+        self::assertArrayHasKey('score_threshold_action', $result);
+        self::assertArrayHasKey('inspected_surfaces', $result);
+        self::assertFalse($result['budget_exhausted']);
+        self::assertSame('', $result['budget_exhausted_reason']);
+        self::assertFalse($result['body_truncated']);
+        self::assertSame('none', $result['score_threshold_action']);
+    }
+
+    public function testOrdinarySearchesAndCommentDoNotTriggerBlockingRules(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+
+        foreach (['how to select from the drop down menu', '1+1=2 or 1=1'] as $search) {
+            $query = 's=' . rawurlencode($search);
+            $result = $waf->evaluate([
+                'uri' => '/?' . $query,
+                'query_string' => $query,
+                'user_agent' => 'Mozilla',
+                'method' => 'GET',
+            ]);
+            self::assertSame('log', $result['action'], $search);
+            self::assertFalse($result['would_block']);
+        }
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-comments-post.php',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => http_build_query(['comment' => 'You can use SELECT * FROM table WHERE id = 1 in MySQL, or the <script> tag in HTML.']),
+        ]);
+        self::assertSame('log', $result['action']);
+        self::assertFalse($result['would_block']);
+    }
+
+    public function testSqlInjectionRequestMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-001', $result['rules']);
+        self::assertSame('log', $result['action']);
+        self::assertTrue($result['would_block']);
+    }
+
+    public function testEditorInspectionRequiresVerifiedCookieCapabilityOriginAndNonce(): void
+    {
+        $server = $_SERVER;
+        $post = $_POST;
+        $auth = [
+            'shieldx_test_current_user_id' => 42,
+            'shieldx_test_cookie_user' => 42,
+            'shieldx_test_current_user_can' => ['unfiltered_html' => true],
+            'shieldx_test_valid_nonces' => ['wp_rest' => 'rest-token'],
+        ];
+        $previous = array_intersect_key($GLOBALS, $auth);
+        try {
+            foreach ($auth as $key => $value) {
+                $GLOBALS[$key] = $value;
+            }
+            $_SERVER = [
+                'REQUEST_URI' => '/wp-admin/admin-ajax.php',
+                'REQUEST_METHOD' => 'POST',
+                'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+                'HTTP_ORIGIN' => 'https://example.test',
+                'HTTP_X_WP_NONCE' => 'rest-token',
+                'HTTP_USER_AGENT' => 'Mozilla',
+            ];
+            $_POST = ['example' => '<script>ordinary_editor_example</script>'];
+            $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+            $evaluate = static function () use ($waf): string {
+                return $waf->evaluate(MinimalWaf::requestFromGlobals())['action'];
+            };
+            self::assertSame('log', $evaluate());
+            $_POST['example'] = str_repeat('ordinary paragraph ', 2500);
+            $large = MinimalWaf::requestFromGlobals();
+            $result = $waf->evaluate($large);
+            self::assertTrue($result['body_truncated']);
+            self::assertContains(MinimalWaf::TRUNCATED_BODY_RULE, $result['rules']);
+            self::assertSame('log', $result['action']);
+            self::assertFalse($result['would_block']);
+            self::assertSame([], $result['blocking_rules']);
+            self::assertSame(0, $result['score']);
+            unset($_SERVER['HTTP_X_WP_NONCE']);
+            self::assertSame('block', $evaluate());
+            $_SERVER['HTTP_X_WP_NONCE'] = 'rest-token';
+            $GLOBALS['shieldx_test_current_user_can'] = ['read' => true];
+            self::assertSame('block', $evaluate());
+            $GLOBALS['shieldx_test_current_user_can'] = ['unfiltered_html' => true];
+            $_POST['example'] = '<script>ordinary_editor_example</script>';
+            $_SERVER['HTTP_ORIGIN'] .= ':8443';
+            self::assertSame('block', $evaluate());
+            $_SERVER['HTTP_ORIGIN'] = 'https://example.test';
+            unset($_SERVER['HTTP_X_WP_NONCE']);
+            self::assertSame('block', $evaluate());
+            $_SERVER['HTTP_X_WP_NONCE'] = 'rest-token';
+            $GLOBALS['shieldx_test_cookie_user'] = 1;
+            self::assertSame('block', $evaluate());
+            $GLOBALS['shieldx_test_cookie_user'] = 42;
+            $GLOBALS['shieldx_test_current_user_can'] = ['read' => true];
+            self::assertSame('block', $evaluate());
+        } finally {
+            $_SERVER = $server;
+            $_POST = $post;
+            foreach ($auth as $key => $value) {
+                unset($GLOBALS[$key]);
+            }
+            foreach ($previous as $key => $value) {
+                $GLOBALS[$key] = $value;
+            }
+        }
+    }
+
+    public function testNewManagedSignalsMatchInertFixturesOnTheirIntendedSurfaces(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $cases = [
+            'PHP source marker' => ['SX-WAF-CRS-017', ['body' => 'example=' . rawurlencode('<?php')]],
+            'Serialized empty object' => ['SX-WAF-CRS-018', ['headers' => ['Cookie' => 'example=O:8:"stdClass":0:{}']]],
+            'Incomplete lookup marker' => ['SX-WAF-CRS-019', ['headers' => ['X-Example' => '$' . '{jndi:}']]],
+            'Empty shell declaration' => ['SX-WAF-CRS-019', ['headers' => ['X-Example' => '() {} ;']]],
+            'Repository path' => ['SX-WAF-WP-002', ['uri' => '/.git/HEAD']],
+            'Upload metadata' => ['SX-WAF-CRS-011', [
+                'content_type' => 'multipart/form-data',
+                'files' => ['upload' => ['name' => '.htaccess', 'type' => 'text/plain', 'size' => 10]],
+            ]],
+            'Unsupported fetch scheme' => ['SX-WAF-CRS-005', ['body' => 'url=gopher://example.test/']],
+            'Include field' => ['SX-WAF-CRS-010', ['body' => '{"include":"https://example.test/example"}']],
+            'Include alias' => ['SX-WAF-CRS-010', ['query_string' => 'inc=https://example.test/example.txt']],
+            'SQL ordering syntax' => ['SX-WAF-CRS-001', ['query_string' => 'orderby=' . rawurlencode('(CASE WHEN')]],
+            'Command callback name' => ['SX-WAF-CRS-004', ['query_string' => 'fn=system']],
+            'Scheme-relative redirect probe' => ['SX-WAF-CRS-020', ['query_string' => 'redirect_to=%2F%2Fevil.test%2F']],
+            'Versioned SQL comment' => ['SX-WAF-CRS-001', ['body' => 'phrase=/*!50000UNION*/ SELECT']],
+        ];
+        foreach ($cases as $label => [$rule, $request]) {
+            $result = $waf->evaluate($request + [
+                'uri' => '/example',
+                'user_agent' => 'Mozilla',
+                'method' => 'POST',
+            ]);
+            self::assertSame([], $result['pcre_errors'], $label);
+            self::assertContains($rule, $result['blocking_rules'], $label);
+            self::assertSame('block', $result['action'], $label);
+        }
+    }
+
+    public function testAdministratorAssignmentRuleIsScopedToAjaxWrites(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $request = [
+            'uri' => '/wp-admin/admin-ajax.php',
+            'method' => 'POST',
+            'user_agent' => 'Mozilla',
+            'body' => 'role=administrator',
+        ];
+        foreach (['role=administrator', 'default_role=administrator', 'wp_capabilities%5Badministrator%5D=1'] as $body) {
+            self::assertContains('SX-WAF-WP-007', $waf->evaluate(array_replace($request, ['body' => $body]))['blocking_rules']);
+        }
+        self::assertNotContains('SX-WAF-WP-007', $waf->evaluate(array_replace($request, ['uri' => '/contact']))['rules']);
+        self::assertNotContains('SX-WAF-WP-007', $waf->evaluate(array_replace($request, ['method' => 'GET']))['rules']);
+        self::assertNotContains('SX-WAF-WP-007', $waf->evaluate(array_replace($request, ['body' => 'role=subscriber']))['rules']);
+    }
+
+    public function testCoreOptionRuleLeavesOrdinaryAjaxFieldsAlone(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $request = [
+            'uri' => '/wp-admin/admin-ajax.php',
+            'method' => 'POST',
+            'user_agent' => 'Mozilla',
+            'body' => 'option_name=users_can_register',
+        ];
+        self::assertContains('SX-WAF-WP-008', $waf->evaluate($request)['blocking_rules']);
+        self::assertNotContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['uri' => '/contact']))['rules']);
+        self::assertNotContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['method' => 'GET']))['rules']);
+        self::assertNotContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['body' => 'option_name=widget_title']))['rules']);
+    }
+
+    public function testParsedLoginBodyInjectionIsInspected(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'bodyFromInput');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        $_POST = [
+            'log' => 'admin UNION SELECT user_pass FROM wp_users',
+            'pwd' => 'normal-password',
+        ];
+
+        $body = $method->invoke(null, [
+            'REQUEST_METHOD' => 'POST',
+            'REQUEST_URI' => '/wp-login.php',
+            'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        ], new WafSettings());
+
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-login.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => (string) $body['body'],
+            'body_truncated' => (bool) $body['truncated'],
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-001', $result['rules']);
+        self::assertStringNotContainsString('normal-password', (string) json_encode($result));
+    }
+
+    public function testRuleSetWithoutBodySurfaceCanSkipRequestBodyHydration(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-QUERY',
+                'name' => 'Query only',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~alpha~'],
+                'score' => 1,
+                'action' => 'log',
+            ],
+        ]);
+        $server = $_SERVER;
+
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/wp-login.php',
+                'QUERY_STRING' => 'q=alpha',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'REQUEST_METHOD' => 'POST',
+                'REMOTE_ADDR' => '203.0.113.10',
+                'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+            ];
+            $_POST = [
+                'log' => 'admin UNION SELECT user_pass FROM wp_users',
+                'pwd' => 'normal-password',
+            ];
+
+            $request = MinimalWaf::requestFromGlobals(new WafSettings(), $waf->needsRequestBody());
+            $result = $waf->evaluate($request);
+        } finally {
+            $_SERVER = $server;
+            $_POST = [];
+        }
+
+        self::assertFalse($waf->needsRequestBody());
+        self::assertSame('', $request['body']);
+        self::assertSame([], $request['body_sources']);
+        self::assertTrue($result['matched']);
+        self::assertContains('query_string', $result['inspected_surfaces']);
+        self::assertNotContains('body', $result['inspected_surfaces']);
+        self::assertFalse($result['body_truncated']);
+    }
+
+    public function testBodySurfaceRuleRequiresRequestBodyHydration(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-BODY',
+                'name' => 'Body',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['body'],
+                'patterns' => ['~alpha~'],
+                'score' => 1,
+                'action' => 'log',
+            ],
+        ]);
+
+        self::assertTrue($waf->needsRequestBody());
+        self::assertTrue($waf->needsRequestBody('POST'));
+        self::assertFalse($waf->needsRequestBody('GET'));
+        self::assertFalse($waf->needsRequestBody('GET', ['CONTENT_LENGTH' => '0']));
+        self::assertTrue($waf->needsRequestBody('GET', ['CONTENT_LENGTH' => '12']));
+        self::assertTrue($waf->needsRequestBody('OPTIONS', ['HTTP_TRANSFER_ENCODING' => 'chunked']));
+        self::assertFalse($waf->needsRequestBody('HEAD'));
+        self::assertFalse($waf->needsRequestBody('OPTIONS'));
+    }
+
+    public function testGetRequestWithoutEntityBodySkipsBodyHydrationEvenWhenBodyRulesExist(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-BODY-GET',
+                'name' => 'Body GET',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['body'],
+                'patterns' => ['~alpha~'],
+                'score' => 1,
+                'action' => 'log',
+            ],
+        ]);
+        $server = $_SERVER;
+
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/search',
+                'QUERY_STRING' => '',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'REQUEST_METHOD' => 'GET',
+                'REMOTE_ADDR' => '203.0.113.10',
+                'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+            ];
+            $_POST = [
+                'payload' => 'alpha',
+            ];
+
+            $request = MinimalWaf::requestFromGlobals(new WafSettings(), $waf->needsRequestBody('GET'));
+            $result = $waf->evaluate($request);
+        } finally {
+            $_SERVER = $server;
+            $_POST = [];
+        }
+
+        self::assertSame('', $request['body']);
+        self::assertSame([], $request['body_sources']);
+        self::assertFalse($result['matched']);
+    }
+
+    public function testTruncatedApplicationBodyBlocksInEnforcingModesAndLogsByDefault(): void
+    {
+        $request = [
+            'uri' => '/wp-json/custom/v1/import',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/json',
+            'body' => str_repeat('A', WafSettings::MIN_MAX_BODY_INSPECTION_BYTES + 128),
+            'body_truncated' => true,
+            'body_sources' => ['raw_body'],
+        ];
+
+        foreach (['enforce' => 'block', 'temporary' => 'block', 'log_only' => 'log'] as $mode => $expectedAction) {
+            $waf = new MinimalWaf(null, new WafSettings([
+                'mode' => $mode,
+                'max_body_inspection_bytes' => WafSettings::MIN_MAX_BODY_INSPECTION_BYTES,
+            ]));
+            $result = $waf->evaluate($request);
+
+            self::assertTrue($result['matched']);
+            self::assertTrue($result['body_truncated']);
+            self::assertSame($expectedAction, $result['action']);
+            self::assertContains(MinimalWaf::TRUNCATED_BODY_RULE, $result['blocking_rules']);
+            self::assertNotContains(MinimalWaf::TRUNCATED_BODY_RULE, $result['challenge_rules']);
+        }
+    }
+
+    public function testRawBodyTruncationAcrossContentTypes(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        foreach (['text/plain', 'application/octet-stream', ''] as $type) {
+            $request = [
+                'method' => 'POST',
+                'uri' => '/wp-json/example/v1/import',
+                'user_agent' => 'Mozilla',
+                'content_type' => $type,
+                'body' => 'ordinary input',
+                'body_sources' => ['raw_body'],
+            ];
+            self::assertNotContains(MinimalWaf::TRUNCATED_BODY_RULE, $waf->evaluate($request)['rules']);
+            $request['body_truncated'] = true;
+            $result = $waf->evaluate($request);
+            self::assertContains(MinimalWaf::TRUNCATED_BODY_RULE, $result['blocking_rules']);
+            self::assertSame('block', $result['action']);
+        }
+    }
+
+    public function testEachBodyRepresentationRetainsItsInspectionBudget(): void
+    {
+        $limit = WafSettings::DEFAULT_MAX_BODY_INSPECTION_BYTES;
+        $request = [
+            'uri' => '/wp-json/example/v1/save',
+            'method' => 'POST',
+            'user_agent' => 'Mozilla',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'notes=' . str_repeat('a', $limit - 100) . '&tag=hello%20world',
+        ];
+        $settings = new WafSettings(['mode' => 'enforce']);
+
+        foreach (['body', 'all'] as $field) {
+            $waf = new MinimalWaf([[
+                'id' => 'fixture-normalized-body',
+                'fields' => [$field],
+                'patterns' => ['~tag=hello world~'],
+            ]], $settings);
+            $result = $waf->evaluate($request);
+
+            self::assertSame('block', $result['action'], $field);
+            self::assertSame(['fixture-normalized-body'], $result['rules']);
+            self::assertFalse($result['body_truncated']);
+            self::assertFalse($result['budget_exhausted']);
+        }
+
+        $result = (new MinimalWaf(null, $settings))->evaluate($request);
+        self::assertSame([], $result['rules'], (string) json_encode($result['pcre_errors']));
+        self::assertFalse($result['budget_exhausted']);
+    }
+
+    public function testInspectionSurfacesBuildHeaderNamesAndValues(): void
+    {
+        $surfaces = MinimalWaf::inspectionSurfaces([
+            'headers' => [
+                'X-Test-Header' => 'alpha',
+                'X-Second' => 'beta',
+            ],
+        ], 1024, ['headers', 'header_values']);
+
+        self::assertStringContainsString('x-test-header: alpha', $surfaces['headers']);
+        self::assertStringContainsString('x-second: beta', $surfaces['headers']);
+        self::assertStringContainsString('alpha', $surfaces['header_values']);
+        self::assertStringContainsString('beta', $surfaces['header_values']);
+        self::assertStringNotContainsString('x-test-header:', $surfaces['header_values']);
+    }
+
+    public function testDefaultRulesDoNotBuildRedundantAllSurface(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-content/uploads/?C=N;O=D',
+            'query_string' => 'C=N;O=D',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+            'headers' => [],
+            'body' => '',
+            'body_truncated' => false,
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('uri', $result['inspected_surfaces']);
+        self::assertNotContains('all', $result['inspected_surfaces']);
+    }
+
+    public function testParsedCommentBodyXssIsInspected(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'bodyFromInput');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        $_POST = [
+            'author' => 'Reader',
+            'comment' => '<script>alert(1)</script>',
+            '_wpnonce' => 'nonce-value',
+        ];
+
+        $body = $method->invoke(null, [
+            'REQUEST_METHOD' => 'POST',
+            'REQUEST_URI' => '/wp-comments-post.php',
+            'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        ], new WafSettings());
+
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-comments-post.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => (string) $body['body'],
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-003', $result['rules']);
+        self::assertStringNotContainsString('nonce-value', (string) json_encode($result));
+    }
+
+    public function testEnforceModeBlocksDefaultRuleAction(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('enforce', $result['mode']);
+        self::assertSame('block', $result['action']);
+        self::assertContains('SX-WAF-CRS-001', $result['blocking_rules']);
+    }
+
+    public function testTemporaryModeBlocksDefaultRuleAction(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'temporary',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('temporary', $result['mode']);
+        self::assertSame('block', $result['action']);
+        self::assertContains('SX-WAF-CRS-001', $result['blocking_rules']);
+    }
+
+    public function testUnsupportedLearningModeFallsBackToLogOnly(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'learning',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('log_only', $result['mode']);
+        self::assertSame('log', $result['action']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SX-WAF-CRS-001', $result['blocking_rules']);
+    }
+
+    public function testRuleLogActionPreventsEnforcedBlock(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+            'rule_actions' => [
+                'SX-WAF-CRS-001' => 'log',
+            ],
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('log', $result['action']);
+        self::assertFalse($result['would_block']);
+        self::assertSame([], $result['blocking_rules']);
+        self::assertSame('log', $result['rule_details'][0]['action']);
+    }
+
+    public function testEnforceModeChallengesChallengeRuleAction(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+            'rule_actions' => [
+                'SX-WAF-CRS-001' => 'challenge',
+            ],
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('challenge', $result['action']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SX-WAF-CRS-001', $result['blocking_rules']);
+        self::assertContains('SX-WAF-CRS-001', $result['challenge_rules']);
+        self::assertSame('challenge', $result['rule_details'][0]['action']);
+    }
+
+    public function testDoubleEncodedSqlInjectionRequestMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/search/',
+            'query_string' => 'q=%2527%2520OR%25201%253D1',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-001', $result['rules']);
+    }
+
+    public function testSqlCommentObfuscatedUnionRequestMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/search/',
+            'query_string' => 'id=1%20UNION/**/SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-001', $result['rules']);
+    }
+
+    public function testSqlCommentRuleDoesNotMatchStandaloneHashText(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/search/',
+            'query_string' => 'q=I love C#',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertNotContains('SX-WAF-CRS-001', $result['rules']);
+    }
+
+    public function testXssRequestMatchesAfterDecoding(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/?q=%253Cscript%253Ealert(1)%253C/script%253E',
+            'query_string' => 'q=%253Cscript%253Ealert(1)%253C/script%253E',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-003', $result['rules']);
+    }
+
+    public function testPlainAlertTextDoesNotTriggerXssRule(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/search/',
+            'query_string' => 'q=please call alert(1) when the build is done',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertNotContains('SX-WAF-CRS-003', $result['rules']);
+    }
+
+    public function testInlineEventHandlerChallengesInsteadOfBlocksByDefault(): void
+    {
+        $result = (new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+        ])))->evaluate([
+            'uri' => '/preview/',
+            'query_string' => 'html=<div onclick=doThing>Preview</div>',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('challenge', $result['action']);
+        self::assertContains('SX-WAF-CRS-003A', $result['rules']);
+        self::assertContains('SX-WAF-CRS-003A', $result['challenge_rules']);
+        self::assertNotContains('SX-WAF-CRS-003', $result['blocking_rules']);
+    }
+
+    public function testTraversalRequestMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-content/uploads/../../wp-config.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-002', $result['rules']);
+    }
+
+    public function testCommandInjectionRequestMatchesBody(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-admin/admin-ajax.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'action=test&payload=ok; cat /etc/passwd',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-004', $result['rules']);
+    }
+
+    public function testCommandInjectionRuleIgnoresNormalBrowserHeaders(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/',
+            'query_string' => '',
+            'user_agent' => 'Mozilla/5.0 Chrome/149.0 Safari/537.36',
+            'method' => 'GET',
+            'headers' => [
+                'cookie' => 'wordpress_logged_in=abc; wp-settings-time-1=1782197202',
+                'sec-ch-ua' => '"Chromium";v="149", "Not=A?Brand";v="24"',
+                'referer' => 'https://example.test/wp-admin/admin.php?page=shield-x-activity',
+            ],
+        ]);
+
+        self::assertNotContains('SX-WAF-CRS-004', $result['rules']);
+    }
+
+    public function testMultipartBinaryBodyContentIsNotInspected(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-admin/async-upload.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'multipart/form-data; boundary=test',
+            'body' => 'payload=ok; cat /etc/passwd',
+        ]);
+
+        self::assertFalse($result['matched']);
+    }
+
+    public function testSsrfRequestMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/proxy/',
+            'query_string' => 'url=http://169.254.169.254/latest/meta-data/',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-005', $result['rules']);
+    }
+
+    public function testPrivateUrlFetchTargetMatchesSsrfRule(): void
+    {
+        $queryResult = (new MinimalWaf())->evaluate([
+            'uri' => '/proxy/',
+            'query_string' => 'url=http://127.0.0.1:8080/admin',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        $jsonResult = (new MinimalWaf())->evaluate([
+            'uri' => '/api/fetch',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/json',
+            'body' => '{"target":"http://192.168.1.10/status"}',
+        ]);
+
+        self::assertTrue($queryResult['matched']);
+        self::assertContains('SX-WAF-CRS-005', $queryResult['rules']);
+        self::assertTrue($jsonResult['matched']);
+        self::assertContains('SX-WAF-CRS-005', $jsonResult['rules']);
+    }
+
+    public function testLocalSiteUrlValueDoesNotMatchSsrfRule(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/?wckm-api=activate_key',
+            'query_string' => 'wckm-api=activate_key',
+            'user_agent' => 'WordPress/6.8; http://localhost:8080',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'key=****-LP23&instance=http%3A%2F%2Flocalhost%3A8080',
+        ]);
+
+        self::assertFalse($result['matched']);
+    }
+
+    public function testHeaderInjectionRequestMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+            'headers' => [
+                'x-test' => "safe\r\nX-Injected: yes",
+            ],
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-006', $result['rules']);
+    }
+
+    public function testNormalWordPressAdminHeadersDoNotMatch(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/index.php?rest_route=%2Fwp%2Fv2%2Fusers%2Fme&context=edit&_locale=user',
+            'query_string' => 'rest_route=%2Fwp%2Fv2%2Fusers%2Fme&context=edit&_locale=user',
+            'user_agent' => 'Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36',
+            'method' => 'GET',
+            'headers' => [
+                'referer' => 'http://localhost:8080/wp-admin/admin.php?page=shield-x&shieldx_saved=1',
+                'sec-ch-ua' => '"Chromium";v="149", "Not=A?Brand";v="8"',
+                'cookie' => 'wordpress_test_cookie=WP Cookie check; wp-settings-1=libraryContent%3Dbrowse',
+            ],
+        ]);
+
+        self::assertFalse($result['matched']);
+    }
+
+    public function testDangerousMethodMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'TRACE',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-007', $result['rules']);
+    }
+
+    public function testTemplateInjectionMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/search/',
+            'query_string' => 'q={{7*7}}',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-008', $result['rules']);
+    }
+
+    public function testPrototypePollutionMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-json/custom/v1/save',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/json',
+            'body' => '{"__proto__":{"polluted":true}}',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-009', $result['rules']);
+    }
+
+    public function testEvaluationBudgetStopsExcessiveRuleCatalogWork(): void
+    {
+        $patterns = [];
+        for ($i = 0; $i < 700; $i++) {
+            $patterns[] = '~never-match-' . (string) $i . '~';
+        }
+
+        $waf = new MinimalWaf([[
+            'id' => 'SX-WAF-TEST-BUDGET',
+            'name' => 'Budget Test',
+            'category' => 'test',
+            'severity' => 'low',
+            'fields' => ['query_string'],
+            'patterns' => $patterns,
+            'score' => 1,
+        ]]);
+
+        $result = $waf->evaluate([
+            'uri' => '/',
+            'query_string' => 'safe=true',
+            'user_agent' => 'PHPUnit',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertTrue($result['budget_exhausted']);
+        self::assertSame('log', $result['action']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['rules']);
+        self::assertNotContains('SHIELDX-WAF-EVALUATION-BUDGET', $result['blocking_rules']);
+        self::assertLessThanOrEqual(512, $result['pattern_evaluations']);
+    }
+
+    public function testRegexBacktrackingIsBounded(): void
+    {
+        $waf = new MinimalWaf([[
+            'id' => 'SX-WAF-TEST-REDOS',
+            'name' => 'Backtracking Test',
+            'category' => 'test',
+            'severity' => 'low',
+            'fields' => ['query_string'],
+            'patterns' => ['~^(a+)+$~'],
+            'score' => 1,
+        ]]);
+
+        $result = $waf->evaluate([
+            'uri' => '/',
+            'query_string' => str_repeat('a', 8000) . '!',
+            'user_agent' => 'PHPUnit',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertTrue($result['would_block']);
+        self::assertContains('SHIELDX-WAF-PCRE-ERROR', $result['rules']);
+        self::assertNotEmpty($result['pcre_errors']);
+        self::assertLessThan(250, (float) $result['analysis_time_ms']);
+    }
+
+    public function testScannerUserAgentMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/',
+            'query_string' => '',
+            'user_agent' => 'WPScan v3.8.25',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-001', $result['rules']);
+    }
+
+    public function testSensitiveWordPressFileProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-config.php.bak',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-002', $result['rules']);
+    }
+
+    public function testWordPressEnumerationProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-json/wp/v2/users',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-003', $result['rules']);
+    }
+
+    public function testRemoteFileInclusionProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/index.php',
+            'query_string' => 'template=php://filter/convert.base64-encode/resource=wp-config.php',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-010', $result['rules']);
+    }
+
+    public function testUploadExtensionEvasionProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-admin/async-upload.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'filename=shell.php.jpg',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-011', $result['rules']);
+    }
+
+    public function testMultipartUploadFilenameMetadataMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-admin/async-upload.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'multipart/form-data; boundary=test',
+            'files' => [
+                'file' => [
+                    'name' => 'shell.php.jpg',
+                    'type' => 'image/jpeg',
+                    'size' => 12,
+                ],
+            ],
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-011', $result['rules']);
+        self::assertContains('body', array_column($result['rule_details'], 'field'));
+    }
+
+    public function testMultipartUploadMetadataFromGlobalsMatches(): void
+    {
+        $server = $_SERVER;
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/wp-admin/async-upload.php',
+                'QUERY_STRING' => '',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'REQUEST_METHOD' => 'POST',
+                'CONTENT_TYPE' => 'multipart/form-data; boundary=test',
+                'REMOTE_ADDR' => '192.0.2.10',
+            ];
+            $_FILES = [
+                'file' => [
+                    'name' => 'shell.php.jpg',
+                    'type' => 'image/jpeg',
+                    'tmp_name' => '/tmp/php123',
+                    'error' => 0,
+                    'size' => 12,
+                ],
+            ];
+
+            $request = MinimalWaf::requestFromGlobals(new WafSettings());
+            $result = (new MinimalWaf())->evaluate($request);
+        } finally {
+            $_SERVER = $server;
+            $_FILES = [];
+        }
+
+        self::assertContains('upload_metadata', $request['body_sources']);
+        self::assertStringContainsString('filename="shell.php.jpg"', $request['body']);
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-011', $result['rules']);
+        self::assertContains('body', array_column($result['rule_details'], 'field'));
+    }
+
+    public function testMultipartUploadRawPartHeadersMatchWithoutReadingBinaryPayload(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-admin/async-upload.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'multipart/form-data; boundary=test',
+            'body' => "--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell.php.jpg\"\r\nContent-Type: image/jpeg\r\n\r\nBINARY",
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-011', $result['rules']);
+    }
+
+    public function testWebshellControlProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-content/uploads/c99.php',
+            'query_string' => 'cmd=whoami',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-012', $result['rules']);
+    }
+
+    public function testXmlRpcAmplificationProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/xmlrpc.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'text/xml',
+            'body' => '<methodCall><methodName>system.multicall</methodName></methodCall>',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-004', $result['rules']);
+    }
+
+    public function testWordPressAuthAbuseSignalIsLogOnlyByDefault(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-login.php',
+            'query_string' => '',
+            'user_agent' => 'Hydra',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'log=admin&pwd=password',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-005', $result['rules']);
+        self::assertSame('log', $result['action']);
+        self::assertFalse($result['would_block']);
+    }
+
+    public function testAggregateScoreDoesNotBlockByDefault(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-ONE',
+                'name' => 'One',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~alpha~'],
+                'score' => 15,
+                'action' => 'log',
+            ],
+            [
+                'id' => 'SX-WAF-TEST-TWO',
+                'name' => 'Two',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~beta~'],
+                'score' => 15,
+                'action' => 'log',
+            ],
+        ], new WafSettings([
+            'mode' => 'enforce',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/',
+            'query_string' => 'alpha=1&beta=1',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame(30, $result['score']);
+        self::assertSame('log', $result['action']);
+        self::assertSame('none', $result['score_threshold_action']);
+    }
+
+    public function testAggregateScoreThresholdCanBlockWhenExplicitlyEnabled(): void
+    {
+        $waf = new MinimalWaf([
+            [
+                'id' => 'SX-WAF-TEST-ONE',
+                'name' => 'One',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~alpha~'],
+                'score' => 15,
+                'action' => 'log',
+            ],
+            [
+                'id' => 'SX-WAF-TEST-TWO',
+                'name' => 'Two',
+                'category' => 'test',
+                'severity' => 'low',
+                'fields' => ['query_string'],
+                'patterns' => ['~beta~'],
+                'score' => 15,
+                'action' => 'log',
+            ],
+        ], new WafSettings([
+            'mode' => 'enforce',
+            'anomaly_threshold_enabled' => true,
+            'anomaly_challenge_threshold' => 10,
+            'anomaly_block_threshold' => 20,
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/',
+            'query_string' => 'alpha=1&beta=1',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertSame('block', $result['action']);
+        self::assertSame('block', $result['score_threshold_action']);
+        self::assertContains('SHIELDX-WAF-SCORE-THRESHOLD', $result['blocking_rules']);
+    }
+
+    public function testPluginEndpointProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-content/plugins/example/backup.zip',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-006', $result['rules']);
+    }
+
+    public function testApplicationSignalUploadsPhpExecutionProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-content/uploads/2026/06/shell.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-CS-001', $result['rules']);
+    }
+
+    public function testApplicationSignalUploadsDirectoryListingProbeIsLogOnlyByDefault(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-content/uploads/2026/06/?C=N;O=D',
+            'query_string' => 'C=N;O=D',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-CS-002', $result['rules']);
+        self::assertSame('log', $result['action']);
+        self::assertFalse($result['would_block']);
+    }
+
+    public function testApplicationSignalNormalMediaFileDoesNotMatchUploadsRules(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-content/uploads/2026/06/photo.jpg',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertFalse($result['matched']);
+        self::assertNotContains('SX-WAF-WP-CS-001', $result['rules']);
+        self::assertNotContains('SX-WAF-WP-CS-002', $result['rules']);
+    }
+
+    public function testApplicationSignalVirtualPatchActionProbeIsLogOnlyByDefault(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-admin/admin-ajax.php?action=revslider_ajax_action',
+            'query_string' => 'action=revslider_ajax_action',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'action=revslider_ajax_action&client_action=get_captions_css',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-CS-003', $result['rules']);
+        self::assertSame('log', $result['action']);
+        self::assertFalse($result['would_block']);
+    }
+
+    public function testApplicationSignalNormalWordPressAdminRestAndAjaxDoNotMatch(): void
+    {
+        $waf = new MinimalWaf();
+
+        $admin = $waf->evaluate([
+            'uri' => '/wp-admin/admin.php?page=shield-x-waf',
+            'query_string' => 'page=shield-x-waf',
+            'user_agent' => 'Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36',
+            'method' => 'GET',
+        ]);
+        $rest = $waf->evaluate([
+            'uri' => '/wp-json/wp/v2/posts?context=edit',
+            'query_string' => 'context=edit',
+            'user_agent' => 'Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36',
+            'method' => 'GET',
+        ]);
+        $ajax = $waf->evaluate([
+            'uri' => '/wp-admin/admin-ajax.php?action=heartbeat',
+            'query_string' => 'action=heartbeat',
+            'user_agent' => 'Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'action=heartbeat&data=%7B%7D',
+        ]);
+
+        self::assertFalse($admin['matched']);
+        self::assertFalse($rest['matched']);
+        self::assertFalse($ajax['matched']);
+    }
+
+    public function testApplicationSignalMissingUserAgentProbeIsLogOnlyByDefault(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/wp-login.php',
+            'query_string' => '',
+            'user_agent' => '',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-WP-CS-004', $result['rules']);
+        self::assertSame('log', $result['action']);
+    }
+
+    public function testApplicationSignalRuleDisableAndActionOverrideStillWork(): void
+    {
+        $disabled = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'disabled_rules' => ['SX-WAF-WP-CS-001'],
+        ]));
+        $blocked = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings([
+            'mode' => 'enforce',
+            'rule_actions' => [
+                'SX-WAF-WP-CS-002' => 'block',
+            ],
+        ]));
+
+        $disabledResult = $disabled->evaluate([
+            'uri' => '/wp-content/uploads/shell.php',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+        $blockedResult = $blocked->evaluate([
+            'uri' => '/wp-content/uploads/?C=N;O=D',
+            'query_string' => 'C=N;O=D',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertNotContains('SX-WAF-WP-CS-001', $disabledResult['rules']);
+        self::assertContains('SX-WAF-WP-CS-002', $blockedResult['rules']);
+        self::assertSame('block', $blockedResult['action']);
+    }
+
+    public function testOpenRedirectProbeMatchesWithoutFlaggingLocalWordPressRedirect(): void
+    {
+        $waf = new MinimalWaf();
+        $malicious = $waf->evaluate([
+            'uri' => '/wp-login.php',
+            'query_string' => 'redirect_to=https%3A%2F%2Fevil.test%2Fcollect',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+        $local = $waf->evaluate([
+            'uri' => '/wp-login.php',
+            'query_string' => 'redirect_to=http%3A%2F%2Flocalhost%3A8080%2Fwp-admin%2F%3Fsecretpath',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($malicious['matched']);
+        self::assertContains('SX-WAF-CRS-013', $malicious['rules']);
+        self::assertNotContains('SX-WAF-CRS-013', $local['rules']);
+    }
+
+    public function testPhpObjectInjectionProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-json/plugin/v1/load',
+            'query_string' => 'payload=O:8:"Exploit":1:{s:1:"x";s:1:"y";}',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-014', $result['rules']);
+    }
+
+    public function testNoSqlInjectionProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/wp-json/custom/v1/search',
+            'query_string' => 'filter[$ne]=admin',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-015', $result['rules']);
+    }
+
+    public function testRequestSmugglingHeaderProbeMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'headers' => [
+                'transfer-encoding' => 'chunked',
+                'content-length' => '4',
+            ],
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-016', $result['rules']);
+    }
+
+    public function testDisabledRuleDoesNotMatch(): void
+    {
+        $rule = MinimalWaf::defaultRules()[0];
+        $rule['enabled'] = false;
+
+        $result = (new MinimalWaf([$rule]))->evaluate([
+            'uri' => '/wp-json/wp/v2/posts',
+            'query_string' => 'id=1%20UNION%20SELECT%20password%20FROM%20wp_users',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertFalse($result['matched']);
+        self::assertSame([], $result['rules']);
+    }
+
+    public function testRuleSummaryIncludesCategoriesAndSeverities(): void
+    {
+        $summary = (new MinimalWaf())->ruleSummary();
+
+        self::assertSame(count(MinimalWaf::defaultRules()), $summary['total']);
+        self::assertSame(count(MinimalWaf::defaultRules()), $summary['enabled']);
+        self::assertArrayHasKey('SQLi', $summary['categories']);
+        self::assertArrayHasKey('critical', $summary['severities']);
+    }
+
+    public function testRuleMetadataUsesShieldXOwnedFamilyLabels(): void
+    {
+        $appSecIds = [
+            'SX-WAF-WP-CS-001',
+            'SX-WAF-WP-CS-002',
+            'SX-WAF-WP-CS-003',
+            'SX-WAF-WP-CS-004',
+        ];
+        $appSecRules = [];
+
+        foreach (MinimalWaf::defaultRules() as $rule) {
+            self::assertArrayNotHasKey('upstream', $rule);
+            self::assertArrayNotHasKey('source_url', $rule);
+            self::assertArrayHasKey('rule_family', $rule);
+            self::assertIsString($rule['rule_family']);
+
+            if (in_array((string) ($rule['id'] ?? ''), $appSecIds, true)) {
+                $appSecRules[(string) $rule['id']] = $rule;
+            }
+        }
+
+        self::assertSame($appSecIds, array_keys($appSecRules));
+        foreach ($appSecRules as $rule) {
+            self::assertSame('SHIELD-X managed, AppSec ruleset', $rule['source']);
+            self::assertSame('SHIELD-X managed, AppSec ruleset', $rule['rule_family']);
+        }
+    }
+
+    public function testBrowserAndIpHelpers(): void
+    {
+        self::assertSame('Chrome', MinimalWaf::browserFromUserAgent('Mozilla/5.0 Chrome/126.0 Safari/537.36'));
+        self::assertSame('WPScan', MinimalWaf::browserFromUserAgent('WPScan v3.8.25'));
+        self::assertSame('Other', MinimalWaf::browserFromUserAgent('WPScannerLite'));
+        self::assertSame('10.0.0.1', MinimalWaf::clientIpFromServer([
+            'HTTP_X_FORWARDED_FOR' => '203.0.113.10, 10.0.0.2',
+            'REMOTE_ADDR' => '10.0.0.1',
+        ]));
+    }
+
+    public function testTrustedProxyCanEnableSelectedForwardedHeader(): void
+    {
+        $settings = new WafSettings([
+            'trusted_proxy_header' => 'x_forwarded_for',
+            'trusted_proxy_cidrs' => ['10.0.0.0/24'],
+        ]);
+
+        self::assertSame('203.0.113.10', MinimalWaf::clientIpFromServer([
+            'HTTP_X_FORWARDED_FOR' => '203.0.113.10, 10.0.0.2',
+            'REMOTE_ADDR' => '10.0.0.1',
+        ], $settings));
+    }
+
+    public function testRequestFromGlobalsReportsTrustedProxyState(): void
+    {
+        $settings = new WafSettings([
+            'trusted_proxy_header' => 'x_forwarded_for',
+            'trusted_proxy_cidrs' => ['10.0.0.0/24'],
+        ]);
+        $server = $_SERVER;
+
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/',
+                'QUERY_STRING' => '',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'REQUEST_METHOD' => 'GET',
+                'REMOTE_ADDR' => '10.0.0.1',
+                'HTTP_X_FORWARDED_FOR' => '203.0.113.10, 10.0.0.1',
+            ];
+
+            $request = MinimalWaf::requestFromGlobals($settings);
+        } finally {
+            $_SERVER = $server;
+        }
+
+        self::assertTrue($request['trusted_proxy']);
+        self::assertSame('203.0.113.10', $request['ip']);
+    }
+
+    public function testRequestFromGlobalsIncludesServerIps(): void
+    {
+        $server = $_SERVER;
+
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/',
+                'QUERY_STRING' => '',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'REQUEST_METHOD' => 'GET',
+                'REMOTE_ADDR' => '198.51.100.25',
+                'SERVER_ADDR' => '192.0.2.10',
+                'LOCAL_ADDR' => '192.0.2.11',
+            ];
+
+            $request = MinimalWaf::requestFromGlobals(new WafSettings());
+        } finally {
+            $_SERVER = $server;
+        }
+
+        self::assertContains('192.0.2.10', $request['server_ips']);
+        self::assertContains('192.0.2.11', $request['server_ips']);
+    }
+
+    public function testRequestFromGlobalsSkipsServerIpExpansionWhenProxyHeadersArePresent(): void
+    {
+        $settings = new WafSettings([
+            'ip_blocklist' => ['198.51.100.25'],
+        ]);
+        $server = $_SERVER;
+
+        try {
+            $_SERVER = [
+                'REQUEST_URI' => '/',
+                'QUERY_STRING' => '',
+                'HTTP_USER_AGENT' => 'Mozilla',
+                'REQUEST_METHOD' => 'GET',
+                'REMOTE_ADDR' => '198.51.100.25',
+                'SERVER_ADDR' => '192.0.2.10',
+                'LOCAL_ADDR' => '192.0.2.11',
+                'HTTP_X_FORWARDED_FOR' => '203.0.113.10',
+            ];
+
+            $request = MinimalWaf::requestFromGlobals($settings);
+        } finally {
+            $_SERVER = $server;
+        }
+
+        self::assertSame(['192.0.2.10', '192.0.2.11'], $request['server_ips']);
+        self::assertSame('block', $settings->assessRequest($request)['action']);
+        self::assertSame('ip_blocklist', $settings->assessRequest($request)['reason']);
+    }
+
+    public function testLongBodyUsesConfiguredCapAndReportsTruncation(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings([
+            'max_body_inspection_bytes' => 8192,
+        ]));
+
+        $result = $waf->evaluate([
+            'uri' => '/contact',
+            'query_string' => '',
+            'user_agent' => 'Mozilla',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => str_repeat('A', 9000),
+        ]);
+
+        self::assertTrue($result['body_truncated']);
+        self::assertContains('body', $result['inspected_surfaces']);
+    }
+
+    public function testUnverifiedBackupEnvelopeStillChecksTruncation(): void
+    {
+        $request = [
+            'path' => '/', 'method' => 'POST',
+            'query_string' => 'rest_route=/jetpack/v4/backup-helper-script&_for=jetpack&token=test&timestamp=1&nonce=test&body-hash=test&signature=test',
+            'body' => str_repeat('x', 40000),
+        ];
+        $result = (new MinimalWaf(null, new WafSettings(['mode' => 'enforce'])))->evaluate($request);
+        self::assertContains(MinimalWaf::TRUNCATED_BODY_RULE, $result['blocking_rules']);
+        $request['body'] = 'SQL tutorial: UNION SELECT explained';
+        $rejected = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']), static function (): bool {
+            return false;
+        });
+        self::assertContains('SX-WAF-CRS-001', $rejected->evaluate($request)['blocking_rules']);
+    }
+
+    public function testJetpackBackupHelperVersionsDoNotTreatSqlDumpBodyAsAnAttack(): void
+    {
+        foreach (['v4', 'v5', 'v10', 'v123754', 'v4.1'] as $version) {
+            $result = (new MinimalWaf(null, new WafSettings([
+                'mode' => 'enforce',
+                'max_body_inspection_bytes' => 8192,
+            ]), static function (): bool { return true; }))->evaluate([
+                'uri' => '/',
+                'path' => '/',
+                'query_string' => 'rest_route=' . rawurlencode('/jetpack/' . $version . '/backup-helper-script')
+                    . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+                    . '&body-hash=hash-value&signature=signature-value',
+                'user_agent' => 'Jetpack',
+                'method' => 'POST',
+                'content_type' => 'application/x-www-form-urlencoded',
+                'body' => 'SELECT password FROM wp_users ' . str_repeat('x', 9000),
+            ]);
+
+            self::assertTrue($result['body_truncated'], $version);
+            self::assertFalse($result['matched'], $version);
+            self::assertSame('log', $result['action'], $version);
+            self::assertNotContains('SX-WAF-CRS-001', $result['rules'], $version);
+            self::assertNotContains('SHIELDX-WAF-BODY-TRUNCATED', $result['rules'], $version);
+        }
+    }
+
+    public function testJetpackBackupHelperExceptionRejectsMalformedOrUnrelatedRoutes(): void
+    {
+        $requests = [
+            [
+                'query_string' => 'rest_route=' . rawurlencode('/jetpack/v5/backup-helper-script')
+                    . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+                    . '&body-hash=hash-value',
+            ],
+            [
+                'query_string' => 'rest_route=' . rawurlencode('/jetpack/v5-beta/backup-helper-script')
+                    . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+                    . '&body-hash=hash-value&signature=signature-value',
+            ],
+            [
+                'query_string' => 'rest_route=' . rawurlencode('/other/v5/backup-helper-script')
+                    . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+                    . '&body-hash=hash-value&signature=signature-value',
+            ],
+        ];
+
+        foreach ($requests as $request) {
+            $result = (new MinimalWaf(null, new WafSettings([
+                'mode' => 'enforce',
+                'max_body_inspection_bytes' => 8192,
+            ]), static function (): bool { return true; }))->evaluate(array_merge([
+                'uri' => '/',
+                'path' => '/',
+                'user_agent' => 'Jetpack',
+                'method' => 'POST',
+                'content_type' => 'application/x-www-form-urlencoded',
+                'body' => 'SELECT password FROM wp_users ' . str_repeat('x', 9000),
+            ], $request));
+
+            self::assertTrue($result['matched']);
+            self::assertContains('SX-WAF-CRS-001', $result['rules']);
+            self::assertContains('SHIELDX-WAF-BODY-TRUNCATED', $result['rules']);
+            self::assertSame('block', $result['action']);
+        }
+    }
+
+    public function testJetpackBackupHelperStillInspectsQueryAndNonSqlBodyRules(): void
+    {
+        $query = 'rest_route=' . rawurlencode('/jetpack/v5/backup-helper-script')
+            . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+            . '&body-hash=hash-value&signature=signature-value'
+            . '&probe=1%20UNION%20SELECT%20password%20FROM%20wp_users';
+
+        $queryResult = (new MinimalWaf(null, new WafSettings(['mode' => 'enforce']), static function (): bool { return true; }))->evaluate([
+            'uri' => '/',
+            'path' => '/',
+            'query_string' => $query,
+            'user_agent' => 'Jetpack',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'safe backup payload',
+        ]);
+
+        self::assertContains('SX-WAF-CRS-001', $queryResult['rules']);
+        self::assertSame('block', $queryResult['action']);
+
+        $bodyResult = (new MinimalWaf(null, new WafSettings(['mode' => 'enforce']), static function (): bool { return true; }))->evaluate([
+            'uri' => '/',
+            'path' => '/',
+            'query_string' => 'rest_route=' . rawurlencode('/jetpack/v5/backup-helper-script')
+                . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+                . '&body-hash=hash-value&signature=signature-value',
+            'user_agent' => 'Jetpack',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => '<script>alert(1)</script>' . str_repeat('x', 9000),
+        ]);
+
+        self::assertContains('SX-WAF-CRS-003', $bodyResult['rules']);
+        self::assertSame('block', $bodyResult['action']);
+    }
+
+    public function testJetpackBackupHelperUsesUriQueryWhenServerQueryStringIsEmpty(): void
+    {
+        $uri = '/?rest_route=' . rawurlencode('/jetpack/v123754/backup-helper-script')
+            . '&_for=jetpack&token=token-key&timestamp=1789279527&nonce=nonce-value'
+            . '&body-hash=hash-value&signature=signature-value';
+
+        $result = (new MinimalWaf(null, new WafSettings([
+            'mode' => 'enforce',
+            'max_body_inspection_bytes' => 8192,
+        ]), static function (): bool { return true; }))->evaluate([
+            'uri' => $uri,
+            'path' => '/',
+            'query_string' => '',
+            'user_agent' => 'Jetpack',
+            'method' => 'POST',
+            'content_type' => 'application/x-www-form-urlencoded',
+            'body' => 'SELECT password FROM wp_users ' . str_repeat('x', 9000),
+        ]);
+
+        self::assertTrue($result['body_truncated']);
+        self::assertFalse($result['matched']);
+        self::assertSame('log', $result['action']);
+        self::assertNotContains('SX-WAF-CRS-001', $result['rules']);
+        self::assertNotContains('SHIELDX-WAF-BODY-TRUNCATED', $result['rules']);
+    }
+
+    public function testUnicodeEscapedXssPayloadMatches(): void
+    {
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/contact',
+            'query_string' => 'message=\\u003cscript\\u003ealert(1)\\u003c/script\\u003e',
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-003', $result['rules']);
+    }
+
+    public function testBoundedBase64PayloadExpansionMatches(): void
+    {
+        $payload = base64_encode('<script>alert(1)</script>');
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/contact',
+            'query_string' => 'message=' . $payload,
+            'user_agent' => 'Mozilla',
+            'method' => 'GET',
+        ]);
+
+        self::assertTrue($result['matched']);
+        self::assertContains('SX-WAF-CRS-003', $result['rules']);
+    }
+
+    public function testRegexEvaluationCompletesForLongEvasionPayload(): void
+    {
+        $payload = str_repeat('%252e%252e%252f<script>alert(1)</script> UNION SELECT ', 400);
+        $started = microtime(true);
+
+        $result = (new MinimalWaf())->evaluate([
+            'uri' => '/?q=' . $payload,
+            'query_string' => 'q=' . $payload,
+            'user_agent' => str_repeat('Mozilla ', 200),
+            'method' => 'GET',
+        ]);
+
+        self::assertIsBool($result['matched']);
+        self::assertLessThan(1.0, microtime(true) - $started);
+    }
+
+    public function testVirtualPatchMatcherRequiresBothMethodAndPathEnvelope(): void
+    {
+        $waf = new MinimalWaf([[
+            'id' => 'SX-VP-TEST.001',
+            'name' => 'Virtual patch fixture',
+            'category' => 'virtual_patch',
+            'severity' => 'high',
+            'score' => 100,
+            'fields' => ['body'],
+            'patterns' => ['~dangerous_payload~i'],
+            'methods' => ['POST'],
+            'path_prefixes' => ['/wp-json/example/v1/'],
+            'action' => 'block',
+        ]], new WafSettings(['mode' => 'enforce']));
+
+        $wrongMethod = $waf->evaluate(['uri' => '/wp-json/example/v1/save', 'path' => '/wp-json/example/v1/save', 'method' => 'GET', 'body' => 'dangerous_payload']);
+        $wrongPath = $waf->evaluate(['uri' => '/safe', 'path' => '/safe', 'method' => 'POST', 'body' => 'dangerous_payload']);
+        $matched = $waf->evaluate(['uri' => '/wp-json/example/v1/save', 'path' => '/wp-json/example/v1/save', 'method' => 'POST', 'body' => 'dangerous_payload']);
+
+        self::assertFalse($wrongMethod['matched']);
+        self::assertFalse($wrongPath['matched']);
+        self::assertTrue($matched['matched']);
+        self::assertSame('block', $matched['action']);
+    }
+
+    public function testVirtualPatchFormMatcherSupportsRawAndNormalizedFieldSeparators(): void
+    {
+        $waf = new MinimalWaf([[
+            'id' => 'SX-VP-FORM.001',
+            'name' => 'Virtual patch form fixture',
+            'category' => 'virtual_patch',
+            'severity' => 'medium',
+            'score' => 0,
+            'fields' => ['body'],
+            'patterns' => ['~(?:^|[&\r\n])action=pm_delete_notification(?:[&\r\n]|$)~i'],
+            'methods' => ['POST'],
+            'path_prefixes' => ['/wp-admin/admin-ajax.php'],
+            'action' => 'log',
+        ]]);
+
+        $raw = $waf->evaluate([
+            'uri' => '/wp-admin/admin-ajax.php',
+            'path' => '/wp-admin/admin-ajax.php',
+            'method' => 'POST',
+            'body' => 'action=pm_delete_notification&id=9471',
+        ]);
+        $normalized = $waf->evaluate([
+            'uri' => '/wp-admin/admin-ajax.php',
+            'path' => '/wp-admin/admin-ajax.php',
+            'method' => 'POST',
+            'body' => "action=pm_delete_notification\nid=9471",
+        ]);
+        $benign = $waf->evaluate([
+            'uri' => '/wp-admin/admin-ajax.php',
+            'path' => '/wp-admin/admin-ajax.php',
+            'method' => 'POST',
+            'body' => "action=pm_load_more_notification\nid=9471",
+        ]);
+
+        self::assertTrue($raw['matched']);
+        self::assertTrue($normalized['matched']);
+        self::assertFalse($benign['matched']);
+    }
+
+}

@@ -1,0 +1,58 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:fluentform",
+    "component": {
+        "type": "plugin",
+        "slug": "fluentform"
+    },
+    "type": "full",
+    "sequence": 7,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-D504356649D71FB1",
+            "revision": 1,
+            "title": "Fluent Forms notification smartcode stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-18146"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "fluentform",
+                "affected_versions": "<=6.2.11",
+                "fixed_in": "6.2.12"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-admin/admin-ajax.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~\\A(?=[\\s\\S]{0,65535}(?:\\A|&)action=fluentform_submit(?:&|\\z))(?=[\\s\\S]{0,65535}(?:\\A|&)[^=&]*(?:password|response)[^=&]*=[^&]{0,8192}(?:(?:<|%3C)(?:script|svg|img|iframe)\\b|(?:onerror|onload)(?:%3D|=)|javascript(?:%3A|:)))[\\s\\S]+\\z~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/fluentform/fluent-forms-6211-unauthenticated-stored-cross-site-scripting-via-notification-smartcode-values",
+                    "https://plugins.trac.wordpress.org/browser/fluentform/tags/6.2.11/app/Services/Logger/Logger.php",
+                    "https://plugins.trac.wordpress.org/browser/fluentform/tags/6.2.12/app/Services/Logger/Logger.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "b3b1bf642e6cba5f5871a48149724f01d5b51de7bd42cc310c7ea99da9f7c0b5"
+        }
+    ],
+    "revocations": [],
+    "signature": "j/VNQEYpQ/bdK0QrYpMpVVuyRsboMvo26uQK4/opTl5AvAbFBST3mI+VEQSI1Ao6hpQ3ifPx+uKIGb2s9HV98FJ8024oMrFSsMVU1OLQTN4cQADJq+tReOfdrBqJZtS10QT3xBYp84XwFz4BVywY+wCDtj4gTqU+MVfnMoJuTPHaBcmmi9xBdjUF151TfRWL5CFQv6zUcRnMa3pqBQfjo4+k8mQdaXjdF80Ym805jf1qy+QgLtTepNNqJHL728FqcAncGK8b4hZ/Ir6QPGKfAIXHur20+mHT3AzmG3L9K56PkzC/+IqHRqWp6pG4PCdm3QvVC73qMeZaprCK/czWZhhNPBVIpZPxNISLqx97WgLVF8dYnuHyncXB8N+ddaO3ZA+HW4WzBeBQQJ5lsYU0PrQle3YOMK6xdFbZ7QODa74Vm/m3sMWydQrv+zfMSIPuixmNIE+ZSPV0FK6zSmwWKGjRa4S6Zv6HmHIGx4du2QTB5apDgHOAqRGTsA9WWsLD"
+}

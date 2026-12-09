@@ -1,0 +1,31 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+    "component": {
+        "type": "plugin",
+        "slug": "profilegrid-user-profiles-groups-and-communities"
+    },
+    "type": "full",
+    "sequence": 10,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [],
+    "revocations": [
+        {
+            "id": "SX-VP-74AC02EC9E3ACBF4",
+            "revision": 3,
+            "reason": "Withdrawn because the route-only matcher could block legitimate notification deletion.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-F0647E588631FE66",
+            "revision": 2,
+            "reason": "Superseded by the reproducible curated definition.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        }
+    ],
+    "signature": "cAQhUegRrnGTSH91U+Z8QQp8F56BfGcvxVK+CknQs9tmmP+bauk5C/MgAtd81JdKtwshYyHsvR7KAtOznNVpytP6sJlunMmCKvqsM2JNBgGMTaAWnBj9fxxFtyK97LZzygmoc2hP6PIT4BSuwvZsnd6Wd6upnfzN0JiNjrJ8nyG5MHqPL5rfd54JgHtcxsTs+tvCKoBoWDRPqPbuAKmHPSk4szH8OVYcynFzuou26aoSA4iQjlbTN4C00LCLOLpJkbJLVLh+3CsNgTVFXq5GNZVG2cWCYpIx055wssNOmbg/4ndPj9eJKlYMHm4UhIR1lfpZf0F2xAj90ONQQj/1mc6LRh0bM7ifBHhpzK/55VJUN5efNH2h+wMpdcAE/sm7AAde/vX7fb29Tq+qPPrdXPNiFEoLqNepsoxu3Fpfp48mOo4g8iqPc76mjjXFUeE+znzJAjMrzH6nYmTwne8XokI5wIa7no0N6HyMn/p2+jZ9lneYVWdlyIIYnPiLX2f1"
+}

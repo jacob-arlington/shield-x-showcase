@@ -1,0 +1,58 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:litespeed-cache",
+    "component": {
+        "type": "plugin",
+        "slug": "litespeed-cache"
+    },
+    "type": "full",
+    "sequence": 8,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-CB6D70CE1F1706D8",
+            "revision": 1,
+            "title": "LiteSpeed Cache CCSS and UCSS callback stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-3375"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "litespeed-cache",
+                "affected_versions": "<7.8",
+                "fixed_in": "7.8"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-json/litespeed/v1/notify_ccss",
+                    "/wp-json/litespeed/v1/notify_ucss"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:</style\\s*>|%3C%2Fstyle%3E|expression\\s*\\(|url\\s*\\(\\s*javascript:)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2026-3375",
+                    "https://plugins.trac.wordpress.org/browser/litespeed-cache/tags/7.7/src/rest.cls.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "700480ba38c996825773696342110d746bb548ff0406f42a9b70c12d0674f4c6"
+        }
+    ],
+    "revocations": [],
+    "signature": "fuEkwDZ7dYb/AIJFf59FF/DkI3dSHB3tJ/GI7z7CHxoWUz+VoV6XX1QSdsGNFzZDfVBFJyqoeudr8MiSbsvTMqL6wkg3aSj7722yhcr4rlpmIllN4he/OQOB0djb4AxXCVnWu+ERFGifU2ommWWkztojJA+NRhhSJ9Hq0DLd7RYnJrzz1Z2asL66V5neiCBr2u9halpxdh5aes9+ZWHrPWzM0svdRNkmB1FYilpGX8W3SCzVbn7P65V25O3I8lSq5dd32eHmvyUJvHu8qftu/bg64rSy1anPIazwVuHb3WEW+iiMD6bP6/klUunsre1iyDWJC+ue45UJP/x1PE0pHgSBJlXfY096MKmcbihhNI+BdfS5b7v+46+f+7tY1P0Oyf2lVh9MWDIpU2AyoOf3p2FikW38an9IiZNcSdolr2e+IOPMyLxlwnvNPHhGEDqSbwq3R04ngKpaz4PnvD7Ov6Wc/Ds+e8AGhvOk+SOIj/ggVvgIyZO3xX+wQnJkpGLk"
+}

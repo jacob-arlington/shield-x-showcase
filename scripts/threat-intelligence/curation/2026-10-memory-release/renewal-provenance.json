@@ -1,0 +1,78 @@
+{
+  "scope": "Expiry-only renewal of the existing approved matcher set for release maintenance; no selector or matcher changes.",
+  "source": "scripts/threat-intelligence/curation/2026-08-popular-plugins",
+  "renewals": [
+    {
+      "id": "SX-VP-3CE99B9DB02115F6",
+      "previous_hash": "640164a8f20cfa44f555436f3f9c2da396525e6de694424fb61cc69f8262f296",
+      "new_hash": "6f08cce7fbc3bf4f3d91c033e0cdf03c38d2881ec64c66a8e8ac7ae85d6e4a5f",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-CB6D70CE1F1706D8",
+      "previous_hash": "4630355c6f3fb5b5719ffc9452b57dfa1b871aa990e0a00d06608e87388482d2",
+      "new_hash": "9484bcba37d361092c2fa98acd8ddd215c919b6d22be9e6595cc23d961b2c9cf",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-4C59454674131FB6",
+      "previous_hash": "3ed7d91b139c8ea58b988f89a396891d6ed37319aa7b6582225e2f5c98e76984",
+      "new_hash": "d064c09a34ad550c5ca5f6af5e1930e379d31c133edb849aabc8385337487968",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-BC3DB305A6B970BD",
+      "previous_hash": "3fedcd9a87a2aabeea403a0cff5bfd65a18539cf2b4cdcdbf7ffd1e85de41de3",
+      "new_hash": "568d6cb7c3fa5eacfe8d010ab6c360668a7ca03984624fd2ab8ddb454605e10e",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-27B6FFF4087740F1",
+      "previous_hash": "4f3b98a65692d55fa260c1ba11be98b16cbdc1277c972e939480e72dc66ec125",
+      "new_hash": "0ccede49eb352b81372ebdadbfe65185de7c508d29524730198c57f995411016",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-D504356649D71FB1",
+      "previous_hash": "01679391b0bab4b83f4bd7269446cdf639279c95bc227408fb9fbf6f3dffaa99",
+      "new_hash": "5b8cb435a2574235e4a8ad73ca5522d697b51ca6cf49c1310e890b2805d94413",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-6A65663C058F6AFE",
+      "previous_hash": "5adee5ddcde6a0f45da1a9221794d62d9b71ceb84e90ef5a18ad329197d6146d",
+      "new_hash": "5d2ab59f941dfbab20da0233ae371971d776c1fdb069ef4304beb0e3016c0142",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-240F01AC56B6AD16",
+      "previous_hash": "7e2bfe534307d42cb5a808ea638b7e905927f9b252c7621ebad0ade1ab1aaeac",
+      "new_hash": "8000e1b9dc5ab22e8b29c959c70c959489fbd114509098e18d40cae242751e0a",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    },
+    {
+      "id": "SX-VP-FC279D1118429984",
+      "previous_hash": "33e0dc2e947709eecbe5f4c63e43f7d2354b953ccbc9b676e7ab3946f81e5169",
+      "new_hash": "b2de9d436b2ca923b744ef9504c0c9bcae25c183ea82f8d90675426bba89e948",
+      "previous_expiry": "2026-09-30T00:00:00+00:00",
+      "new_expiry": "2026-11-18T00:00:00+00:00",
+      "matcher_unchanged": true
+    }
+  ]
+}

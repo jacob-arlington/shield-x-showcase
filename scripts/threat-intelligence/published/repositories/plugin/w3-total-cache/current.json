@@ -1,0 +1,97 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:w3-total-cache",
+    "component": {
+        "type": "plugin",
+        "slug": "w3-total-cache"
+    },
+    "type": "full",
+    "sequence": 7,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-27B6FFF4087740F1",
+            "revision": 1,
+            "title": "W3 Total Cache comment-author lazy-load stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-18109"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "w3-total-cache",
+                "affected_versions": "<=2.10.3",
+                "fixed_in": "2.10.4"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-comments-post.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:^|&)author=[^&]{0,2048}(?:(?:src(?:%3D|=)[^&]{0,1024}(?:onerror|onload)(?:%3D|=))|(?:(?:onerror|onload)(?:%3D|=)[^&]{0,1024}src(?:%3D|=)))~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/w3-total-cache/w3-total-cache-2103-unauthenticated-stored-cross-site-scripting-via-comment-author-name",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.10.3/UserExperience_LazyLoad_Mutator.php",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.10.4/UserExperience_LazyLoad_Mutator.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "74defc338e34e66d0514e04c513272a6b7887f721a79bdf9dcb2ba37de29a6d0"
+        },
+        {
+            "id": "SX-VP-FC279D1118429984",
+            "revision": 1,
+            "title": "W3 Total Cache minify source path traversal",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-9282"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "w3-total-cache",
+                "affected_versions": "<=2.9.4",
+                "fixed_in": "2.10.0"
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?:^|&)f_array(?:%5B%5D|\\[\\])=[^&]{0,4096}(?:(?:\\.\\.|%2e%2e)(?:/|%2f|\\\\|%5c))[^&]{0,2048}(?:&|$)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://nvd.nist.gov/vuln/detail/CVE-2026-9282",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.9.4/Minify_MinifiedFileRequestHandler.php#L191",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.9.4/lib/Minify/Minify/Controller/MinApp.php#L163"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "3f3c7b975ad59d42ffeee6a76f9e51e1413e0a670c46d7a939df0256be916972"
+        }
+    ],
+    "revocations": [],
+    "signature": "GMt6sT+B2Xr4dtuPmAkDrwVnx/JvDz9jIpyNbIKuCaVZ0y3yTVkTsPmIKvQjZv4uKWVY6/Cb3Jp/CwKp9QIHxuQudsCZFViL1lkfVAJaZET16vBKc5zRMKqhtucOnx0fqnfha1hPPQR7MTNuzzUYIkefUhXszzgubuTDvjgNTAnbEWHzzXCJLSOktncARUD9vlozPWdEsAGh2W5sv0rbVl+4iteg5Q3TffQQchXMyxhD5XGiuJETrw2xEWXqY4VWgfOxPAApZo+Gqv5cONK0ury1YReGSYnf56j86JfHrJ1eKK7BUyWDu0hxNoi75nc+MMLiADKZNgRIL52O0RzVaiVdpbomHLCQzw5MiNR/x40cV3sYRCNBmUYcMBZZp6uvnzZqDqHv7PaGRxgD1uGN5IQFFTgexhqFEL13Vz9HA1Ru7Noq0dMouCb3bsQTpYEoxC9R4NffsXiAEsSV2hFrf4Wy2ZMAD6PQcaru6nz8Yc83zPP/8PvvTqImwgsET8pr"
+}

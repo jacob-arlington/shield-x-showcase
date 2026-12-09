@@ -1,0 +1,110 @@
+{
+  "schema": "shieldx.virtual-patch-approvals.v1",
+  "approvals": [
+    {
+      "id": "SX-VP-3CE99B9DB02115F6",
+      "definition_hash": "640164a8f20cfa44f555436f3f9c2da396525e6de694424fb61cc69f8262f296",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-CB6D70CE1F1706D8",
+      "definition_hash": "4630355c6f3fb5b5719ffc9452b57dfa1b871aa990e0a00d06608e87388482d2",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-4C59454674131FB6",
+      "definition_hash": "3ed7d91b139c8ea58b988f89a396891d6ed37319aa7b6582225e2f5c98e76984",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-BC3DB305A6B970BD",
+      "definition_hash": "3fedcd9a87a2aabeea403a0cff5bfd65a18539cf2b4cdcdbf7ffd1e85de41de3",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-27B6FFF4087740F1",
+      "definition_hash": "4f3b98a65692d55fa260c1ba11be98b16cbdc1277c972e939480e72dc66ec125",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-D504356649D71FB1",
+      "definition_hash": "01679391b0bab4b83f4bd7269446cdf639279c95bc227408fb9fbf6f3dffaa99",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-6A65663C058F6AFE",
+      "definition_hash": "5adee5ddcde6a0f45da1a9221794d62d9b71ceb84e90ef5a18ad329197d6146d",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-240F01AC56B6AD16",
+      "definition_hash": "7e2bfe534307d42cb5a808ea638b7e905927f9b252c7621ebad0ade1ab1aaeac",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-FC279D1118429984",
+      "definition_hash": "33e0dc2e947709eecbe5f4c63e43f7d2354b953ccbc9b676e7ab3946f81e5169",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    }
+  ],
+  "revocations": [
+    {
+      "id": "SX-VP-FF2AFD2FF311A0BC",
+      "revision": 1,
+      "repository_id": "plugin:elementor",
+      "selector": "<4.0.5",
+      "reason": "Withdrawn because the matcher could block legitimate script-bearing Elementor editor content.",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-656F6C0CEE31A12E",
+      "revision": 1,
+      "repository_id": "plugin:hostinger",
+      "selector": "<1.9.8",
+      "reason": "Withdrawn because the route-only matcher could block the legitimate Hostinger publish action.",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-74AC02EC9E3ACBF4",
+      "revision": 3,
+      "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+      "selector": "<5.9.9.8",
+      "reason": "Withdrawn because the route-only matcher could block legitimate notification deletion.",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    },
+    {
+      "id": "SX-VP-F0647E588631FE66",
+      "revision": 2,
+      "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+      "selector": "<5.9.9.8",
+      "reason": "Superseded by the reproducible curated definition.",
+      "approved": true,
+      "approved_by": "Xerotact user-authorized update-server generation 2026-08-15",
+      "test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+    }
+  ]
+}

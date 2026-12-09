@@ -1,0 +1,63 @@
+{
+    "schema": "shieldx.virtual-patch-test-report.v1",
+    "generated_at": "2026-10-19T03:32:40+00:00",
+    "fixture_sha256": "f7e5ddc47f44753e8c66b3ff3b856d29431b13d8cef8109cdc3dbde405926e1f",
+    "all_passed": true,
+    "definitions": [
+        {
+            "id": "SX-VP-3CE99B9DB02115F6",
+            "definition_hash": "6f08cce7fbc3bf4f3d91c033e0cdf03c38d2881ec64c66a8e8ac7ae85d6e4a5f",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-CB6D70CE1F1706D8",
+            "definition_hash": "9484bcba37d361092c2fa98acd8ddd215c919b6d22be9e6595cc23d961b2c9cf",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-4C59454674131FB6",
+            "definition_hash": "d064c09a34ad550c5ca5f6af5e1930e379d31c133edb849aabc8385337487968",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-BC3DB305A6B970BD",
+            "definition_hash": "568d6cb7c3fa5eacfe8d010ab6c360668a7ca03984624fd2ab8ddb454605e10e",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-27B6FFF4087740F1",
+            "definition_hash": "0ccede49eb352b81372ebdadbfe65185de7c508d29524730198c57f995411016",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-D504356649D71FB1",
+            "definition_hash": "5b8cb435a2574235e4a8ad73ca5522d697b51ca6cf49c1310e890b2805d94413",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-6A65663C058F6AFE",
+            "definition_hash": "5d2ab59f941dfbab20da0233ae371971d776c1fdb069ef4304beb0e3016c0142",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-240F01AC56B6AD16",
+            "definition_hash": "8000e1b9dc5ab22e8b29c959c70c959489fbd114509098e18d40cae242751e0a",
+            "passed": true,
+            "failures": []
+        },
+        {
+            "id": "SX-VP-FC279D1118429984",
+            "definition_hash": "b2de9d436b2ca923b744ef9504c0c9bcae25c183ea82f8d90675426bba89e948",
+            "passed": true,
+            "failures": []
+        }
+    ],
+    "report_hash": "dac2bc303f0a4ca8ece47cce0e3897ceda29e3d1287302f8211f228f4cfa74b3"
+}

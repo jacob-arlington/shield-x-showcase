@@ -1,0 +1,62 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+    "component": {
+        "type": "plugin",
+        "slug": "profilegrid-user-profiles-groups-and-communities"
+    },
+    "type": "full",
+    "sequence": 1,
+    "base_sequence": 0,
+    "version": "2026.08.14.4",
+    "issued_at": "2026-08-14T06:12:35+00:00",
+    "expires_at": "2026-08-21T06:12:35+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-74AC02EC9E3ACBF4",
+            "revision": 3,
+            "title": "ProfileGrid authenticated arbitrary notification deletion",
+            "severity": "medium",
+            "cves": [],
+            "component": {
+                "type": "plugin",
+                "slug": "profilegrid-user-profiles-groups-and-communities",
+                "affected_versions": "<5.9.9.8",
+                "fixed_in": "5.9.9.8"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-admin/admin-ajax.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:^|[&\\r\\n])action=pm_delete_notification(?:[&\\r\\n]|$)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://patchstack.com/database/wordpress/plugin/profilegrid-user-profiles-groups-and-communities/vulnerability/wordpress-profilegrid-plugin-5-9-9-8-subscriber-arbitrary-notification-deletion-vulnerability",
+                    "https://plugins.trac.wordpress.org/browser/profilegrid-user-profiles-groups-and-communities/tags/5.9.9.7/public/class-profile-magic-notifications.php#L1028",
+                    "https://plugins.trac.wordpress.org/browser/profilegrid-user-profiles-groups-and-communities/tags/5.9.9.8/public/class-profile-magic-notifications.php#L1028"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-09-30T00:00:00+00:00",
+            "definition_hash": "dbd6b7fc0fc15bb97e912621acbe86b632f5ea6425ea71de31460be31ec3b820"
+        }
+    ],
+    "revocations": [
+        {
+            "id": "SX-VP-F0647E588631FE66",
+            "revision": 2,
+            "reason": "Superseded by the reproducible curated definition."
+        }
+    ],
+    "signature": "WHfVw7ZiMaydO8Z5G291C1lEX7RrYxXhyccDoHKU/4HgZdbAiTznOkiFaltTsxRVIJ965dLKx2uT4pDU8HFlZI7c+cilAz1xz6muMS67o6eZDpasfEfEq8k3yXJSOSNEDwWh40ozpWiCZubofSBWeKWePUpL15aBPERGTaejhNL801fdr6eHU6JqpUqEhSFgalIZSs14ul9mWs+ted/5lt5EzcUZKXB25cizdcrGsYE+9zapSZ+Gszi1fuWZYom54vstOdtVvtBzVI677PJ5r0pDcup8Abxe0omLezwjZG9YBiizNfWiUAJ3DmdzpkicV2czgIRlBFSbjk1+sPyjbWVFcRFBOj0Jea8THv6w34s8v8f0jM+TUcUrNynNHgdiZkWI0MBul9r12d3DEUSAgkdJguIoPvOgNUKd49b1mzBHLQeQFf6hidFR+upZexVwdbK0ZTbDDRidpkY45BnIm3xlkHRlDOYUgytE8ru6S7iAQfp6Ltf11/0AOwcaciQ0"
+}

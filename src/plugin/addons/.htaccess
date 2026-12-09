@@ -1,0 +1,12 @@
+# SHIELD-X add-on PHP source is loaded only by the main plugin. Deny direct
+# execution while allowing the bundled JavaScript and CSS assets used by the
+# authenticated admin screens. Local PHP includes remain available at runtime.
+Options -Indexes
+<FilesMatch "\.(?:php|phtml|phar)$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Deny from all
+    </IfModule>
+</FilesMatch>

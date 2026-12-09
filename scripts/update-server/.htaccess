@@ -1,0 +1,10 @@
+Options -Indexes
+
+<FilesMatch "^shieldx-update-secret\.php$|\.zip$|\.json(?:\.sha256)?$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Deny from all
+    </IfModule>
+</FilesMatch>

@@ -1,0 +1,25 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:hostinger",
+    "component": {
+        "type": "plugin",
+        "slug": "hostinger"
+    },
+    "type": "full",
+    "sequence": 9,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [],
+    "revocations": [
+        {
+            "id": "SX-VP-656F6C0CEE31A12E",
+            "revision": 1,
+            "reason": "Withdrawn because the route-only matcher could block the legitimate Hostinger publish action.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        }
+    ],
+    "signature": "FeqqUNEYXxbxg0HRX4eXy1s6SjcwwgWXDt8X7p6zgwsGm/IxP9lYwAylc/A6s0tWYocOzpH2y09iFyX4Usyj8mNQpY1L5b2kUGm9hY93E567hRlwNwJfbzSn+UlxjZjZCGzA/1+DwXl6aXhpmVv3gHGFgKyqr2lir0/00ctTlqgHPcRciXRVBGX0Z2ahSDBldkCbjYUukGKZ0YownfyR1S1UBJ/9Rv8kGhAyXJcmkTZf4jnlVdzBls7PZHfHFtYVeLPnXHI88WLOt9ALZ3recI3aOe+GNo+dhH3OuhX4XreG38x77SX/Dgn4m4dBWXH6dMqBxSo7ju2a4t6Kphnj/V4yqKAis/hpZ1lBKfZDpsDfj1VbGKA3RkwaFWt8Hi7mlwpO2HzwQXFV0HRX+BW9P3Cp0Sd8KXprVhwwV646Z8YLKSY8lGrGDQx0M047Ze+3i6q8Ff/mqU7skhbmebIRmWROqkQsP24Czcpowe1Lw7kfCSczhq/h3iFXXT7j5YRS"
+}

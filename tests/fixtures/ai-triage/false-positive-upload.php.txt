@@ -1,0 +1,7 @@
+SHIELD-X AI triage fixture: this is a plain-text release note.
+
+It intentionally has a double-extension filename so the malware scanner raises the
+upload-extension-evasion heuristic. It is not a PHP file and contains no executable
+content, credentials, or remote request.
+
+Use this finding to confirm that an AI review can recognize a likely false positive.

@@ -1,0 +1,57 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:hostinger",
+    "component": {
+        "type": "plugin",
+        "slug": "hostinger"
+    },
+    "type": "full",
+    "sequence": 1,
+    "base_sequence": 0,
+    "version": "2026.08.14.4",
+    "issued_at": "2026-08-14T06:12:35+00:00",
+    "expires_at": "2026-08-21T06:12:35+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-656F6C0CEE31A12E",
+            "revision": 1,
+            "title": "Hostinger unauthenticated maintenance-mode change",
+            "severity": "medium",
+            "cves": [
+                "CVE-2023-6751"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "hostinger",
+                "affected_versions": "<1.9.8",
+                "fixed_in": "1.9.8"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-admin/admin-ajax.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:^|&)action=hostinger_publish_website(?:&|$)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2023-6751",
+                    "https://plugins.trac.wordpress.org/browser/hostinger/tags/1.9.7/includes/admin/class-hostinger-admin-ajax.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-09-30T00:00:00+00:00",
+            "definition_hash": "0d087f5092e35a8e7d8b4f4f5f60a4159998fa4a4719bb58d26d70030350875e"
+        }
+    ],
+    "revocations": [],
+    "signature": "Ezc84bXf3+R4ZyWCwpw8Ev2GSf6yx0Ze7VbMorgii7hi60fiTSw2+zHtBCW01s4hSpsUH6bF8QzS3qKYFsc2RzKuKFKow2FYVnxSjhH1vj4cg+Lf4fT83wo/yqMS8K/CArRIUCAP35LrQQFZQcRzEV4JWQIygFQAdZnTGki6h9cQAtOEFUmuz22mXS01suy1alZI/qX+M8wXxPtNPlupiQsZGWTc+Elge8/WoWbZp6O1W93JU2YhXCb/A59VP0n31ZImcSl50XfQpZAZIoIfwMu40r4HJRY/3CXukQY+v2hdpIULAmY/Tt8pA232hrfrxt2ca3Zp7Rp0NGfVsXFKBrTN/IjCjt0STummhIYqT+OxXMfg8Mc0hjIIy0S3xV60TLoDs9c1BbAQKv3czif9ab2hn1AEgkk4L7qh+osqwe+ugvfqbxdMb7O4KBU1JE2bw0rv9WFfZj5omt8cImYBvsBTUk9znzF1Km58KBcoPvuKuExGNqXK+nU/I61Ua+uU"
+}

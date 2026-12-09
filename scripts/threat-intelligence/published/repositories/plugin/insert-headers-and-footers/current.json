@@ -1,0 +1,57 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:insert-headers-and-footers",
+    "component": {
+        "type": "plugin",
+        "slug": "insert-headers-and-footers"
+    },
+    "type": "full",
+    "sequence": 8,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-BC3DB305A6B970BD",
+            "revision": 1,
+            "title": "WPCode XML-RPC snippet remote code execution",
+            "severity": "critical",
+            "cves": [
+                "CVE-2026-8832"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "insert-headers-and-footers",
+                "affected_versions": "<2.3.6",
+                "fixed_in": "2.3.6"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/xmlrpc.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~<methodName>\\s*wp\\.newPost\\s*</methodName>[\\s\\S]{0,32768}<name>\\s*post_type\\s*</name>[\\s\\S]{0,2048}<string>\\s*wpcode\\s*</string>~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2026-8832",
+                    "https://plugins.trac.wordpress.org/browser/insert-headers-and-footers/tags/2.3.5/includes/post-type.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "af59d79a7fc062df951b62e1871062be4b0de18324c07bb29df4d75d49439380"
+        }
+    ],
+    "revocations": [],
+    "signature": "MftywAIMYWWXH2tQvL4G+3rqCNptFI93ZD1yHzF5tEsDOfWP2QOHBTZvyQYOaD8TFvnKdDAqNpEQ6XXNkqxdw5QZC1rSqX/XsuEAulBYPV27FoQ/4o2DTn8kwQjzEoOYvIHI5CN9Ty/SPfLfuw1hBiVm/ZvIC3p7FBzW9prxke+0w656J4X1anPZvtp4qWH7csbArWirMQ+4LXjqdCZvlxrs/4Rylj8Sl8K64nYDs40mIQ+/HqNtRJSclgrCSsi4XP62ghc7Wdd7EszYCP2vXQ4hOqhVXWo7+uZCQakR2Y9X7dURb1D9BFvx6xO0B8aRhBTJh2BNIjy953TlGQl+xpmkMxebShYhsASxyovP31i1JzY0i8vTixSDSlPIfkFWb6ol4U3I7c2+3HqbHjI51YJdr0Kd5KpzY+4DCp1sAovQ+ixVyZB7cyo11YwZe8rau7Mj9oUfr3dKi4e+su7t8v0baSAaBlq4wJo0l1hEFiFfzhu1jCShmZzf6aiK8/ql"
+}

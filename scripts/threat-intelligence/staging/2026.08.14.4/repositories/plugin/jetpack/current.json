@@ -1,0 +1,57 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:jetpack",
+    "component": {
+        "type": "plugin",
+        "slug": "jetpack"
+    },
+    "type": "full",
+    "sequence": 1,
+    "base_sequence": 0,
+    "version": "2026.08.14.4",
+    "issued_at": "2026-08-14T06:12:35+00:00",
+    "expires_at": "2026-08-21T06:12:35+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-4C59454674131FB6",
+            "revision": 1,
+            "title": "Jetpack contact-form post_id reflected XSS",
+            "severity": "medium",
+            "cves": [
+                "CVE-2022-50958"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "jetpack",
+                "affected_versions": "=9.1",
+                "fixed_in": ""
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/wp-content/plugins/jetpack/modules/contact-form/grunion-form-view.php"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?:^|&)post_id=[^&]*(?:(?:<|%3C)(?:script|svg|img)\\b|javascript(?:%3A|:))~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2022-50958",
+                    "https://plugins.trac.wordpress.org/browser/jetpack/tags/9.1/modules/contact-form/grunion-form-view.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-09-30T00:00:00+00:00",
+            "definition_hash": "3ed7d91b139c8ea58b988f89a396891d6ed37319aa7b6582225e2f5c98e76984"
+        }
+    ],
+    "revocations": [],
+    "signature": "0S3nHPcsP2Aw/f+67l2AKEF5JvrrXQJnXOCDTzGCeyj9EioTPWqbWR3Pahb0qOOCPBK2lN9tEcy90IX19fVTcBGYQQsh8QGGXhTXyLWEDOaqUPMZAxlwydl6hgQikIG3k1QjBpNna7AJw027eNLi8plRVFIRS1lRTBGTs2GkuDyCP0qKCZ+DPG/hfHB1iVekbMxE+Dxgc9/0tt9vO/1g89v47F8a7nNS6QFceFlkZOHFjIr70m2i1pv9oFCYV5UmYnAYa2LkVuw3mu9A6PuUYhJXcop8CDiOEOhl0mF5K3lqRlQczxJjx6xBfOtO2HvNvlIxnqeU1Ze+GAAwuIuMBz+uErPVnda7+WC2DntWRBsqauelESu6dt7EOr3jN0q/BNsJY7WIXbPchNHjIrSNq8NOmnnHLOutpPqa2/frdDuXMBC76PaLQt8BV5H2D6T8nuSl1qcFc1KXuMcrgnQCPGj07J0fHNUBh+6LFrWQ2WPXklnIjhKESWpxcAu0vYLc"
+}

@@ -1,0 +1,34 @@
+.env
+.shieldx-secrets/
+vendor/
+node_modules/
+.codegraph/
+.phpunit.result.cache
+playwright-report/
+test-results/
+dist/
+output/
+outputs/
+tmp/
+.tmp/
+
+# Generated WordPress.org SVN working copies and local SVN client data.
+# Never commit working-copy databases, authentication caches, or release logs.
+.svn/
+.subversion/
+svn-auth/
+.svn-auth/
+svn-credentials*
+svn-*.log
+svn-*.txt
+svn-*.json
+wordpress-org-svn-publish-*/
+
+# WordPress and Docker runtime data live in named volumes, but keep local
+# spillover out of source control if a developer maps them manually.
+wp-content/
+uploads/
+*.log
+
+# Caddy's locally generated certificate authority and runtime state.
+docker/caddy/data/

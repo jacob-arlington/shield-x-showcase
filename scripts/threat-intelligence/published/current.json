@@ -1,0 +1,395 @@
+{
+    "schema": "shieldx.virtual-patch-bundle.v1",
+    "type": "full",
+    "sequence": 9,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:18+00:00",
+    "expires_at": "2026-12-10T00:51:18+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-3CE99B9DB02115F6",
+            "revision": 1,
+            "title": "Contact Form 7 executable file upload",
+            "severity": "high",
+            "cves": [
+                "CVE-2023-6449"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "contact-form-7",
+                "affected_versions": "<5.8.4",
+                "fixed_in": "5.8.4"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-json/contact-form-7/v1/contact-forms/"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~filename\\s*=\\s*\"(?:[^\"]+\\.)?(?:php[0-9]?|phtml|phar|phps)(?:\"|\\.)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2023-6449",
+                    "https://plugins.trac.wordpress.org/browser/contact-form-7/tags/5.8.3/includes/rest-api.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "1194114113640cb6e191700133aa6d1d756aab6fdc787e261d56043db5fbae0c"
+        },
+        {
+            "id": "SX-VP-CB6D70CE1F1706D8",
+            "revision": 1,
+            "title": "LiteSpeed Cache CCSS and UCSS callback stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-3375"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "litespeed-cache",
+                "affected_versions": "<7.8",
+                "fixed_in": "7.8"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-json/litespeed/v1/notify_ccss",
+                    "/wp-json/litespeed/v1/notify_ucss"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:</style\\s*>|%3C%2Fstyle%3E|expression\\s*\\(|url\\s*\\(\\s*javascript:)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2026-3375",
+                    "https://plugins.trac.wordpress.org/browser/litespeed-cache/tags/7.7/src/rest.cls.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "700480ba38c996825773696342110d746bb548ff0406f42a9b70c12d0674f4c6"
+        },
+        {
+            "id": "SX-VP-4C59454674131FB6",
+            "revision": 1,
+            "title": "Jetpack contact-form post_id reflected XSS",
+            "severity": "medium",
+            "cves": [
+                "CVE-2022-50958"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "jetpack",
+                "affected_versions": "=9.1",
+                "fixed_in": ""
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/wp-content/plugins/jetpack/modules/contact-form/grunion-form-view.php"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?:^|&)post_id=[^&]*(?:(?:<|%3C)(?:script|svg|img)\\b|javascript(?:%3A|:))~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2022-50958",
+                    "https://plugins.trac.wordpress.org/browser/jetpack/tags/9.1/modules/contact-form/grunion-form-view.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "d9fcc0522e92ccdc0926d5c2e3321ec6e6071f7ebffd025a7ccc1420e5e3cf3b"
+        },
+        {
+            "id": "SX-VP-BC3DB305A6B970BD",
+            "revision": 1,
+            "title": "WPCode XML-RPC snippet remote code execution",
+            "severity": "critical",
+            "cves": [
+                "CVE-2026-8832"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "insert-headers-and-footers",
+                "affected_versions": "<2.3.6",
+                "fixed_in": "2.3.6"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/xmlrpc.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~<methodName>\\s*wp\\.newPost\\s*</methodName>[\\s\\S]{0,32768}<name>\\s*post_type\\s*</name>[\\s\\S]{0,2048}<string>\\s*wpcode\\s*</string>~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2026-8832",
+                    "https://plugins.trac.wordpress.org/browser/insert-headers-and-footers/tags/2.3.5/includes/post-type.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "af59d79a7fc062df951b62e1871062be4b0de18324c07bb29df4d75d49439380"
+        },
+        {
+            "id": "SX-VP-27B6FFF4087740F1",
+            "revision": 1,
+            "title": "W3 Total Cache comment-author lazy-load stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-18109"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "w3-total-cache",
+                "affected_versions": "<=2.10.3",
+                "fixed_in": "2.10.4"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-comments-post.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~(?:^|&)author=[^&]{0,2048}(?:(?:src(?:%3D|=)[^&]{0,1024}(?:onerror|onload)(?:%3D|=))|(?:(?:onerror|onload)(?:%3D|=)[^&]{0,1024}src(?:%3D|=)))~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/w3-total-cache/w3-total-cache-2103-unauthenticated-stored-cross-site-scripting-via-comment-author-name",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.10.3/UserExperience_LazyLoad_Mutator.php",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.10.4/UserExperience_LazyLoad_Mutator.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "74defc338e34e66d0514e04c513272a6b7887f721a79bdf9dcb2ba37de29a6d0"
+        },
+        {
+            "id": "SX-VP-D504356649D71FB1",
+            "revision": 1,
+            "title": "Fluent Forms notification smartcode stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-18146"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "fluentform",
+                "affected_versions": "<=6.2.11",
+                "fixed_in": "6.2.12"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-admin/admin-ajax.php"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~\\A(?=[\\s\\S]{0,65535}(?:\\A|&)action=fluentform_submit(?:&|\\z))(?=[\\s\\S]{0,65535}(?:\\A|&)[^=&]*(?:password|response)[^=&]*=[^&]{0,8192}(?:(?:<|%3C)(?:script|svg|img|iframe)\\b|(?:onerror|onload)(?:%3D|=)|javascript(?:%3A|:)))[\\s\\S]+\\z~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/fluentform/fluent-forms-6211-unauthenticated-stored-cross-site-scripting-via-notification-smartcode-values",
+                    "https://plugins.trac.wordpress.org/browser/fluentform/tags/6.2.11/app/Services/Logger/Logger.php",
+                    "https://plugins.trac.wordpress.org/browser/fluentform/tags/6.2.12/app/Services/Logger/Logger.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "b3b1bf642e6cba5f5871a48149724f01d5b51de7bd42cc310c7ea99da9f7c0b5"
+        },
+        {
+            "id": "SX-VP-6A65663C058F6AFE",
+            "revision": 1,
+            "title": "SiteGuard logout redirect stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-61982"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "siteguard",
+                "affected_versions": "<=1.8.6",
+                "fixed_in": "1.8.7"
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?=[\\s\\S]{0,8192}(?:^|&)action=logout(?:&|$))(?=[\\s\\S]{0,8192}(?:^|&)redirect_to=[^&]{0,4096}(?:(?:%22|%27|\"|')(?:[^&]{0,512})(?:onerror|onload)(?:%3D|=)|(?:<|%3C)(?:script|svg|img|iframe)\\b|javascript(?:%3A|:)))[\\s\\S]+~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/siteguard/siteguard-wp-plugin-186-unauthenticated-stored-cross-site-scripting",
+                    "https://plugins.trac.wordpress.org/browser/siteguard/tags/1.8.6/classes/siteguard-rename-login.php",
+                    "https://plugins.trac.wordpress.org/browser/siteguard/tags/1.8.7/classes/siteguard-rename-login.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "d2edee27c79c012d22e8b1fbab3a7e987c94fac4ab4e7955fa34261b062e7552"
+        },
+        {
+            "id": "SX-VP-240F01AC56B6AD16",
+            "revision": 1,
+            "title": "WP Statistics UTM source stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-5231"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "wp-statistics",
+                "affected_versions": "<=14.16.4",
+                "fixed_in": "14.16.5"
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?:^|&)utm_source=[^&]{0,4096}(?:(?:<|%3C)(?:script|svg|img|iframe)\\b|(?:onerror|onload)(?:%3D|=)|javascript(?:%3A|:))[^&]{0,2048}(?:&|$)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/wp-statistics/wp-statistics-14164-unauthenticated-stored-cross-site-scripting-via-utm-source-parameter",
+                    "https://github.com/advisories/GHSA-58f8-jw5x-898x",
+                    "https://wordpress.org/plugins/wp-statistics/#developers"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "104390dad5b6fb3036524efa683525e928f12dd6ac58540b841185309cdd3fd2"
+        },
+        {
+            "id": "SX-VP-FC279D1118429984",
+            "revision": 1,
+            "title": "W3 Total Cache minify source path traversal",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-9282"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "w3-total-cache",
+                "affected_versions": "<=2.9.4",
+                "fixed_in": "2.10.0"
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?:^|&)f_array(?:%5B%5D|\\[\\])=[^&]{0,4096}(?:(?:\\.\\.|%2e%2e)(?:/|%2f|\\\\|%5c))[^&]{0,2048}(?:&|$)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://nvd.nist.gov/vuln/detail/CVE-2026-9282",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.9.4/Minify_MinifiedFileRequestHandler.php#L191",
+                    "https://plugins.trac.wordpress.org/browser/w3-total-cache/tags/2.9.4/lib/Minify/Minify/Controller/MinApp.php#L163"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "3f3c7b975ad59d42ffeee6a76f9e51e1413e0a670c46d7a939df0256be916972"
+        }
+    ],
+    "revocations": [
+        {
+            "id": "SX-VP-FF2AFD2FF311A0BC",
+            "revision": 1,
+            "repository_id": "plugin:elementor",
+            "selector": "<4.0.5",
+            "reason": "Withdrawn because the matcher could block legitimate script-bearing Elementor editor content.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-656F6C0CEE31A12E",
+            "revision": 1,
+            "repository_id": "plugin:hostinger",
+            "selector": "<1.9.8",
+            "reason": "Withdrawn because the route-only matcher could block the legitimate Hostinger publish action.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-74AC02EC9E3ACBF4",
+            "revision": 3,
+            "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+            "selector": "<5.9.9.8",
+            "reason": "Withdrawn because the route-only matcher could block legitimate notification deletion.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        },
+        {
+            "id": "SX-VP-F0647E588631FE66",
+            "revision": 2,
+            "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+            "selector": "<5.9.9.8",
+            "reason": "Superseded by the reproducible curated definition.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        }
+    ],
+    "signature": "GzPKwtQ0iRrlnL85lOTrVuBnPRymMq0jtqrYpCCsoAVPChaFNjchXturl4bpK61i5fLzKkskxdINRpOLIgm+139u+diUFDUUpl/pdFz56rI+kjyQB1H0tOQgAwyoHylPuF4BokpVF3KoaoRZjYg87YjkzbQDkdTJ93yE8nEKj5bbdbamZmBNzFiyjWDGNEnKoCaZ46kPAwHgtKY4tchIM3soVTVHU+dEqgELwP/8MNC9h4wb29+6hAeGVJGRfOyWqePJ3X4Twg/255LNXOyQDfXgW06dpiGWcAwfVesbLSUoL1zraMc7AY30pefbNxlx/ndn2ze9EJHG9dCsive553sODZfK0K0tJijxB5+xLDDXkEDIQplZlNDTzN+9zXrTddhN4TGUhEoR0+PIrIRenO9aPAbvDNI8bOCsusJcMk+CSie00LAYgpLAhMA9R3xgd0gx8xIdcAVMmZi2LWtdPwAvRgh7r9bh4dzDjzcf5CLuk2nCIIMvpF0W+AFeRhCL"
+}

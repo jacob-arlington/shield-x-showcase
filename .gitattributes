@@ -1,0 +1,2 @@
+# Preserve the exact upstream and patched Cap.js bytes in every checkout.
+src/plugin/assets/vendor/cap/** -text

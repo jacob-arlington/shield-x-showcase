@@ -1,0 +1,15 @@
+# SHIELD-X Third-Party Notices
+
+This file records the notices and license information for third-party material bundled with SHIELD-X.
+
+## Iconoir
+
+Iconoir SVG path data used by the SHIELD-X admin interface is licensed under the MIT License. See `assets/icons/ICONOIR.md` for source and copyright details.
+
+## Cap.js
+
+Cap.js browser challenge assets are licensed under Apache-2.0. See `assets/vendor/cap/NOTICE.md`, `assets/vendor/cap/LICENSE-CAP-WIDGET.txt`, and `assets/vendor/cap/LICENSE-APACHE-2.0.txt` for source, copyright, modifications, and full license text.
+
+## SHIELD-X WAF rules
+
+SHIELD-X WAF rules are SHIELD-X-authored bundled pattern families for WordPress request hardening and application security signals.

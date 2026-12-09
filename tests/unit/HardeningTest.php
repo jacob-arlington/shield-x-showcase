@@ -1,0 +1,2018 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Tests;
+
+use PHPUnit\Framework\TestCase;
+use ShieldX\Core\RequestCache;
+use ShieldX\Security\Hardening;
+use ShieldX\Security\HardeningSettings;
+
+final class HardeningTest extends TestCase
+{
+    public function testDeactivationRemovesOwnedMarkers(): void
+    {
+        $this->checkDeactivationMarkers(false);
+    }
+
+    public function testConstantKeepsMarkers(): void
+    {
+        $this->checkDeactivationMarkers(true);
+    }
+
+    private function checkDeactivationMarkers(bool $keep): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-deactivation-' . bin2hex(random_bytes(8));
+        mkdir($root . '/wp-content/uploads', 0700, true);
+        $marker = "# BEGIN SHIELD-X HARDENING ROOT RULES\n# fixture\n# END SHIELD-X HARDENING ROOT RULES";
+        $path = $root . '/.htaccess';
+        file_put_contents($path, "# host directive\n" . $marker . "\n");
+        try {
+            $code = 'define("ABSPATH", $argv[1] . "/"); $_SERVER["SERVER_SOFTWARE"] = "Apache";'
+                . 'if ($argv[2] === "keep") { define("SHIELDX_KEEP_HARDENING_ON_DEACTIVATE", true); }'
+                . 'require $argv[3]; \ShieldX\Core\Deactivator::deactivate();';
+            exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code) . ' -- ' . escapeshellarg($root)
+                . ' ' . ($keep ? 'keep' : 'remove') . ' ' . escapeshellarg(dirname(__DIR__) . '/bootstrap.php') . ' 2>&1', $output, $status);
+            self::assertSame(0, $status, implode("\n", $output));
+            self::assertStringContainsString('# host directive', file_get_contents($path));
+            self::assertSame($keep, strpos(file_get_contents($path), $marker) !== false);
+        } finally {
+            $this->removePath($root);
+        }
+    }
+
+    private function userRoute(string $route)
+    {
+        $request = new class($route) {
+            private $route;
+            public function __construct(string $route) { $this->route = $route; }
+            public function get_route(): string { return $this->route; }
+        };
+        return (new Hardening(new HardeningSettings()))->restrictUserRoutes(null, null, $request);
+    }
+
+    public function testRestUsersRouteRequiresListUsers(): void
+    {
+        $GLOBALS['shieldx_test_current_user_can'] = false;
+        self::assertSame('rest_user_cannot_view', $this->userRoute('/wp/v2/users/42')->get_error_code());
+    }
+
+    public function testRestUsersMeStillWorks(): void
+    {
+        $GLOBALS['shieldx_test_current_user_can'] = false;
+        $GLOBALS['shieldx_test_is_user_logged_in'] = true;
+        try {
+            self::assertNull($this->userRoute('/wp/v2/users/me'));
+        } finally {
+            unset($GLOBALS['shieldx_test_is_user_logged_in']);
+        }
+    }
+
+    public function testPostAuthorProbeIsBlocked(): void
+    {
+        $settings = new HardeningSettings(['block_author_scans' => true]);
+        foreach ([['posted_author' => true], ['query' => ['author_name' => 'example']]] as $request) {
+            self::assertSame('hardening_author_scan', Hardening::requestHardeningDecision($request, $settings)['reason']);
+        }
+    }
+
+    public function testEnumerationDefaultsFollowAuthorProtection(): void
+    {
+        self::assertTrue((new HardeningSettings(['block_author_scans' => true]))->blockUserEnumeration());
+        self::assertFalse((new HardeningSettings(['block_author_scans' => true, 'block_user_enumeration' => false]))->blockUserEnumeration());
+    }
+
+    public function testEnabledUploadsProtectionRequiresProbeEvidence(): void
+    {
+        $measures = array_column(Hardening::securityMeasures(new HardeningSettings(['data_php_execution_protection' => true])), null, 'id');
+        self::assertSame('not_enforced', $measures['uploads_php']['status']);
+    }
+
+    public function testUploadsEvidenceDoesNotCertifyOtherServerRules(): void
+    {
+        update_option(\ShieldX\Security\HardeningEvidence::OPTION, [
+            'uploads_php' => ['passed' => true, 'checked_at' => time()],
+        ]);
+        try {
+            $measures = array_column(Hardening::securityMeasures(new HardeningSettings([
+                'data_php_execution_protection' => true,
+                'direct_core_access_protection' => true,
+                'sensitive_file_protection' => true,
+                'directory_browsing_protection' => true,
+            ])), null, 'id');
+            self::assertSame('ready', $measures['uploads_php']['status']);
+            foreach (['cache_php', 'wp_includes_php', 'sensitive_files', 'directory_browsing'] as $id) {
+                self::assertSame('not_enforced', $measures[$id]['status']);
+            }
+        } finally {
+            delete_option(\ShieldX\Security\HardeningEvidence::OPTION);
+        }
+    }
+
+    protected function setUp(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_can'] = true;
+        $GLOBALS['shieldx_test_valid_nonces'] = [
+            'shieldx_test_hardening_write' => 'valid-hardening-nonce',
+            'shieldx_test_hardening_browser_probe' => 'valid-browser-probe-nonce',
+        ];
+    }
+
+    protected function tearDown(): void
+    {
+        unset($GLOBALS['shieldx_test_current_user_can'], $GLOBALS['shieldx_test_valid_nonces'], $GLOBALS['shieldx_test_current_user_id'], $GLOBALS['shieldx_test_is_user_logged_in'], $GLOBALS['shieldx_test_session_token'], $GLOBALS['shieldx_test_transients'], $GLOBALS['shieldx_test_options'], $GLOBALS['shieldx_test_cron_events'], $GLOBALS['shieldx_test_cron_mutations'], $GLOBALS['shieldx_test_set_transient_returns_false'], $GLOBALS['shieldx_test_wp_mkdir_p_callback'], $GLOBALS['errors']);
+        unset($_SERVER['SERVER_SOFTWARE']);
+        RequestCache::clear();
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testRequestNonceCachesOneUnslashedPostSnapshot(): void
+    {
+        $_POST = ['_wpnonce' => 'first-nonce'];
+        $method = new \ReflectionMethod(Hardening::class, 'requestNonce');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        self::assertSame('first-nonce', $method->invoke(null));
+        $_POST = ['_wpnonce' => 'second-nonce'];
+        self::assertSame('first-nonce', $method->invoke(null));
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testLocalSandboxProbeFallbackUsesContainerLoopbackOnlyForTheMappedSiteUrl(): void
+    {
+        if (!defined('WP_ENVIRONMENT_TYPE')) {
+            define('WP_ENVIRONMENT_TYPE', 'local');
+        }
+
+        $method = new \ReflectionMethod(Hardening::class, 'localSandboxProbeFallbackUrl');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        self::assertSame(
+            'http://127.0.0.1/shieldx-config-check-token/',
+            $method->invoke(null, 'http://localhost:8080/shieldx-config-check-token/', 'http://localhost:8080/')
+        );
+        self::assertSame(
+            'http://localhost:80/shieldx-config-check-token/',
+            $method->invoke(null, 'http://localhost:80/shieldx-config-check-token/', 'http://localhost:80/')
+        );
+        self::assertSame(
+            'https://localhost:8080/shieldx-config-check-token/',
+            $method->invoke(null, 'https://localhost:8080/shieldx-config-check-token/', 'https://localhost:8080/')
+        );
+        self::assertSame(
+            'http://example.test:8080/shieldx-config-check-token/',
+            $method->invoke(null, 'http://example.test:8080/shieldx-config-check-token/', 'http://example.test:8080/')
+        );
+        self::assertSame(
+            'http://localhost:8080/shieldx-config-check-token/',
+            $method->invoke(null, 'http://localhost:8080/shieldx-config-check-token/', 'http://127.0.0.1:8080/')
+        );
+    }
+
+    public function testDefaultSettingsKeepAdminGateOptIn(): void
+    {
+        $settings = new HardeningSettings();
+
+        self::assertTrue($settings->hideWordPressSignature());
+        self::assertFalse($settings->forceSslEnabled());
+        self::assertTrue($settings->disableFileEdit());
+        self::assertTrue(HardeningSettings::defaultResponseHeadersEnabled($settings->responseHeaders()));
+        self::assertFalse($settings->responseHeaderEnabled(HardeningSettings::RESPONSE_HEADER_HSTS));
+        self::assertFalse($settings->responseHeaderEnabled(HardeningSettings::RESPONSE_HEADER_PERMISSIONS_POLICY));
+        self::assertFalse($settings->blockXmlRpc());
+        self::assertFalse($settings->disablePingbacks());
+        self::assertFalse($settings->disableAdminScriptsConcatenation());
+        self::assertFalse($settings->blockAuthorScans());
+        self::assertFalse($settings->genericLoginErrors());
+        self::assertFalse($settings->botProtectionEnabled());
+        self::assertFalse($settings->directCoreAccessProtection());
+        self::assertFalse($settings->sensitiveFileProtection());
+        self::assertFalse($settings->directoryBrowsingProtection());
+        self::assertFalse($settings->dataPhpExecutionProtection());
+        self::assertFalse($settings->adminGateEnabled());
+        self::assertFalse($settings->adminGateStrictCookie());
+        self::assertMatchesRegularExpression('/^sx-[a-f0-9]{16}$/', $settings->adminGateKey());
+    }
+
+    public function testAdvancedHardeningSettingsCanBeEnabled(): void
+    {
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'disable_pingbacks' => true,
+            'disable_admin_scripts_concatenation' => true,
+            'block_author_scans' => true,
+            'generic_login_errors' => true,
+            'bot_protection_enabled' => true,
+            'direct_core_access_protection' => true,
+            'sensitive_file_protection' => true,
+            'directory_browsing_protection' => true,
+            'data_php_execution_protection' => true,
+            'response_headers' => HardeningSettings::responseHeadersFromSelection([
+                HardeningSettings::RESPONSE_HEADER_HSTS,
+                HardeningSettings::RESPONSE_HEADER_PERMISSIONS_POLICY,
+            ]),
+            'admin_gate_strict_cookie' => true,
+        ]);
+
+        self::assertTrue($settings->blockXmlRpc());
+        self::assertTrue($settings->disablePingbacks());
+        self::assertTrue($settings->disableAdminScriptsConcatenation());
+        self::assertTrue($settings->blockAuthorScans());
+        self::assertTrue($settings->genericLoginErrors());
+        self::assertTrue($settings->botProtectionEnabled());
+        self::assertTrue($settings->directCoreAccessProtection());
+        self::assertTrue($settings->sensitiveFileProtection());
+        self::assertTrue($settings->directoryBrowsingProtection());
+        self::assertTrue($settings->dataPhpExecutionProtection());
+        self::assertTrue($settings->responseHeaderEnabled(HardeningSettings::RESPONSE_HEADER_HSTS));
+        self::assertTrue($settings->responseHeaderEnabled(HardeningSettings::RESPONSE_HEADER_PERMISSIONS_POLICY));
+        self::assertTrue($settings->adminGateStrictCookie());
+    }
+
+    public function testFileEditorProtectionCanBeDisabledInSettings(): void
+    {
+        $settings = new HardeningSettings([
+            'disable_file_edit' => false,
+        ]);
+
+        self::assertFalse($settings->disableFileEdit());
+        self::assertFalse($settings->all()['disable_file_edit']);
+    }
+
+    public function testResponseHeaderSelectionCanDisableEveryHeader(): void
+    {
+        $settings = new HardeningSettings([
+            'response_headers' => HardeningSettings::responseHeadersFromSelection([]),
+        ]);
+
+        self::assertFalse($settings->hasResponseHeaders());
+        self::assertSame(
+            HardeningSettings::responseHeadersFromSelection([]),
+            $settings->all()['response_headers']
+        );
+    }
+
+    public function testHardeningSettingsRejectInvalidAdminGateKeyOnSave(): void
+    {
+        $settings = new HardeningSettings();
+
+        $this->expectException(\InvalidArgumentException::class);
+        $settings->save(true, true, 'x', false, true, HardeningSettings::defaultResponseHeaders());
+    }
+
+    public function testResponseHeadersUseOnlyTheSelectedModernHeaders(): void
+    {
+        $settings = new HardeningSettings([
+            'response_headers' => HardeningSettings::responseHeadersFromSelection([
+                HardeningSettings::RESPONSE_HEADER_MIME_TYPE_PROTECTION,
+                HardeningSettings::RESPONSE_HEADER_FRAME_EMBEDDING_PROTECTION,
+                HardeningSettings::RESPONSE_HEADER_HSTS,
+            ]),
+        ]);
+        $method = new \ReflectionMethod(Hardening::class, 'responseHeaderValues');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        self::assertSame([
+            'X-Content-Type-Options' => 'nosniff',
+            'X-Frame-Options' => 'SAMEORIGIN',
+            'Content-Security-Policy' => "frame-ancestors 'self'",
+            'Strict-Transport-Security' => 'max-age=31536000; includeSubDomains',
+        ], $method->invoke(null, $settings, ['HTTPS' => 'on']));
+        self::assertSame([
+            'X-Content-Type-Options' => 'nosniff',
+            'X-Frame-Options' => 'SAMEORIGIN',
+            'Content-Security-Policy' => "frame-ancestors 'self'",
+        ], $method->invoke(null, $settings, ['HTTPS' => 'off']));
+    }
+
+    public function testResponseHeaderSelectionIgnoresUnknownPostedValues(): void
+    {
+        $headers = HardeningSettings::responseHeadersFromSelection([
+            HardeningSettings::RESPONSE_HEADER_MIME_TYPE_PROTECTION,
+            'forged-header',
+        ]);
+
+        self::assertTrue($headers[HardeningSettings::RESPONSE_HEADER_MIME_TYPE_PROTECTION]);
+        self::assertArrayNotHasKey('forged-header', $headers);
+        self::assertFalse($headers[HardeningSettings::RESPONSE_HEADER_HSTS]);
+    }
+
+    public function testReadingExistingSettingsDoesNotRewriteOptions(): void
+    {
+        RequestCache::clear();
+        $stored = [
+            'admin_gate_key' => 'hardening-key',
+            'security_headers_enabled' => false,
+            'hsts_enabled' => true,
+        ];
+        $GLOBALS['shieldx_test_options'][HardeningSettings::OPTION_NAME] = $stored;
+
+        $settings = HardeningSettings::fromWordPress();
+        $saved = $GLOBALS['shieldx_test_options'][HardeningSettings::OPTION_NAME];
+
+        self::assertTrue(HardeningSettings::defaultResponseHeadersEnabled($settings->responseHeaders()));
+        self::assertTrue($settings->responseHeaderEnabled(HardeningSettings::RESPONSE_HEADER_HSTS));
+        self::assertSame($stored, $saved);
+
+        unset($GLOBALS['shieldx_test_options'][HardeningSettings::OPTION_NAME]);
+        RequestCache::clear();
+        $key = HardeningSettings::fromWordPress()->adminGateKey();
+        RequestCache::clear();
+        self::assertTrue(HardeningSettings::isValidAdminGateKey($key));
+        self::assertSame($key, HardeningSettings::fromWordPress()->adminGateKey());
+        self::assertArrayNotHasKey(HardeningSettings::OPTION_NAME, $GLOBALS['shieldx_test_options']);
+    }
+
+    public function testDataNoExecDirectoriesSkipSymlinkedTargets(): void
+    {
+        $contentDir = sys_get_temp_dir() . '/shieldx-hardening-content-' . bin2hex(random_bytes(6));
+        $outside = sys_get_temp_dir() . '/shieldx-hardening-outside-' . bin2hex(random_bytes(6));
+        mkdir($contentDir . '/cache', 0777, true);
+        mkdir($contentDir . '/upgrade', 0777, true);
+        mkdir($outside, 0777, true);
+
+        if (!@symlink($outside, $contentDir . '/uploads')) {
+            $this->removePath($contentDir);
+            $this->removePath($outside);
+            self::markTestSkipped('Directory symlinks are not available in this environment.');
+        }
+
+        $method = new \ReflectionMethod(Hardening::class, 'dataNoExecDirectories');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        $directories = $method->invoke(null, $contentDir);
+
+        self::assertNotContains(str_replace('\\', '/', (string) realpath($outside)), $directories);
+        self::assertContains(str_replace('\\', '/', (string) realpath($contentDir . '/cache')), $directories);
+        self::assertContains(str_replace('\\', '/', (string) realpath($contentDir . '/upgrade')), $directories);
+
+        $this->removePath($contentDir);
+        $this->removePath($outside);
+    }
+
+    public function testAdminGatePathDetection(): void
+    {
+        self::assertTrue(Hardening::isProtectedAdminPath('/wp-admin/'));
+        self::assertTrue(Hardening::isProtectedAdminPath('/wp-%61dmin/index.php'));
+        self::assertTrue(Hardening::isProtectedAdminPath('/site/wp-admin/'));
+        self::assertTrue(Hardening::isProtectedAdminPath('/wp-login.php'));
+        self::assertTrue(Hardening::isProtectedAdminPath('/wp-login%2ephp'));
+        self::assertTrue(Hardening::isProtectedAdminPath('/site/wp-login.php'));
+        self::assertFalse(Hardening::isProtectedAdminPath('/wp-admin-old/'));
+        self::assertFalse(Hardening::isProtectedAdminPath('/wp-content/plugins/example/app.css'));
+    }
+
+    public function testAdminAjaxAndPostAreAllowedForCompatibility(): void
+    {
+        self::assertTrue(Hardening::isAlwaysAllowedPath('/wp-admin/admin-ajax.php'));
+        self::assertTrue(Hardening::isAlwaysAllowedPath('/wp-admin/admin-post.php'));
+        self::assertFalse(Hardening::isAlwaysAllowedPath('/wp-admin/index.php'));
+    }
+
+    public function testAccessKeywordCanBePresentWithoutValue(): void
+    {
+        self::assertTrue(Hardening::hasAccessKey(['secretpath' => ''], 'secretpath'));
+        self::assertFalse(Hardening::hasAccessKey(['wrong' => ''], 'secretpath'));
+    }
+
+    public function testGenericLoginErrorsOnlyHideEnumerationCodes(): void
+    {
+        $hardening = new Hardening(new HardeningSettings());
+        $GLOBALS['errors'] = new class {
+            public function get_error_codes(): array
+            {
+                return ['shieldx_login_locked'];
+            }
+        };
+
+        self::assertSame('Locked message', $hardening->genericLoginErrorMessage('Locked message'));
+
+        $GLOBALS['errors'] = new class {
+            public function get_error_codes(): array
+            {
+                return ['incorrect_password'];
+            }
+        };
+
+        self::assertSame('Login failed. Check your username or email address and password, then try again.', $hardening->genericLoginErrorMessage('Password message'));
+    }
+
+    public function testAdminGateEntryUrlRemovesOnlyTheAccessKey(): void
+    {
+        $method = new \ReflectionMethod(Hardening::class, 'urlWithoutAccessKey');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        self::assertSame('/wp-admin/?page=shield-x&view=summary', $method->invoke(null, '/wp-admin/?private-entry&page=shield-x&view=summary', 'private-entry'));
+        self::assertSame('/wp-login.php', $method->invoke(null, '/wp-login.php?private-entry', 'private-entry'));
+        self::assertSame('', $method->invoke(null, "/wp-admin/\r\nLocation: https://example.test?private-entry", 'private-entry'));
+    }
+
+    public function testCookieValidationUsesConfiguredKeyword(): void
+    {
+        $settings = new HardeningSettings([
+            'admin_gate_key' => 'secretpath',
+        ]);
+
+        self::assertTrue(Hardening::hasValidAccessCookie([
+            Hardening::cookieName() => Hardening::cookieValue('secretpath'),
+        ], $settings));
+        self::assertFalse(Hardening::hasValidAccessCookie([
+            Hardening::cookieName() => Hardening::cookieValue('otherpath'),
+        ], $settings));
+    }
+
+    public function testWordPressAuthenticatedSessionBypassesAdminGate(): void
+    {
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        unset($GLOBALS['shieldx_test_is_user_logged_in']);
+
+        self::assertTrue(Hardening::hasAuthenticatedWordPressSession());
+
+        $GLOBALS['shieldx_test_current_user_id'] = 0;
+        $GLOBALS['shieldx_test_is_user_logged_in'] = false;
+
+        self::assertFalse(Hardening::hasAuthenticatedWordPressSession());
+
+        unset($GLOBALS['shieldx_test_current_user_id'], $GLOBALS['shieldx_test_is_user_logged_in']);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testAdminGateAllowsAuthenticatedDashboardWithoutGateCookie(): void
+    {
+        $_SERVER['REQUEST_URI'] = '/wp-admin/';
+        $_GET = [];
+        $_COOKIE = [];
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+
+        $hardening = new Hardening(new HardeningSettings([
+            'admin_gate_enabled' => true,
+            'admin_gate_key' => 'private-entry',
+        ]));
+
+        ob_start();
+        $hardening->enforceAdminGate();
+        $output = (string) ob_get_clean();
+
+        self::assertSame('', $output);
+    }
+
+    public function testInvalidKeywordFallsBackToGeneratedKeyword(): void
+    {
+        $settings = new HardeningSettings([
+            'admin_gate_key' => 'x',
+        ]);
+
+        self::assertMatchesRegularExpression('/^sx-[a-f0-9]{16}$/', $settings->adminGateKey());
+    }
+
+    public function testSecretPathIsReservedForAdminGateEnablement(): void
+    {
+        self::assertTrue(HardeningSettings::isReservedAdminGateKey('secretpath'));
+        self::assertFalse(HardeningSettings::isReservedAdminGateKey('private-entry'));
+    }
+
+    public function testForceSslRedirectIsOptInAndProxyAware(): void
+    {
+        $disabled = new HardeningSettings([
+            'force_ssl_enabled' => false,
+        ]);
+        $enabled = new HardeningSettings([
+            'force_ssl_enabled' => true,
+        ]);
+
+        self::assertFalse(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => 'example.test',
+            'REQUEST_URI' => '/wp-admin/',
+        ], $disabled));
+        self::assertTrue(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => 'example.test',
+            'REQUEST_URI' => '/wp-admin/',
+        ], $enabled));
+        // The configured site in this test is example.test. An attacker must
+        // not be able to suppress its HTTPS redirect with a localhost Host.
+        self::assertTrue(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => 'localhost:8080',
+            'REQUEST_URI' => '/wp-admin/',
+        ], $enabled));
+        self::assertTrue(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => '127.0.0.1:8080',
+            'REQUEST_URI' => '/',
+        ], $enabled));
+        self::assertTrue(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => 'host.docker.internal:8080',
+            'REQUEST_URI' => '/wp-admin/',
+        ], $enabled));
+        if (!function_exists('home_url')) {
+            self::assertFalse(Hardening::shouldForceSslRedirect([
+                'HTTP_HOST' => 'example.test@evil.test',
+                'REQUEST_URI' => '/wp-admin/',
+            ], $enabled));
+        }
+        self::assertFalse(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => 'example.test',
+            'REQUEST_URI' => '/wp-admin/',
+            'HTTP_X_FORWARDED_PROTO' => 'https',
+            'REMOTE_ADDR' => '10.0.0.5',
+        ], $enabled));
+        self::assertFalse(Hardening::shouldForceSslRedirect([
+            'HTTP_HOST' => 'example.test',
+            'REQUEST_URI' => '/shieldx-recovery?token=abc',
+        ], $enabled));
+    }
+
+    public function testForceSslRecoveryExemptionMatchesOnlyExistingEndpoints(): void
+    {
+        $enabled = new HardeningSettings([
+            'force_ssl_enabled' => true,
+        ]);
+
+        foreach ([
+            '/shieldx-recovery',
+            '/shieldx-recovery/',
+        ] as $uri) {
+            self::assertFalse(Hardening::shouldForceSslRedirect([
+                'HTTP_HOST' => 'example.test',
+                'REQUEST_URI' => $uri,
+            ], $enabled), $uri);
+        }
+
+        foreach ([
+            '/account?next=shieldx_recovery=1',
+            '/wp-admin/?shieldx_recovery=1',
+            '/index.php?shieldx_recovery=1',
+            '/index.php?shieldx_recovery=0',
+            '/index.php?shieldx_recovery=1&next=1',
+            '/shieldx-recovery/extra?shieldx_recovery=1',
+        ] as $uri) {
+            self::assertTrue(Hardening::shouldForceSslRedirect([
+                'HTTP_HOST' => 'example.test',
+                'REQUEST_URI' => $uri,
+            ], $enabled), $uri);
+        }
+    }
+
+    public function testForcedSslUrlPreservesPathAndQuery(): void
+    {
+        self::assertSame('https://example.test/wp-admin/?secretpath', Hardening::forcedSslUrl([
+            'HTTP_HOST' => 'example.test:80',
+            'REQUEST_URI' => '/wp-admin/?secretpath',
+        ]));
+
+        self::assertSame('https://example.test/', Hardening::forcedSslUrl([
+            'HTTP_HOST' => "example.test\r\nX-Injected: yes",
+            'REQUEST_URI' => '//evil.test/%0d%0aLocation:%20https://evil.test/',
+        ]));
+
+        $expectedFallbackUrl = function_exists('home_url') ? 'https://example.test/wp-admin/' : '';
+        self::assertSame($expectedFallbackUrl, Hardening::forcedSslUrl([
+            'HTTP_HOST' => 'example.test@evil.test',
+            'REQUEST_URI' => '/wp-admin/',
+        ]));
+    }
+
+    public function testFileEditConfigCanBeSyncedToWpConfig(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-');
+        self::assertIsString($path);
+        file_put_contents($path, "<?php\n/* That's all, stop editing! Happy publishing. */\nrequire_once ABSPATH . 'wp-settings.php';\n");
+
+        $result = Hardening::syncFileEditConfig(true, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+        self::assertTrue($result['ok']);
+        self::assertTrue($result['changed']);
+
+        $contents = (string) file_get_contents($path);
+        self::assertStringContainsString("define( 'DISALLOW_FILE_EDIT', true );", $contents);
+        self::assertTrue(Hardening::wpConfigFileEditStatus($path)['configured']);
+
+        $remove = Hardening::syncFileEditConfig(false, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+        self::assertTrue($remove['ok']);
+        self::assertTrue($remove['changed']);
+        self::assertFalse(Hardening::wpConfigFileEditStatus($path)['has_define']);
+
+        unlink($path);
+    }
+
+    public function testFileEditConfigCanReversiblyTakeOverAnExistingFalseLiteral(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-false-');
+        self::assertIsString($path);
+        $originalDefine = "define( 'DISALLOW_FILE_EDIT', false );";
+        file_put_contents(
+            $path,
+            "<?php\n// define( 'DISALLOW_FILE_EDIT', true );\n{$originalDefine}\nrequire_once ABSPATH . 'wp-settings.php';\n"
+        );
+
+        try {
+            $result = Hardening::syncFileEditConfig(true, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($result['ok']);
+            self::assertTrue($result['changed']);
+
+            $contents = (string) file_get_contents($path);
+            self::assertStringContainsString('BEGIN SHIELD-X DISALLOW_FILE_EDIT', $contents);
+            self::assertStringContainsString("define( 'DISALLOW_FILE_EDIT', true );", $contents);
+            self::assertStringNotContainsString("\n{$originalDefine}\n", $contents);
+            self::assertTrue(Hardening::wpConfigFileEditStatus($path)['configured']);
+
+            $remove = Hardening::syncFileEditConfig(false, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($remove['ok']);
+            self::assertTrue($remove['changed']);
+
+            $restored = (string) file_get_contents($path);
+            self::assertStringContainsString("\n{$originalDefine}\n", $restored);
+            self::assertStringNotContainsString('SHIELD-X DISALLOW_FILE_EDIT', $restored);
+            self::assertFalse(Hardening::wpConfigFileEditStatus($path)['configured']);
+            self::assertFalse(Hardening::wpConfigFileEditStatus($path)['managed']);
+        } finally {
+            @unlink($path);
+        }
+    }
+
+    public function testFileEditConfigRefusesDynamicOrDuplicateExistingDefinitions(): void
+    {
+        $dynamicPath = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-dynamic-');
+        $duplicatePath = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-duplicate-');
+        self::assertIsString($dynamicPath);
+        self::assertIsString($duplicatePath);
+        file_put_contents(
+            $dynamicPath,
+            "<?php\ndefine( 'DISALLOW_FILE_EDIT', getenv('DISALLOW_FILE_EDIT') );\nrequire_once ABSPATH . 'wp-settings.php';\n"
+        );
+        file_put_contents(
+            $duplicatePath,
+            "<?php\ndefine( 'DISALLOW_FILE_EDIT', false );\ndefine( 'DISALLOW_FILE_EDIT', 0 );\nrequire_once ABSPATH . 'wp-settings.php';\n"
+        );
+
+        try {
+            foreach ([$dynamicPath, $duplicatePath] as $path) {
+                $result = Hardening::syncFileEditConfig(true, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+                self::assertFalse($result['ok']);
+                self::assertStringContainsString('cannot safely replace', (string) $result['message']);
+                self::assertStringNotContainsString('SHIELD-X DISALLOW_FILE_EDIT', (string) file_get_contents($path));
+            }
+        } finally {
+            @unlink($dynamicPath);
+            @unlink($duplicatePath);
+        }
+    }
+
+    public function testFileEditStatusIgnoresCommentedDefine(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-comment-');
+        self::assertIsString($path);
+        file_put_contents($path, "<?php\n// define('DISALLOW_FILE_EDIT', false);\nrequire_once ABSPATH . 'wp-settings.php';\n");
+
+        try {
+            $status = Hardening::wpConfigFileEditStatus($path);
+            self::assertFalse($status['has_define']);
+
+            $result = Hardening::syncFileEditConfig(true, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($result['ok']);
+            self::assertStringContainsString("define( 'DISALLOW_FILE_EDIT', true );", (string) file_get_contents($path));
+        } finally {
+            @unlink($path);
+        }
+    }
+
+    public function testFileEditConfigInsertsBeforeClosingTagAndRefusesAnchorlessConfig(): void
+    {
+        $closingPath = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-closing-');
+        $anchorlessPath = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-anchorless-');
+        self::assertIsString($closingPath);
+        self::assertIsString($anchorlessPath);
+        file_put_contents($closingPath, "<?php\n\$table_prefix = 'wp_';\n?>\nplain text\n");
+        file_put_contents($anchorlessPath, "<?php\n\$table_prefix = 'wp_';\n");
+
+        try {
+            $result = Hardening::syncFileEditConfig(true, $closingPath, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($result['ok']);
+            $contents = (string) file_get_contents($closingPath);
+            self::assertLessThan(strpos($contents, '?>'), strpos($contents, "define( 'DISALLOW_FILE_EDIT', true );"));
+
+            $blocked = Hardening::syncFileEditConfig(true, $anchorlessPath, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertFalse($blocked['ok']);
+            self::assertStringNotContainsString('DISALLOW_FILE_EDIT', (string) file_get_contents($anchorlessPath));
+        } finally {
+            @unlink($closingPath);
+            @unlink($anchorlessPath);
+        }
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testFileEditConfigRequiresExplicitCliConfirmation(): void
+    {
+        require_once __DIR__ . '/support/CliWriteGuardBootstrap.php';
+
+        if (!defined('WP_CLI')) {
+            define('WP_CLI', true);
+        }
+        putenv('SHIELDX_CLI_CONFIRM');
+
+        $path = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-cli-');
+        self::assertIsString($path);
+        file_put_contents($path, "<?php\n/* That's all, stop editing! Happy publishing. */\nrequire_once ABSPATH . 'wp-settings.php';\n");
+
+        try {
+            $blocked = Hardening::syncFileEditConfig(true, $path);
+            self::assertFalse($blocked['ok']);
+            self::assertStringContainsString('SHIELDX_CLI_CONFIRM=yes', (string) ($blocked['message'] ?? ''));
+            self::assertStringNotContainsString('DISALLOW_FILE_EDIT', (string) file_get_contents($path));
+
+            putenv('SHIELDX_CLI_CONFIRM=yes');
+            $GLOBALS['shieldx_test_current_user_can'] = false;
+            $forbidden = Hardening::syncFileEditConfig(true, $path);
+            self::assertFalse($forbidden['ok']);
+            self::assertStringContainsString('administrator context', (string) ($forbidden['message'] ?? ''));
+            self::assertStringNotContainsString('DISALLOW_FILE_EDIT', (string) file_get_contents($path));
+
+            $GLOBALS['shieldx_test_current_user_can'] = true;
+            $allowed = Hardening::syncFileEditConfig(true, $path);
+            self::assertTrue($allowed['ok']);
+            self::assertStringContainsString("define( 'DISALLOW_FILE_EDIT', true );", (string) file_get_contents($path));
+        } finally {
+            putenv('SHIELDX_CLI_CONFIRM');
+            @unlink($path);
+        }
+    }
+
+    public function testHardeningFileWritesRequireCapabilityAndNonceContext(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'shieldx-wp-config-security-');
+        self::assertIsString($path);
+        file_put_contents($path, "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n");
+
+        try {
+            $missingContext = Hardening::syncFileEditConfig(true, $path);
+            self::assertFalse($missingContext['ok']);
+            self::assertSame('Missing security token context.', $missingContext['message']);
+            self::assertStringNotContainsString('DISALLOW_FILE_EDIT', (string) file_get_contents($path));
+
+            $GLOBALS['shieldx_test_current_user_can'] = false;
+            $forbidden = Hardening::syncFileEditConfig(true, $path, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertFalse($forbidden['ok']);
+            self::assertStringContainsString('Administrator permission', $forbidden['message']);
+            self::assertStringNotContainsString('DISALLOW_FILE_EDIT', (string) file_get_contents($path));
+        } finally {
+            @unlink($path);
+        }
+    }
+
+    public function testPhpDisabledFunctionsStatusReportsMissingAndCallableRisk(): void
+    {
+        $status = Hardening::phpDisabledFunctionsStatus(
+            'exec, shell_exec, system',
+            ['exec', 'passthru', 'proc_open', 'ini_get']
+        );
+
+        self::assertSame(3, $status['configured_count']);
+        self::assertContains('passthru', $status['missing_recommended']);
+        self::assertContains('proc_open', $status['missing_recommended']);
+        self::assertNotContains('ini_get', $status['missing_recommended']);
+        self::assertContains('passthru', $status['still_callable']);
+        self::assertContains('proc_open', $status['still_callable']);
+        self::assertNotContains('exec', $status['still_callable']);
+        self::assertSame('PHP_INI_SYSTEM', $status['ini_level']);
+        self::assertSame(PHP_SAPI, $status['runtime_sapi']);
+        self::assertFalse($status['user_ini_supported']);
+        self::assertStringContainsString('.user.ini cannot reliably set disable_functions', $status['user_ini_note']);
+        self::assertStringContainsString('disable_functions = exec,passthru,shell_exec,system,proc_open,popen,pcntl_exec,dl', $status['php_ini_line']);
+    }
+
+    public function testRequestHardeningDecisionBlocksSelectedSurfaces(): void
+    {
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'block_author_scans' => true,
+            'bot_protection_enabled' => true,
+            'direct_core_access_protection' => true,
+            'sensitive_file_protection' => true,
+            'data_php_execution_protection' => true,
+        ]);
+
+        self::assertSame('hardening_xmlrpc', Hardening::requestHardeningDecision([
+            'uri' => '/xmlrpc.php',
+        ], $settings)['reason']);
+        self::assertSame('hardening_xmlrpc', Hardening::requestHardeningDecision([
+            'uri' => '/xmlrpc.php/pingback',
+        ], $settings)['reason']);
+        self::assertSame('hardening_author_scan', Hardening::requestHardeningDecision([
+            'uri' => '/?author=1',
+            'query' => ['author' => '1'],
+        ], $settings)['reason']);
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        self::assertSame('allow', Hardening::requestHardeningDecision([
+            'uri' => '/?author=1',
+            'query' => ['author' => '1'],
+        ], $settings)['action']);
+        $GLOBALS['shieldx_test_current_user_id'] = 0;
+        self::assertSame('allow', Hardening::requestHardeningDecision([
+            'uri' => '/',
+            'user_agent' => 'sqlmap',
+        ], $settings)['action']);
+        self::assertSame('hardening_bot_user_agent', Hardening::requestHardeningDecision([
+            'uri' => '/wp-login.php',
+            'user_agent' => 'sqlmap',
+        ], $settings)['reason']);
+        self::assertSame('hardening_direct_core_access', Hardening::requestHardeningDecision([
+            'uri' => '/wp-includes/class-wp.php',
+        ], $settings)['reason']);
+        self::assertSame('hardening_sensitive_file', Hardening::requestHardeningDecision([
+            'uri' => '/wp-config.php',
+        ], $settings)['reason']);
+        self::assertSame('hardening_sensitive_file', Hardening::requestHardeningDecision([
+            'uri' => '/wp-config.php.bak',
+        ], $settings)['reason']);
+        self::assertSame('allow', Hardening::requestHardeningDecision([
+            'uri' => '/wp-content/uploads/product.zip',
+        ], $settings)['action']);
+        self::assertSame('hardening_data_php_execution', Hardening::requestHardeningDecision([
+            'uri' => '/wp-content/uploads/shell.php',
+        ], $settings)['reason']);
+    }
+
+    public function testManagedWebServerRulesCanBeAppliedAndRemoved(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+        mkdir($content . '/cache', 0777, true);
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'direct_core_access_protection' => true,
+            'sensitive_file_protection' => true,
+            'directory_browsing_protection' => true,
+            'data_php_execution_protection' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules($settings, $root, $content, null, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+        self::assertTrue($result['ok']);
+        self::assertTrue($result['changed']);
+        self::assertFileExists($root . '/.htaccess');
+        self::assertFileExists($content . '/uploads/.htaccess');
+        self::assertStringContainsString('SHIELD-X HARDENING ROOT RULES', (string) file_get_contents($root . '/.htaccess'));
+        $uploadsRules = (string) file_get_contents($content . '/uploads/.htaccess');
+        self::assertStringContainsString('SHIELD-X HARDENING NO EXEC', $uploadsRules);
+        self::assertStringContainsString('Options -Indexes', (string) file_get_contents($root . '/.htaccess'));
+        self::assertStringNotContainsString('Options -Indexes', $uploadsRules);
+
+        $status = Hardening::webServerRuleStatus($settings, $root, $content);
+        self::assertSame('active', $status['root_status']);
+
+        $disabled = new HardeningSettings();
+        file_put_contents($root . '/.htaccess', "\n# host-owned directive\nOptions +FollowSymLinks\n", FILE_APPEND);
+        $_SERVER['SERVER_SOFTWARE'] = 'unidentified';
+        $remove = Hardening::syncWebServerRules($disabled, $root, $content, null, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+        self::assertTrue($remove['ok']);
+        self::assertTrue($remove['changed']);
+        self::assertStringNotContainsString('SHIELD-X HARDENING ROOT RULES', (string) file_get_contents($root . '/.htaccess'));
+        self::assertFileDoesNotExist($content . '/uploads/.htaccess');
+        self::assertStringContainsString('Options +FollowSymLinks', (string) file_get_contents($root . '/.htaccess'));
+        unlink($root . '/.htaccess');
+
+        @rmdir($content . '/cache');
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testUnsupportedBrowserOriginsRemainUnsupportedUntilEvidenceExpires(): void
+    {
+        $settings = new HardeningSettings(['block_xmlrpc' => true]);
+        $root = sys_get_temp_dir() . '/shieldx-origin-' . bin2hex(random_bytes(4));
+        mkdir($root);
+        try {
+            foreach (['nginx/1.24', 'OpenLiteSpeed'] as $origin) {
+                $_SERVER['SERVER_SOFTWARE'] = $origin;
+                $result = Hardening::prepareBrowserHtaccessPreflight($settings, $root, 'shieldx_test_hardening_browser_probe', 'valid-browser-probe-nonce');
+                self::assertSame('not_supported', $result['status']);
+                $proof = get_option('shieldx_hardening_htaccess_preflight');
+                self::assertSame($origin, $proof['origin_server']);
+                unset($_SERVER['SERVER_SOFTWARE']);
+                $sync = static function () use ($settings, $root): array {
+                    return Hardening::syncWebServerRules($settings, $root, $root, null, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+                };
+                $result = $sync();
+                self::assertTrue($result['ok']);
+                self::assertSame('not_supported', $result['root_status']);
+                self::assertSame($proof, get_option('shieldx_hardening_htaccess_preflight'));
+                self::assertFileDoesNotExist($root . '/.htaccess');
+                $proof['checked_at'] = gmdate('Y-m-d H:i:s', time() - 86401);
+                update_option('shieldx_hardening_htaccess_preflight', $proof);
+                self::assertSame('retest_required', $sync()['root_status']);
+                $proof['status'] = 'passed';
+                $proof['origin_server'] = 'Apache';
+                $proof['checked_at'] = gmdate('Y-m-d H:i:s');
+                $proof['format_version'] = 1;
+                update_option('shieldx_hardening_htaccess_preflight', $proof);
+                self::assertSame('retest_required', $sync()['root_status']);
+            }
+        } finally {
+            $this->removePath($root);
+        }
+    }
+
+    public function testCliHtaccessSupportRequiresCurrentPassedPreflight(): void
+    {
+        $type = new \ReflectionClass(Hardening::class);
+        $method = $type->getMethod('htaccessRulesSupported');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $server = $_SERVER;
+        $key = 'shieldx_hardening_htaccess_preflight';
+        $old = get_option($key, false);
+        try {
+            unset($_SERVER['SERVER_SOFTWARE']);
+            delete_option($key);
+            self::assertFalse($method->invoke(null));
+            $valid = ['ok' => true, 'status' => 'passed', 'format_version' => $type->getConstant('HTACCESS_PREFLIGHT_FORMAT_VERSION'),
+                'checked_at' => gmdate('Y-m-d H:i:s'), 'origin_server' => 'Apache', 'server' => 'Cloudflare'];
+            update_option($key, $valid);
+            self::assertTrue($method->invoke(null));
+            update_option($key, array_merge($valid, ['status' => 'browser_passed', 'origin_server' => 'LiteSpeed']));
+            self::assertTrue($method->invoke(null));
+            foreach ([['ok' => false], ['status' => 'unknown'], ['format_version' => 0],
+                ['origin_server' => 'OpenLiteSpeed'], ['origin_server' => 'nginx'], ['origin_server' => '', 'server' => 'Apache'],
+                ['checked_at' => gmdate('Y-m-d H:i:s', time() + 60)], ['checked_at' => gmdate('Y-m-d H:i:s', time() - 86401)]] as $invalid) {
+                update_option($key, array_merge($valid, $invalid));
+                self::assertFalse($method->invoke(null));
+            }
+            update_option($key, $valid);
+            $_SERVER['SERVER_SOFTWARE'] = 'nginx';
+            self::assertFalse($method->invoke(null));
+        } finally {
+            $_SERVER = $server;
+            if ($old === false) {
+                delete_option($key);
+            } else {
+                update_option($key, $old);
+            }
+        }
+    }
+
+    public function testHtaccessRulesAreReportedRuntimeOnlyOnNginx(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'nginx/1.25';
+        $root = sys_get_temp_dir() . '/shieldx-hardening-nginx-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+
+        try {
+            $settings = new HardeningSettings([
+                'block_xmlrpc' => true,
+                'data_php_execution_protection' => true,
+            ]);
+
+            $result = Hardening::syncWebServerRules($settings, $root, $content, null, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($result['ok']);
+            self::assertSame('not_supported', $result['root_status']);
+            self::assertFileDoesNotExist($root . '/.htaccess');
+
+            $status = Hardening::webServerRuleStatus($settings, $root, $content);
+            self::assertSame('not_supported', $status['root_status']);
+            self::assertSame('not_supported', $status['data_directories'][0]['status']);
+        } finally {
+            unset($_SERVER['SERVER_SOFTWARE']);
+            @rmdir($content . '/uploads');
+            @rmdir($content);
+            @rmdir($root);
+        }
+    }
+
+    public function testWebServerReapplyProbesOnlyRulesThatNeedAWrite(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-scoped-probes-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+        $settings = new HardeningSettings(['block_xmlrpc' => true, 'data_php_execution_protection' => true]);
+        $probes = 0;
+        $request = static function (string $url, string $token) use (&$probes): array {
+            $probes++;
+            return ['code' => 200, 'body' => 'shield-x htaccess preflight ' . $token];
+        };
+
+        try {
+            $sync = static function () use ($settings, $root, $content, $request): array {
+                return Hardening::syncWebServerRules($settings, $root, $content, $request, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            };
+            self::assertTrue($sync()['ok']);
+            self::assertGreaterThan(1, $probes);
+            $rootHash = hash_file('sha256', $root . '/.htaccess');
+            $probes = 0;
+            $unchanged = $sync();
+            self::assertTrue($unchanged['ok']);
+            self::assertFalse($unchanged['changed']);
+            self::assertSame(0, $probes);
+
+            unlink($content . '/uploads/.htaccess');
+            $dataOnly = $sync();
+            self::assertTrue($dataOnly['ok']);
+            self::assertTrue($dataOnly['changed']);
+            self::assertSame(1, $probes);
+            self::assertSame('not_needed', $dataOnly['root_preflight']['status']);
+            self::assertSame($rootHash, hash_file('sha256', $root . '/.htaccess'));
+        } finally {
+            $this->removePath($root);
+        }
+    }
+
+    public function testBrowserApprovalForDataRuleCannotApproveANewRootWrite(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-scoped-approval-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+        $settings = new HardeningSettings(['block_xmlrpc' => true, 'data_php_execution_protection' => true]);
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'scoped-browser-session';
+        $GLOBALS['shieldx_test_transients'] = [];
+        try {
+            $initial = Hardening::syncWebServerRules($settings, $root, $content, static function (string $url, string $token): array {
+                return ['code' => 200, 'body' => 'shield-x htaccess preflight ' . $token];
+            }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($initial['ok']);
+            unlink($content . '/uploads/.htaccess');
+            $plan = Hardening::planFileWrites($settings, false, true, $root, $content);
+
+            $prepared = Hardening::prepareBrowserHtaccessPreflight($settings, $root, 'shieldx_test_hardening_browser_probe', 'valid-browser-probe-nonce', $plan);
+            $stale = Hardening::prepareBrowserHtaccessPreflight($settings, $root, 'shieldx_test_hardening_browser_probe', 'valid-browser-probe-nonce', $plan);
+            self::assertSame(['data'], array_column($prepared['probes'], 'label'));
+            $approval = Hardening::consumeBrowserHtaccessPreflight($prepared['job_id'], $settings, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertSame(['data'], $approval['approved_kinds']);
+
+            unlink($root . '/.htaccess');
+            $conflict = Hardening::consumeBrowserHtaccessPreflight($stale['job_id'], $settings, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertFalse($conflict['ok']);
+            self::assertSame('browser_job_file_conflict', $conflict['status']);
+            $result = Hardening::syncWebServerRules($settings, $root, $content, static function (): int { return 500; }, 'shieldx_test_hardening_write', 'valid-hardening-nonce', null, $approval['approved_kinds']);
+            self::assertFalse($result['ok']);
+            self::assertSame('server_error', $result['root_preflight']['status']);
+            self::assertFileDoesNotExist($root . '/.htaccess');
+            self::assertFileDoesNotExist($content . '/uploads/.htaccess');
+        } finally {
+            unset($GLOBALS['shieldx_test_current_user_id'], $GLOBALS['shieldx_test_session_token'], $GLOBALS['shieldx_test_transients']);
+            $this->removePath($root);
+        }
+    }
+
+    public function testRootHtaccessSandboxPreflightCanApproveRootRules(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $root = sys_get_temp_dir() . '/shieldx-hardening-preflight-pass-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'sensitive_file_protection' => true,
+        ]);
+
+        $seenUrl = '';
+        $result = Hardening::syncWebServerRules($settings, $root, $content, static function (string $url, string $token) use (&$seenUrl, $root): array {
+            $seenUrl = $url;
+            $sandboxPath = (string) parse_url($url, PHP_URL_PATH);
+            $sandboxDir = rtrim($root . '/' . ltrim($sandboxPath, '/'), '/');
+            $sandboxRules = (string) file_get_contents($sandboxDir . '/.htaccess');
+            self::assertStringContainsString('Cache-Control "no-store, no-cache, must-revalidate, max-age=0"', $sandboxRules);
+            self::assertStringContainsString('Pragma "no-cache"', $sandboxRules);
+            self::assertStringContainsString('ErrorDocument 403 "shield-x htaccess preflight ' . $token . '"', $sandboxRules);
+            self::assertStringContainsString($token, (string) file_get_contents($sandboxDir . '/index.php'));
+
+            return strpos($url, 'shieldx-config-check-') !== false
+                ? ['http_code' => 200, 'headers' => ['server' => 'edge-proxy'], 'body' => 'shield-x htaccess preflight ' . $token]
+                : ['http_code' => 500, 'body' => ''];
+        }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+
+        self::assertTrue($result['ok']);
+        self::assertSame('passed', $result['root_preflight']['status']);
+        $proof = get_option('shieldx_hardening_htaccess_preflight');
+        self::assertSame('Apache/2.4', $proof['origin_server']);
+        self::assertSame('edge-proxy', $proof['server']);
+        self::assertMatchesRegularExpression(
+            '~\/shieldx-config-check-[a-f0-9]{24}\/$~',
+            $seenUrl
+        );
+        self::assertSame('', (string) parse_url($seenUrl, PHP_URL_QUERY));
+        self::assertStringContainsString('SHIELD-X HARDENING ROOT RULES', (string) file_get_contents($root . '/.htaccess'));
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+        @unlink($root . '/.htaccess');
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testRootHtaccessForbiddenProbeRetriesOnceWithDirectMkdir(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-preflight-direct-retry-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+        $wpMkdirCalls = 0;
+        $requestCalls = 0;
+        $GLOBALS['shieldx_test_wp_mkdir_p_callback'] = static function (string $target) use (&$wpMkdirCalls): bool {
+            $wpMkdirCalls++;
+
+            return mkdir($target, 0755, true);
+        };
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+        $result = Hardening::syncWebServerRules(
+            $settings,
+            $root,
+            $content,
+            static function (string $url, string $token) use (&$requestCalls, $root): array {
+                unset($url);
+                $requestCalls++;
+                if ($requestCalls === 1) {
+                    return [
+                        'http_code' => 403,
+                        'body' => 'Forbidden by the origin server.',
+                    ];
+                }
+
+                $sandboxes = glob($root . '/shieldx-config-check-*', GLOB_ONLYDIR);
+                self::assertIsArray($sandboxes);
+                self::assertCount(1, $sandboxes);
+
+                return [
+                    'http_code' => 200,
+                    'body' => 'shield-x htaccess preflight ' . $token,
+                ];
+            },
+            'shieldx_test_hardening_write',
+            'valid-hardening-nonce'
+        );
+
+        self::assertTrue($result['ok']);
+        self::assertSame('passed', $result['root_preflight']['status']);
+        self::assertSame('direct', $result['root_preflight']['directory_method']);
+        self::assertTrue($result['root_preflight']['fallback_used']);
+        self::assertSame(1, $wpMkdirCalls);
+        self::assertSame(2, $requestCalls);
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+        @unlink($root . '/.htaccess');
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testRootHtaccessSandboxPreflightIdentifiesCloudflareInterception(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-preflight-cloudflare-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules($settings, $root, $content, static function (): array {
+            return [
+                'http_code' => 403,
+                'body' => '<html><title>Just a moment...</title></html>',
+                'headers' => [
+                    'server' => 'cloudflare',
+                    'cf-ray' => 'test-ray-id',
+                    'cf-cache-status' => 'DYNAMIC',
+                    'cf-mitigated' => 'challenge',
+                    'content-type' => 'text/html',
+                ],
+            ];
+        }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+
+        self::assertFalse($result['ok']);
+        self::assertSame('cdn_intercepted', $result['root_preflight']['status']);
+        self::assertSame('cloudflare', $result['root_preflight']['server']);
+        self::assertSame('test-ray-id', $result['root_preflight']['cf_ray']);
+        self::assertSame('DYNAMIC', $result['root_preflight']['cf_cache_status']);
+        self::assertSame('challenge', $result['root_preflight']['cf_mitigated']);
+        self::assertStringContainsString('Cloudflare', $result['root_preflight']['message']);
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testRootHtaccessSandboxPreflightDoesNotMislabelOriginErrorAsCloudflareBlock(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-preflight-origin-error-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules($settings, $root, $content, static function (): array {
+            return [
+                'http_code' => 403,
+                'body' => 'Forbidden by the origin server.',
+                'headers' => [
+                    'server' => 'cloudflare',
+                    'cf-ray' => 'ordinary-proxied-ray-id',
+                    'content-type' => 'text/plain',
+                ],
+            ];
+        }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+
+        self::assertFalse($result['ok']);
+        self::assertSame('probe_token_missing', $result['root_preflight']['status']);
+        self::assertStringNotContainsString('Cloudflare', $result['root_preflight']['message']);
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testStoredHtaccessPreflightFromOlderFormatRequiresRetest(): void
+    {
+        $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight'] = [
+            'ok' => false,
+            'status' => 'obsolete_result',
+            'message' => 'Outdated diagnostic.',
+            'url' => 'https://example.test/outdated-diagnostic',
+            'http_code' => 404,
+            'server' => 'cloudflare',
+            'cf_ray' => 'outdated-ray-id',
+            'cf_cache_status' => 'DYNAMIC',
+            'content_type' => 'text/html',
+            'checked_at' => '2026-07-29 00:00:00',
+            'expires_at' => '2026-07-29 00:05:00',
+            'format_version' => 4,
+        ];
+
+        $method = new \ReflectionMethod(Hardening::class, 'lastHtaccessPreflight');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $preflight = $method->invoke(null);
+
+        self::assertSame('retest_required', $preflight['status']);
+        self::assertStringContainsString('outdated diagnostic format', $preflight['message']);
+        self::assertSame('', $preflight['url']);
+        self::assertSame(0, $preflight['http_code']);
+        self::assertSame('', $preflight['server']);
+        self::assertSame('', $preflight['cf_ray']);
+        self::assertSame('', $preflight['cf_cache_status']);
+        self::assertSame('', $preflight['content_type']);
+        self::assertSame('', $preflight['checked_at']);
+        self::assertSame('', $preflight['expires_at']);
+        self::assertSame(8, $preflight['format_version']);
+    }
+
+    public function testFailedBrowserHtaccessPreflightKeepsManualTestUrlUntilScheduledCleanup(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'browser-session-token';
+        $GLOBALS['shieldx_test_transients'] = [];
+        $GLOBALS['shieldx_test_options'] = [];
+        $GLOBALS['shieldx_test_cron_events'] = [];
+        $GLOBALS['shieldx_test_cron_mutations'] = [];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-failure-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+
+        $prepared = Hardening::prepareBrowserHtaccessPreflight(
+            $settings,
+            $root,
+            'shieldx_test_hardening_browser_probe',
+            'valid-browser-probe-nonce'
+        );
+        $currentUrl = (string) $prepared['probes'][0]['url'];
+        $GLOBALS['shieldx_test_set_transient_returns_false'] = true;
+
+        $recorded = Hardening::recordBrowserHtaccessPreflightFailure(
+            (string) $prepared['job_id'],
+            [
+                'label' => 'root',
+                'url' => 'https://attacker.example/not-the-prepared-probe',
+                'http_code' => 403,
+                'server' => 'cloudflare',
+                'cf_ray' => 'current-ray-id',
+                'cf_cache_status' => 'DYNAMIC',
+                'cf_mitigated' => 'challenge',
+                'content_type' => 'text/html',
+                'cloudflare' => true,
+            ],
+            'shieldx_test_hardening_browser_probe',
+            'valid-browser-probe-nonce'
+        );
+
+        self::assertTrue($recorded['ok']);
+        self::assertSame('recorded', $recorded['status']);
+        self::assertSame('cdn_intercepted', $recorded['preflight']['status']);
+        self::assertStringContainsString('Cloudflare returned a challenge or block page', $recorded['preflight']['message']);
+        self::assertNotSame('', $currentUrl);
+        self::assertSame($currentUrl, $recorded['preflight']['url']);
+        self::assertSame(403, $recorded['preflight']['http_code']);
+        self::assertSame('cloudflare', $recorded['preflight']['server']);
+        self::assertSame('current-ray-id', $recorded['preflight']['cf_ray']);
+        self::assertSame('DYNAMIC', $recorded['preflight']['cf_cache_status']);
+        self::assertSame('challenge', $recorded['preflight']['cf_mitigated']);
+        self::assertSame('text/html', $recorded['preflight']['content_type']);
+        self::assertMatchesRegularExpression('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $recorded['preflight']['expires_at']);
+        self::assertGreaterThan(time(), (int) strtotime($recorded['preflight']['expires_at'] . ' UTC'));
+        self::assertSame(8, $recorded['preflight']['format_version']);
+        self::assertSame($recorded['preflight'], $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']);
+        $sandboxes = glob($root . '/shieldx-config-check-*') ?: [];
+        self::assertCount(1, $sandboxes);
+        self::assertMatchesRegularExpression(
+            '~\/shieldx-config-check-[a-f0-9]{24}\/$~',
+            $currentUrl
+        );
+        self::assertSame('', (string) parse_url($currentUrl, PHP_URL_QUERY));
+        $sandboxFiles = array_values(array_diff(scandir($sandboxes[0]) ?: [], ['.', '..']));
+        sort($sandboxFiles);
+        self::assertSame(['.htaccess', 'index.php'], $sandboxFiles);
+        self::assertStringContainsString(
+            (string) $prepared['probes'][0]['token'],
+            (string) file_get_contents($sandboxes[0] . '/index.php')
+        );
+
+        $scheduled = array_values(array_filter(
+            $GLOBALS['shieldx_test_cron_events'],
+            static function ($event): bool {
+                return is_array($event) && ($event['hook'] ?? '') === 'shieldx_cleanup_htaccess_browser_job';
+            }
+        ));
+        self::assertCount(1, $scheduled);
+        self::assertSame([(string) $prepared['job_id']], $scheduled[0]['args']);
+
+        $transientKeys = array_keys($GLOBALS['shieldx_test_transients']);
+        self::assertCount(1, $transientKeys);
+        $transientKey = (string) $transientKeys[0];
+        $GLOBALS['shieldx_test_transients'][$transientKey]['value']['expires'] = time() - 1;
+
+        $oldCheck = gmdate('Y-m-d H:i:s', time() - 86401);
+        $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['checked_at'] = $oldCheck;
+        $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['format_version'] = 4;
+        Hardening::cleanupBrowserHtaccessPreflight((string) $prepared['job_id']);
+        self::assertSame(4, $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['format_version']);
+        self::assertSame($oldCheck, $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['checked_at']);
+
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+        self::assertArrayNotHasKey($transientKey, $GLOBALS['shieldx_test_transients']);
+        self::assertSame('', $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['url']);
+        self::assertSame('', $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['expires_at']);
+
+        @rmdir($root);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testBrowserHtaccessPreflightCreatesAndConsumesShortLivedSandbox(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'browser-session-token';
+        $GLOBALS['shieldx_test_transients'] = [];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-preflight-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'sensitive_file_protection' => true,
+        ]);
+
+        $prepared = Hardening::prepareBrowserHtaccessPreflight(
+            $settings,
+            $root,
+            'shieldx_test_hardening_browser_probe',
+            'valid-browser-probe-nonce'
+        );
+
+        self::assertTrue($prepared['ok']);
+        self::assertMatchesRegularExpression('/^hp-[a-f0-9]{32}$/', $prepared['job_id']);
+        self::assertCount(1, $prepared['probes']);
+        self::assertMatchesRegularExpression(
+            '~\/shieldx-config-check-[a-f0-9]{24}\/$~',
+            (string) $prepared['probes'][0]['url']
+        );
+        self::assertSame('', (string) parse_url((string) $prepared['probes'][0]['url'], PHP_URL_QUERY));
+        self::assertNotSame('', (string) $prepared['probes'][0]['token']);
+        $sandboxes = glob($root . '/shieldx-config-check-*') ?: [];
+        self::assertCount(1, $sandboxes);
+        $sandboxFiles = array_values(array_diff(scandir($sandboxes[0]) ?: [], ['.', '..']));
+        sort($sandboxFiles);
+        self::assertSame(['.htaccess', 'index.php'], $sandboxFiles);
+        self::assertStringContainsString(
+            (string) $prepared['probes'][0]['token'],
+            (string) file_get_contents($sandboxes[0] . '/index.php')
+        );
+
+        $consumed = Hardening::consumeBrowserHtaccessPreflight(
+            (string) $prepared['job_id'],
+            $settings,
+            'shieldx_test_hardening_browser_probe',
+            'valid-browser-probe-nonce'
+        );
+
+        self::assertTrue($consumed['ok']);
+        self::assertSame('browser_passed', $consumed['status']);
+        $result = Hardening::syncWebServerRules($settings, $root, $root . '/wp-content', null, 'shieldx_test_hardening_write', 'valid-hardening-nonce', null, $consumed['approved_kinds']);
+        self::assertTrue($result['ok']);
+        $proof = get_option('shieldx_hardening_htaccess_preflight');
+        self::assertSame('browser_passed', $proof['status']);
+        self::assertSame('Apache/2.4', $proof['origin_server']);
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+        // Switch to the confirmed WP-CLI entry path after the browser verified the origin.
+        define('WP_CLI', true);
+        putenv('SHIELDX_CLI_CONFIRM=yes');
+        unset($_SERVER['SERVER_SOFTWARE']);
+        $proof['checked_at'] = gmdate('Y-m-d H:i:s', time() - 3600);
+        update_option('shieldx_hardening_htaccess_preflight', $proof);
+        unlink($root . '/.htaccess');
+        $probe = static function (string $url, string $token): array {
+            return ['http_code' => 200, 'body' => 'shield-x htaccess preflight ' . $token];
+        };
+        $run = static function () use ($settings, $root, $probe): array {
+            return Hardening::syncWebServerRules($settings, $root, $root . '/wp-content', $probe);
+        };
+        self::assertTrue($run()['ok']);
+        $saved = get_option('shieldx_hardening_htaccess_preflight');
+        self::assertSame('Apache/2.4', $saved['origin_server']);
+        self::assertSame($proof['checked_at'], $saved['checked_at']);
+        self::assertTrue($run()['ok']);
+        unset($saved['origin_server']);
+        $saved['server'] = 'Apache';
+        update_option('shieldx_hardening_htaccess_preflight', $saved);
+        $legacy = $run();
+        self::assertFalse($legacy['ok']);
+        self::assertSame('retest_required', $legacy['root_status']);
+        $this->removePath($root);
+    }
+
+    public function testBrowserDataNoExecPreflightSandboxAllowsPhpIndex(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'browser-session-token';
+        $GLOBALS['shieldx_test_transients'] = [];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-data-preflight-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'data_php_execution_protection' => true,
+        ]);
+        $prepared = Hardening::prepareBrowserHtaccessPreflight(
+            $settings,
+            $root,
+            'shieldx_test_hardening_browser_probe',
+            'valid-browser-probe-nonce'
+        );
+
+        try {
+            self::assertTrue($prepared['ok']);
+            self::assertCount(1, $prepared['probes']);
+            self::assertSame('data', $prepared['probes'][0]['label']);
+
+            $sandboxes = glob($root . '/shieldx-config-check-*', GLOB_ONLYDIR);
+            self::assertIsArray($sandboxes);
+            self::assertCount(1, $sandboxes);
+
+            $sandboxHtaccess = (string) file_get_contents($sandboxes[0] . '/.htaccess');
+            self::assertStringNotContainsString('(?i:php|', $sandboxHtaccess);
+            self::assertStringNotContainsString('php[0-9]?', $sandboxHtaccess);
+            self::assertStringNotContainsString('RemoveHandler .php ', $sandboxHtaccess);
+            self::assertStringNotContainsString('RemoveType    .php ', $sandboxHtaccess);
+            self::assertStringContainsString(
+                (string) $prepared['probes'][0]['token'],
+                (string) file_get_contents($sandboxes[0] . '/index.php')
+            );
+        } finally {
+            if (!empty($prepared['job_id'])) {
+                Hardening::cancelBrowserHtaccessPreflight(
+                    (string) $prepared['job_id'],
+                    'shieldx_test_hardening_browser_probe',
+                    'valid-browser-probe-nonce'
+                );
+            }
+            $this->removePath($root);
+        }
+    }
+
+    public function testBrowserForbiddenProbeReturnsOneDirectMkdirRetry(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'browser-session-token';
+        $GLOBALS['shieldx_test_transients'] = [];
+        $wpMkdirCalls = 0;
+        $GLOBALS['shieldx_test_wp_mkdir_p_callback'] = static function (string $target) use (&$wpMkdirCalls): bool {
+            $wpMkdirCalls++;
+
+            return mkdir($target, 0755, true);
+        };
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-direct-retry-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+        $prepared = Hardening::prepareBrowserHtaccessPreflight(
+            $settings,
+            $root,
+            'shieldx_test_hardening_browser_probe',
+            'valid-browser-probe-nonce'
+        );
+
+        try {
+            self::assertTrue($prepared['ok']);
+            self::assertCount(1, $prepared['probes']);
+            self::assertSame('wordpress', $prepared['probes'][0]['directory_method']);
+            $originalUrl = (string) $prepared['probes'][0]['url'];
+
+            $retry = Hardening::recordBrowserHtaccessPreflightFailure(
+                (string) $prepared['job_id'],
+                [
+                    'label' => 'root',
+                    'http_code' => 403,
+                    'cloudflare' => false,
+                ],
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+
+            self::assertTrue($retry['ok']);
+            self::assertSame('retry_ready', $retry['status']);
+            self::assertSame('direct', $retry['retry_probe']['directory_method']);
+            self::assertNotSame($originalUrl, $retry['retry_probe']['url']);
+            self::assertSame(1, $wpMkdirCalls);
+            self::assertCount(1, glob($root . '/shieldx-config-check-*', GLOB_ONLYDIR) ?: []);
+
+            $recorded = Hardening::recordBrowserHtaccessPreflightFailure(
+                (string) $prepared['job_id'],
+                [
+                    'label' => 'root',
+                    'http_code' => 403,
+                    'cloudflare' => false,
+                ],
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+
+            self::assertTrue($recorded['ok']);
+            self::assertSame('recorded', $recorded['status']);
+            self::assertSame('browser_probe_failed', $recorded['preflight']['status']);
+            self::assertSame($retry['retry_probe']['url'], $recorded['preflight']['url']);
+            self::assertSame('direct', $recorded['preflight']['directory_method']);
+        } finally {
+            if (!empty($prepared['job_id'])) {
+                Hardening::cancelBrowserHtaccessPreflight(
+                    (string) $prepared['job_id'],
+                    'shieldx_test_hardening_browser_probe',
+                    'valid-browser-probe-nonce'
+                );
+            }
+            $this->removePath($root);
+        }
+    }
+
+    public function testBrowserHtaccessPreflightReportsHostRefusalBeforeAnyCloudflareProbe(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_options'] = [
+            'shieldx_hardening_htaccess_preflight' => [
+                'ok' => false,
+                'status' => 'cdn_intercepted',
+                'message' => 'Stale Cloudflare diagnostic.',
+                'url' => 'https://example.test/stale-sandbox/',
+                'http_code' => 404,
+                'server' => 'cloudflare',
+                'cf_ray' => 'stale-ray',
+                'format_version' => 6,
+            ],
+        ];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-host-refusal-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+        $previousFilesystem = $GLOBALS['wp_filesystem'] ?? null;
+        $refusingFilesystem = new class {
+            /** @var array<int,string> */
+            public $writes = [];
+
+            public function put_contents($path, $contents, $mode = false): bool
+            {
+                unset($contents, $mode);
+                $path = (string) $path;
+                $this->writes[] = $path;
+
+                return basename($path) !== '.htaccess';
+            }
+
+            public function delete($path, $recursive = false, $type = false): bool
+            {
+                unset($recursive, $type);
+
+                return !file_exists((string) $path) || unlink((string) $path);
+            }
+        };
+        $GLOBALS['wp_filesystem'] = $refusingFilesystem;
+
+        try {
+            $prepared = Hardening::prepareBrowserHtaccessPreflight(
+                $settings,
+                $root,
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+
+            self::assertFalse($prepared['ok']);
+            self::assertSame('sandbox_htaccess_write_failed', $prepared['status']);
+            self::assertStringContainsString('host', strtolower((string) $prepared['message']));
+            self::assertStringContainsString('.htaccess', (string) $prepared['message']);
+            self::assertStringNotContainsString('Cloudflare', (string) $prepared['message']);
+            self::assertSame([], $prepared['probes']);
+            self::assertCount(1, $refusingFilesystem->writes);
+            self::assertSame('.htaccess', basename($refusingFilesystem->writes[0]));
+            self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+            $stored = $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight'];
+            self::assertSame('sandbox_htaccess_write_failed', $stored['status']);
+            self::assertSame('', $stored['url']);
+            self::assertSame(0, $stored['http_code']);
+            self::assertSame('', $stored['server']);
+            self::assertSame('', $stored['cf_ray']);
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previousFilesystem;
+            $this->removePath($root);
+        }
+    }
+
+    public function testBrowserHtaccessPreflightRejectsUnverifiedHtaccessWriteSuccess(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_options'] = [];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-missing-readback-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+        $previousFilesystem = $GLOBALS['wp_filesystem'] ?? null;
+        $falseSuccessFilesystem = new class {
+            /** @var array<int,string> */
+            public $writes = [];
+
+            public function put_contents($path, $contents, $mode = false): bool
+            {
+                unset($contents, $mode);
+                $this->writes[] = (string) $path;
+
+                return true;
+            }
+        };
+        $GLOBALS['wp_filesystem'] = $falseSuccessFilesystem;
+
+        try {
+            $prepared = Hardening::prepareBrowserHtaccessPreflight(
+                $settings,
+                $root,
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+
+            self::assertFalse($prepared['ok']);
+            self::assertSame('sandbox_htaccess_verify_failed', $prepared['status']);
+            self::assertStringContainsString('create and verify', (string) $prepared['message']);
+            self::assertSame([], $prepared['probes']);
+            self::assertCount(1, $falseSuccessFilesystem->writes);
+            self::assertSame('.htaccess', basename($falseSuccessFilesystem->writes[0]));
+            self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+            self::assertSame(
+                'sandbox_htaccess_verify_failed',
+                $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['status']
+            );
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previousFilesystem;
+            $this->removePath($root);
+        }
+    }
+
+    public function testBrowserHtaccessPreflightPreservesHostCreatedHtaccessAsBackupAndVerifiesIt(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'browser-session-token';
+        $GLOBALS['shieldx_test_transients'] = [];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-host-stub-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+        $GLOBALS['shieldx_test_wp_mkdir_p_callback'] = static function (string $target): bool {
+            if (!is_dir($target) && !mkdir($target, 0755, true)) {
+                return false;
+            }
+
+            file_put_contents($target . '/.htaccess', "# hosting auto-created stub\nDeny from all\n");
+
+            return true;
+        };
+
+        try {
+            $prepared = Hardening::prepareBrowserHtaccessPreflight(
+                $settings,
+                $root,
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+
+            self::assertTrue($prepared['ok']);
+            self::assertCount(1, $prepared['probes']);
+            self::assertSame('backup_preserved_verified', $prepared['probes'][0]['filesystem_status']);
+
+            $sandboxPath = (string) parse_url((string) $prepared['probes'][0]['url'], PHP_URL_PATH);
+            $sandboxDir = rtrim($root . '/' . ltrim($sandboxPath, '/'), '/');
+            $sandboxFiles = array_map('basename', glob($sandboxDir . '/*', GLOB_MARK) ?: []);
+            sort($sandboxFiles);
+            self::assertSame(['htaccess.bak', 'index.php'], $sandboxFiles);
+            self::assertFileExists($sandboxDir . '/.htaccess');
+            self::assertSame(
+                "# hosting auto-created stub\nDeny from all\n",
+                file_get_contents($sandboxDir . '/htaccess.bak')
+            );
+            $sandboxHtaccess = (string) file_get_contents($sandboxDir . '/.htaccess');
+            self::assertStringContainsString('SHIELD-X HARDENING ROOT RULES', $sandboxHtaccess);
+            self::assertStringContainsString('<Files "htaccess.bak">', $sandboxHtaccess);
+            self::assertStringNotContainsString('hosting auto-created stub', $sandboxHtaccess);
+
+            $cancelled = Hardening::cancelBrowserHtaccessPreflight(
+                (string) $prepared['job_id'],
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+            self::assertTrue($cancelled['ok']);
+            self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+        } finally {
+            unset($GLOBALS['shieldx_test_wp_mkdir_p_callback']);
+            $this->removePath($root);
+        }
+    }
+
+    public function testBrowserHtaccessPreflightStopsWhenHostCreatedHtaccessCannotBeBackedUp(): void
+    {
+        $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+        $GLOBALS['shieldx_test_current_user_id'] = 7;
+        $GLOBALS['shieldx_test_session_token'] = 'browser-session-token';
+        $GLOBALS['shieldx_test_transients'] = [];
+        $GLOBALS['shieldx_test_options'] = [];
+
+        $root = sys_get_temp_dir() . '/shieldx-hardening-browser-backup-refusal-' . bin2hex(random_bytes(4));
+        mkdir($root, 0777, true);
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+        ]);
+        $GLOBALS['shieldx_test_wp_mkdir_p_callback'] = static function (string $target): bool {
+            if (!is_dir($target) && !mkdir($target, 0755, true)) {
+                return false;
+            }
+
+            file_put_contents($target . '/.htaccess', "# hosting auto-created stub\nDeny from all\n");
+
+            return true;
+        };
+        $previousFilesystem = $GLOBALS['wp_filesystem'] ?? null;
+        $refusingFilesystem = new class {
+            /** @var array<int,array{source:string,destination:string}> */
+            public $moves = [];
+
+            public function move($source, $destination, $overwrite = false): bool
+            {
+                unset($overwrite);
+                $this->moves[] = [
+                    'source' => (string) $source,
+                    'destination' => (string) $destination,
+                ];
+
+                return false;
+            }
+
+            public function delete($path, $recursive = false, $type = false): bool
+            {
+                unset($recursive, $type);
+
+                return unlink((string) $path);
+            }
+        };
+        $GLOBALS['wp_filesystem'] = $refusingFilesystem;
+
+        try {
+            $prepared = Hardening::prepareBrowserHtaccessPreflight(
+                $settings,
+                $root,
+                'shieldx_test_hardening_browser_probe',
+                'valid-browser-probe-nonce'
+            );
+
+            self::assertFalse($prepared['ok']);
+            self::assertSame('sandbox_htaccess_backup_move_failed', $prepared['status']);
+            self::assertStringContainsString('preserve it as htaccess.bak', (string) $prepared['message']);
+            self::assertStringContainsString('No HTTP probe was attempted', (string) $prepared['message']);
+            self::assertSame([], $prepared['probes']);
+            self::assertCount(1, $refusingFilesystem->moves);
+            self::assertSame('.htaccess', basename($refusingFilesystem->moves[0]['source']));
+            self::assertSame('htaccess.bak', basename($refusingFilesystem->moves[0]['destination']));
+            self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+            self::assertSame(
+                'sandbox_htaccess_backup_move_failed',
+                $GLOBALS['shieldx_test_options']['shieldx_hardening_htaccess_preflight']['status']
+            );
+        } finally {
+            unset($GLOBALS['shieldx_test_wp_mkdir_p_callback']);
+            $GLOBALS['wp_filesystem'] = $previousFilesystem;
+            $this->removePath($root);
+        }
+    }
+
+    public function testRootHtaccessSandboxPreflightRejectsCachedStatusWithoutProbeToken(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-preflight-token-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+        file_put_contents($root . '/.htaccess', "# existing rules\n");
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'sensitive_file_protection' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules($settings, $root, $content, static function (): array {
+            return ['http_code' => 200, 'body' => 'cached page'];
+        }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+
+        self::assertFalse($result['ok']);
+        self::assertSame('probe_token_missing', $result['root_preflight']['status']);
+        self::assertSame("# existing rules\n", (string) file_get_contents($root . '/.htaccess'));
+
+        @unlink($root . '/.htaccess');
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testRootHtaccessSandboxPreflightBlocksRootRulesOnServerError(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-preflight-fail-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+        file_put_contents($root . '/.htaccess', "# existing rules\n");
+
+        $settings = new HardeningSettings([
+            'block_xmlrpc' => true,
+            'sensitive_file_protection' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules($settings, $root, $content, static function (): int {
+            return 500;
+        }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+
+        self::assertFalse($result['ok']);
+        self::assertSame('server_error', $result['root_preflight']['status']);
+        self::assertSame("# existing rules\n", (string) file_get_contents($root . '/.htaccess'));
+        self::assertSame([], glob($root . '/shieldx-config-check-*') ?: []);
+
+        @unlink($root . '/.htaccess');
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    public function testDataNoExecSandboxAllowsPhpProbeWithoutWeakeningAppliedStub(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-data-preflight-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+
+        $settings = new HardeningSettings([
+            'data_php_execution_protection' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules(
+            $settings,
+            $root,
+            $content,
+            static function (string $url, string $token) use ($root): array {
+                unset($url);
+                $sandboxes = glob($root . '/shieldx-config-check-*', GLOB_ONLYDIR);
+                self::assertIsArray($sandboxes);
+                self::assertCount(1, $sandboxes);
+
+                $sandboxHtaccess = (string) file_get_contents($sandboxes[0] . '/.htaccess');
+                self::assertStringNotContainsString('(?i:php|', $sandboxHtaccess);
+                self::assertStringNotContainsString('php[0-9]?', $sandboxHtaccess);
+                self::assertStringNotContainsString('RemoveHandler .php ', $sandboxHtaccess);
+                self::assertStringNotContainsString('RemoveType    .php ', $sandboxHtaccess);
+                self::assertStringContainsString('(?i:phar|phtml|php[0-9]|', $sandboxHtaccess);
+
+                return [
+                    'code' => 200,
+                    'body' => 'shield-x htaccess preflight ' . $token,
+                ];
+            },
+            'shieldx_test_hardening_write',
+            'valid-hardening-nonce'
+        );
+
+        self::assertTrue($result['ok']);
+        self::assertTrue($result['data_preflight']['ok']);
+        $appliedHtaccess = (string) file_get_contents($content . '/uploads/.htaccess');
+        self::assertStringContainsString('(?i:php|', $appliedHtaccess);
+        self::assertStringContainsString('php[0-9]?', $appliedHtaccess);
+        self::assertStringContainsString('RemoveHandler .php ', $appliedHtaccess);
+        self::assertStringContainsString('RemoveType    .php ', $appliedHtaccess);
+
+        $this->removePath($root);
+    }
+
+    public function testDataNoExecPreflightFailureSkipsUploadsStub(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-hardening-data-preflight-' . bin2hex(random_bytes(4));
+        $content = $root . '/wp-content';
+        mkdir($content . '/uploads', 0777, true);
+
+        $settings = new HardeningSettings([
+            'data_php_execution_protection' => true,
+        ]);
+
+        $result = Hardening::syncWebServerRules($settings, $root, $content, static function (): int {
+            return 500;
+        }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+
+        self::assertFalse($result['ok']);
+        self::assertSame('server_error', $result['data_preflight']['status']);
+        self::assertFileDoesNotExist($content . '/uploads/.htaccess');
+
+        @rmdir($content . '/uploads');
+        @rmdir($content);
+        @rmdir($root);
+    }
+
+    private function removePath(string $path): void
+    {
+        if (!file_exists($path) && !is_link($path)) {
+            return;
+        }
+
+        if (is_file($path) || is_link($path)) {
+            @chmod($path, 0644);
+            @unlink($path);
+            return;
+        }
+
+        $items = scandir($path);
+        if ($items === false) {
+            return;
+        }
+
+        foreach ($items as $item) {
+            if ($item === '.' || $item === '..') {
+                continue;
+            }
+
+            $this->removePath($path . '/' . $item);
+        }
+
+        @chmod($path, 0755);
+        @rmdir($path);
+    }
+}

@@ -1,0 +1,15 @@
+name = "shieldx-cloudflare-connect"
+main = "src/worker.mjs"
+compatibility_date = "2026-07-30"
+
+# Set this in your deployment environment, not in source control.
+# account_id = "..."
+
+[[kv_namespaces]]
+binding = "OAUTH_BROKER"
+id = "replace-with-the-production-kv-namespace-id"
+
+[vars]
+# Public OAuth client ID. It is safe to expose, but configure it per environment.
+CLOUDFLARE_OAUTH_CLIENT_ID = "replace-with-the-public-oauth-client-id"
+CLOUDFLARE_OAUTH_REDIRECT_URI = "https://connect.xerotact.com/cloudflare/callback"

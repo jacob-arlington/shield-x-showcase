@@ -1,0 +1,10 @@
+{
+  "schema": "shieldx.threat-sources.v1",
+  "sources": [
+    {
+      "id": "nvd-wordpress",
+      "enabled": false,
+      "url": "https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=WordPress"
+    }
+  ]
+}

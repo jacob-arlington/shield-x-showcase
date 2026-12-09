@@ -1,0 +1,58 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:wp-statistics",
+    "component": {
+        "type": "plugin",
+        "slug": "wp-statistics"
+    },
+    "type": "full",
+    "sequence": 7,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-240F01AC56B6AD16",
+            "revision": 1,
+            "title": "WP Statistics UTM source stored XSS",
+            "severity": "high",
+            "cves": [
+                "CVE-2026-5231"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "wp-statistics",
+                "affected_versions": "<=14.16.4",
+                "fixed_in": "14.16.5"
+            },
+            "matcher": {
+                "methods": [
+                    "GET"
+                ],
+                "path_prefixes": [
+                    "/"
+                ],
+                "fields": [
+                    "query"
+                ],
+                "patterns": [
+                    "~(?:^|&)utm_source=[^&]{0,4096}(?:(?:<|%3C)(?:script|svg|img|iframe)\\b|(?:onerror|onload)(?:%3D|=)|javascript(?:%3A|:))[^&]{0,2048}(?:&|$)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.wordfence.com/threat-intel/vulnerabilities/wordpress-plugins/wp-statistics/wp-statistics-14164-unauthenticated-stored-cross-site-scripting-via-utm-source-parameter",
+                    "https://github.com/advisories/GHSA-58f8-jw5x-898x",
+                    "https://wordpress.org/plugins/wp-statistics/#developers"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-12-21T00:00:00+00:00",
+            "definition_hash": "104390dad5b6fb3036524efa683525e928f12dd6ac58540b841185309cdd3fd2"
+        }
+    ],
+    "revocations": [],
+    "signature": "LVUarkZ4oMk1/9LXlUKZZU2TlAPaGJCfSVbcFeYRtaiPzmH+jo+u6AW9e1GAGQH2GiLCkqNEoL8vu7w7oP9g4zrCTYVwllwrQ6/2YvCvf7kiYJSSPThIknVDcTMLXQIsoLmwvUM+a7E2i4/WeulWcN6VNc2ovdTHvxSxt9QktFQPnYpvoZ9tuWgXLtGux7vfmVPNWcwOS51cB7zu3YBuHbMA2w2wEwmV5akn80S3PGtNs+Q6TGx/C/6+Q221NcEoQl0FhsKSUzgfY99PuAx3c2Jb7qmyVe8HEJsjY7uCjv+xru89Uh5MNfgY5CPmbptXLNXNFpFrtizJijFchria9eOJASA7gV9XSb5DhzX1yx3RzXoD+rb/6NxOLipfaH7CQ/FLnw5EttyoCHN0xPLhlIw8z1zkwzWNuX2HPnAZQoZaYdJFilZEIJgvK47tIzMlUH8Epn1mKVMAQ5oRYGK3l9JiJkR+KHxFqoUSJM4Ze6qVdcwspTWdp3/HnyIMhI9G"
+}

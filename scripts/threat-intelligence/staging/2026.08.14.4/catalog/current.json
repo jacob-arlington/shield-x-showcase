@@ -1,0 +1,123 @@
+{
+    "schema": "shieldx.virtual-patch-catalog.v1",
+    "sequence": 2,
+    "version": "2026.08.14.4",
+    "issued_at": "2026-08-14T06:12:35+00:00",
+    "expires_at": "2026-08-21T06:12:35+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "repositories": [
+        {
+            "repository_id": "plugin:contact-form-7",
+            "component": {
+                "type": "plugin",
+                "slug": "contact-form-7"
+            },
+            "selectors": [
+                "<5.8.4"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "c73e7030ac50ad20f047a6daa5598c44728ba4c3723740ba34492555c23d3771",
+            "bytes": 2371,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:elementor",
+            "component": {
+                "type": "plugin",
+                "slug": "elementor"
+            },
+            "selectors": [
+                "<4.0.5"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "83ce49b54736008dbd19c506faec296ebdbe64f41a41809507eaf6bba9330e8f",
+            "bytes": 2404,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:hostinger",
+            "component": {
+                "type": "plugin",
+                "slug": "hostinger"
+            },
+            "selectors": [
+                "<1.9.8"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "09f580fcc360f9200671293b0bc3a18d23d080fc836f3864f2104d8eeb6ed820",
+            "bytes": 2346,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:insert-headers-and-footers",
+            "component": {
+                "type": "plugin",
+                "slug": "insert-headers-and-footers"
+            },
+            "selectors": [
+                "<2.3.6"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "4e18072e81815280b55f12ff5d44c99d3481940854acdfe7863ad2e7c78a1bbe",
+            "bytes": 2468,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:jetpack",
+            "component": {
+                "type": "plugin",
+                "slug": "jetpack"
+            },
+            "selectors": [
+                "=9.1"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "89ec4921b94045ca85e3d9386036989d5909dc8e304a987b3b0ab072a517876a",
+            "bytes": 2395,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:litespeed-cache",
+            "component": {
+                "type": "plugin",
+                "slug": "litespeed-cache"
+            },
+            "selectors": [
+                "<7.8"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "12a7c164789b29324ab293a0b08d8f2d3ab7420e591e5b6d69935f5c04a6fd64",
+            "bytes": 2428,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+            "component": {
+                "type": "plugin",
+                "slug": "profilegrid-user-profiles-groups-and-communities"
+            },
+            "selectors": [
+                "<5.9.9.8"
+            ],
+            "sequence": 1,
+            "version": "2026.08.14.4",
+            "expires_at": "2026-08-21T06:12:35+00:00",
+            "sha256": "c24a4f2d2eafafa4b4b5ce1367fa736932d8c7161171939f10c7c42a97dcd5a0",
+            "bytes": 2998,
+            "definition_count": 1
+        }
+    ],
+    "signature": "q3w7LopnssTLw4HEw4fIkuy3ohbjzLXoPWTiREmW/d3sDtKv4kfZgzgV0+1PbMrnOCJwDkqm5vk9p3ETpkM8HKkU/Y5GrPxvA/mxr7uLYGSs9NJPLFz6aEzO/IXLIfXe37JbQXWax7L8AS/++hZtb5zgaY5WgO3+TZg7EsKIUrYeLr+GYIrOUQU1W4C+GCmrGQmbqe1Wt0zqcJW+6eUa74oxsEJhKEJtKHfiw9FZ1LEjz5qGy8E1Mi0zwzQlovIbQrscXzrhEvTS6/aJCojaSqvHQ3ZOiXsGyxxymvrudMMSECCeP4fzyefwX/s7yOLkQ9A1jbflBXBmyNBdBfUjK/+jhyjoGvCciP7/zykJvr3wJMwpuTVq7ThcfdPAtQlQmT5iOg14fOYxWpEVOmT76YvfLjzJM07qvghSa+f0fTlspwkkjai0iBSQYTL+bsrc9j25HVvJJRHB82f13DcGf9gNduqRzxpzQ6Bd4hJridl7j/KAUKkOmuqkMj/crgmd"
+}

@@ -1,0 +1,188 @@
+{
+    "schema": "shieldx.virtual-patch-catalog.v1",
+    "sequence": 9,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "repositories": [
+        {
+            "repository_id": "plugin:contact-form-7",
+            "component": {
+                "type": "plugin",
+                "slug": "contact-form-7"
+            },
+            "selectors": [
+                "<5.8.4"
+            ],
+            "sequence": 8,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "789865b3d7a13c8099c9121820d0d343c7ce3544534f9b0c73c0d8ec86a4a6a1",
+            "bytes": 2371,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:elementor",
+            "component": {
+                "type": "plugin",
+                "slug": "elementor"
+            },
+            "selectors": [
+                "<4.0.5"
+            ],
+            "sequence": 9,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "415ee2f81711cf8a44f44a0a474f24bea23b92f8c05dd344ddcf4f74a883d486",
+            "bytes": 1298,
+            "definition_count": 0
+        },
+        {
+            "repository_id": "plugin:fluentform",
+            "component": {
+                "type": "plugin",
+                "slug": "fluentform"
+            },
+            "selectors": [
+                "<=6.2.11"
+            ],
+            "sequence": 7,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "d23026fb2c8d17073390ac96e948faf8716904dc861292aa9ea6f49b30fc3897",
+            "bytes": 2785,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:hostinger",
+            "component": {
+                "type": "plugin",
+                "slug": "hostinger"
+            },
+            "selectors": [
+                "<1.9.8"
+            ],
+            "sequence": 9,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "ef459245fca3752e79ad6f52e36b3d3c8fd142fb7aa2842eb239e01e94593c84",
+            "bytes": 1298,
+            "definition_count": 0
+        },
+        {
+            "repository_id": "plugin:insert-headers-and-footers",
+            "component": {
+                "type": "plugin",
+                "slug": "insert-headers-and-footers"
+            },
+            "selectors": [
+                "<2.3.6"
+            ],
+            "sequence": 8,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "d9f0343505023c504a0f1feaa1b4cf256fe71bebd1d94981bf99039356d0823d",
+            "bytes": 2468,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:jetpack",
+            "component": {
+                "type": "plugin",
+                "slug": "jetpack"
+            },
+            "selectors": [
+                "=9.1"
+            ],
+            "sequence": 8,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "b0a54c11480ad7ccdfed21fd78fa1566013148e2b172f83da364029502c478eb",
+            "bytes": 2395,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:litespeed-cache",
+            "component": {
+                "type": "plugin",
+                "slug": "litespeed-cache"
+            },
+            "selectors": [
+                "<7.8"
+            ],
+            "sequence": 8,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "04d62c90239dd39ab7cb75fe5a2e05c91d51adb99eadec7ea32604973c6339c3",
+            "bytes": 2428,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:profilegrid-user-profiles-groups-and-communities",
+            "component": {
+                "type": "plugin",
+                "slug": "profilegrid-user-profiles-groups-and-communities"
+            },
+            "selectors": [
+                "<5.9.9.8"
+            ],
+            "sequence": 10,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "ca59be25fbaf5deb34449a27218016823cd1160256b3ec4eaf4aabf669357c08",
+            "bytes": 1641,
+            "definition_count": 0
+        },
+        {
+            "repository_id": "plugin:siteguard",
+            "component": {
+                "type": "plugin",
+                "slug": "siteguard"
+            },
+            "selectors": [
+                "<=1.8.6"
+            ],
+            "sequence": 7,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "a85452f78fb46e3384125d03f5c3d6776687dc3653004665707c76530f9de79a",
+            "bytes": 2706,
+            "definition_count": 1
+        },
+        {
+            "repository_id": "plugin:w3-total-cache",
+            "component": {
+                "type": "plugin",
+                "slug": "w3-total-cache"
+            },
+            "selectors": [
+                "<=2.10.3",
+                "<=2.9.4"
+            ],
+            "sequence": 7,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "cdbc21a82ac36467e20502b4d4cb1580922fbf30967c32ba0891d14099d99a89",
+            "bytes": 4243,
+            "definition_count": 2
+        },
+        {
+            "repository_id": "plugin:wp-statistics",
+            "component": {
+                "type": "plugin",
+                "slug": "wp-statistics"
+            },
+            "selectors": [
+                "<=14.16.4"
+            ],
+            "sequence": 7,
+            "version": "2026.12.03.1",
+            "expires_at": "2026-12-10T00:51:20+00:00",
+            "sha256": "95ca19007ead0e8065099ed65130c341a681db42bdf47f168b9015e8c0c367d6",
+            "bytes": 2564,
+            "definition_count": 1
+        }
+    ],
+    "signature": "vBgb87IySA+swsVJmyrL2hRPfSuhLMl/f4gmXdgnHMHmG5PBlDhwRetM861horEZqGEmcsgTxLyU9aWn203bwqO1B02WkySEF28BJmeQyC/f7/TkzBJt50ORof+ffQNxHhidgaz1OBCdpZ0CRZaYnzcQ17Uk6/+tzwRDvTu+pvu1bYr7ECVhurqMAd1ymsHpDbplbCAzTjep2qzTi2sz5OS8ClnYlZhTnFbDsL5UVNfO8QGGI+gOInbAcdJed7tm6XCo8CbS3Gqx+NzmQiIbMZerpt/Mitx/f05TFaInWcDH9x8IkWeHyCiyYhBRnYTKEa8BxgZT/CmIBvYOcSIz3UtwQyGDEqUzrEJ40gw2CPM4SMSePmtF1+0xaBoWdzufD7gkgpQVPYFVGSycK2q7vOpC7oqNzORddm23ukMdLlixQ7Q0f/2Bao9TJ7VCeJ7cmsC6AjZenCINcGpP+sgrAX8KAjGtZTmCr9s6bqzA9IGgiZw5JiE4s0YWnwUlFyA2"
+}

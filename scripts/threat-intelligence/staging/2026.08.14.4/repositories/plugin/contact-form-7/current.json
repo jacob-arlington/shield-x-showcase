@@ -1,0 +1,57 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:contact-form-7",
+    "component": {
+        "type": "plugin",
+        "slug": "contact-form-7"
+    },
+    "type": "full",
+    "sequence": 1,
+    "base_sequence": 0,
+    "version": "2026.08.14.4",
+    "issued_at": "2026-08-14T06:12:35+00:00",
+    "expires_at": "2026-08-21T06:12:35+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [
+        {
+            "id": "SX-VP-3CE99B9DB02115F6",
+            "revision": 1,
+            "title": "Contact Form 7 executable file upload",
+            "severity": "high",
+            "cves": [
+                "CVE-2023-6449"
+            ],
+            "component": {
+                "type": "plugin",
+                "slug": "contact-form-7",
+                "affected_versions": "<5.8.4",
+                "fixed_in": "5.8.4"
+            },
+            "matcher": {
+                "methods": [
+                    "POST"
+                ],
+                "path_prefixes": [
+                    "/wp-json/contact-form-7/v1/contact-forms/"
+                ],
+                "fields": [
+                    "body"
+                ],
+                "patterns": [
+                    "~filename\\s*=\\s*\"(?:[^\"]+\\.)?(?:php[0-9]?|phtml|phar|phps)(?:\"|\\.)~i"
+                ]
+            },
+            "evidence": {
+                "references": [
+                    "https://www.cve.org/CVERecord?id=CVE-2023-6449",
+                    "https://plugins.trac.wordpress.org/browser/contact-form-7/tags/5.8.3/includes/rest-api.php"
+                ],
+                "public_exploit": false
+            },
+            "expires_at": "2026-09-30T00:00:00+00:00",
+            "definition_hash": "640164a8f20cfa44f555436f3f9c2da396525e6de694424fb61cc69f8262f296"
+        }
+    ],
+    "revocations": [],
+    "signature": "ZJ1nl9LkECduc4dUIVr03u5UmT5GNsCq/gR/uHvwiwDxIMfjDb+Zclc0a4p22KZmmbGYXn0s0PKtv4jTBtwWbKkIk124sqmbug3n9PpEdEuQh3VssaPyLik+C66Rtq2zbb6fcBsYTnjLeqJWx9HD/lHJIYN8XvKhBOpVau29w3lWQU0GZKlSGPp6MQuaqBIHdk7e/ysdJER9CwRGAR5GhNm6Esd8HF03PrqBoAIUqfvEozt07lH2bOJUu7rYUQUVFc0mqlrSgT56KD2y/btcgiV+bXy74w8bUCwzXh8TL7MxjavTgaCShfNjXPApFmkU6WJbwUQIgFQu28KxhKYoVJ1abk1NGFHDR63rdUFPvHGcp/09gZluaUd+OFnNviD0Jsy6MPZ8dZRVCSMhm5azlLn6w5eTKQawA+hl+llh+1lKgCKsUhcZOmOLSoG5xxyOVD+vGNbd5y9RJKG7ug725SP26W+SEqE5BmBQQ2JO6hlYaFE4vgAQCk0LQLRaZk8w"
+}

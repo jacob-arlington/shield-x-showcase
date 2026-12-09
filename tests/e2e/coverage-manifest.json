@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "pages": [
+    {"slug": "shield-x", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-setup", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-waf", "test_file": "tests/e2e/shieldx-waf-firewall.spec.js"},
+    {"slug": "shield-x-login-security", "test_file": "tests/e2e/shieldx-core-package.spec.js"},
+    {"slug": "shield-x-scan", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-backup", "test_file": "tests/e2e/shieldx-db-backup-restore-smoke.spec.js"},
+    {"slug": "shield-x-hardening", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-lockdown", "test_file": "tests/e2e/shieldx-permission-fix.spec.js"},
+    {"slug": "shield-x-activity", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-log-rotation", "test_file": "tests/e2e/shieldx-core-package.spec.js"},
+    {"slug": "shield-x-system", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-pulse", "test_file": "tests/e2e/shieldx-admin.spec.js"},
+    {"slug": "shield-x-scheduler", "test_file": "tests/e2e/shieldx-scheduler.spec.js"},
+    {"slug": "shield-x-recovery", "test_file": "tests/e2e/shieldx-isolated-restore.spec.js"},
+    {"slug": "shield-x-updates", "test_file": "tests/e2e/shieldx-admin.spec.js"}
+  ],
+  "browser_actions": {
+    "tests/e2e/shieldx-admin.spec.js": [
+      "shieldx_activate_license", "shieldx_apply_setup_mode", "shieldx_bulk_scan_action", "shieldx_clear_waf_access_table", "shieldx_clear_waf_hits", "shieldx_confirm_2fa_reset", "shieldx_confirm_shadow_copy", "shieldx_confirm_shadow_session", "shieldx_continue_core_release", "shieldx_continue_plugin_packages", "shieldx_continue_scan", "shieldx_deactivate_license", "shieldx_disable_2fa", "shieldx_disable_admin_2fa", "shieldx_enable_2fa", "shieldx_export_settings", "shieldx_ignore_scan_issue", "shieldx_import_settings", "shieldx_prepare_core_release", "shieldx_prepare_plugin_packages", "shieldx_quarantine_scan_issue", "shieldx_recheck_db_issue", "shieldx_recheck_scanner_file", "shieldx_regenerate_2fa_codes", "shieldx_regenerate_emergency_recovery_url", "shieldx_remediate_db_issue", "shieldx_remove_scan_ignore", "shieldx_repair_htaccess", "shieldx_request_2fa_reset", "shieldx_restore_core_file", "shieldx_restore_quarantined_issue", "shieldx_restore_shadow_copy", "shieldx_retry_license_activation", "shieldx_reveal_emergency_recovery_url", "shieldx_revoke_login_sessions", "shieldx_run_scan", "shieldx_run_vulnerability_scan", "shieldx_save_hardening_settings", "shieldx_save_human_challenge_settings", "shieldx_save_login_security", "shieldx_save_scan_settings", "shieldx_save_uninstall_settings", "shieldx_save_user_profiler", "shieldx_save_waf_settings", "shieldx_toggle_module", "shieldx_trust_installed_plugin", "shieldx_trust_installed_theme", "shieldx_trust_scanner_file", "shieldx_upload_plugin_package", "shieldx_upload_theme_package", "shieldx_validate_license", "shieldx_waf_access_action", "shieldx_waf_hit_action"
+    ],
+    "tests/e2e/shieldx-db-backup-restore-smoke.spec.js": [
+      "shieldx_continue_backup", "shieldx_create_database_backup", "shieldx_create_restore_point", "shieldx_delete_database_backups_before", "shieldx_delete_restore_point", "shieldx_delete_restore_points_before", "shieldx_download_restore_handoff", "shieldx_recovery_open_active_restore", "shieldx_resume_backup", "shieldx_restore_db_backup", "shieldx_restore_manual_db_backup", "shieldx_restore_restore_point", "shieldx_save_backup_settings", "shieldx_save_backup_storage", "shieldx_save_file_type_settings", "shieldx_save_restore_point_policy", "shieldx_save_restore_point_schedule", "shieldx_upload_restore_point_google"
+    ],
+    "tests/e2e/shieldx-notification-actions.spec.js": [
+      "shieldx_save_notification_settings", "shieldx_scan_log_rotation", "shieldx_save_log_rotation", "shieldx_continue_log_rotation", "shieldx_cleanup_config_file", "shieldx_cleanup_temp_files", "shieldx_activity_quick_block", "shieldx_pulse_ignore_anomaly"
+    ],
+    "tests/e2e/shieldx-permission-fix.spec.js": [
+      "shieldx_continue_permission_fix", "shieldx_save_lockdown_settings"
+    ],
+    "tests/e2e/shieldx-scheduler.spec.js": [
+      "shieldx_scheduler_dismiss_setup", "shieldx_scheduler_enable_wp_cron", "shieldx_scheduler_install_system_cron", "shieldx_scheduler_run_task", "shieldx_scheduler_save_task", "shieldx_scheduler_use_system_cron"
+    ],
+    "tests/e2e/shieldx-isolated-restore.spec.js": [
+      "shieldx_recovery_approve_restore", "shieldx_recovery_continue_restore_point", "shieldx_recovery_create_restore_point", "shieldx_recovery_fix_auto_prepend_config", "shieldx_recovery_install_layers", "shieldx_recovery_prepare_candidate", "shieldx_recovery_uninstall_layers"
+    ],
+    "tests/e2e/shieldx-core-package.spec.js": [
+      "shieldx_enrol_authenticator", "shieldx_remove_hardening_markers", "shieldx_save_plugin_backup_policy",
+      "shieldx_google_drive_auth_complete", "shieldx_google_drive_auth_start", "shieldx_google_drive_disconnect", "shieldx_google_drive_oauth_save", "shieldx_google_drive_test"
+    ],
+    "tests/e2e/shieldx-admin.spec.js#targeted-backups": [
+      "shieldx_restore_targeted_option"
+    ],
+    "tests/fixtures/guarded-remote-browser-smoke.cjs": [
+      "shieldx_takeover_remote_rate_job"
+    ],
+    "tests/fixtures/guarded-remote-claim-browser-smoke.cjs": [
+      "shieldx_claim_remote_rate_recovery"
+    ],
+    "tests/e2e/shieldx-admin.spec.js#addons": [
+      "shieldx_pulse_rotate_token", "shieldx_pulse_run", "shieldx_pulse_save", "shieldx_pulse_trust_baseline", "shieldx_updates_check", "shieldx_updates_run", "shieldx_updates_run_product", "shieldx_updates_save"
+    ]
+  },
+  "non_browser": {
+    "tests/unit/TargetedStorageInitializationTest.php": ["shieldx_initialize_targeted_storage"],
+    "tests/unit/ManualRestoreConfirmationTest.php": ["shieldx_restore_manual_db_backup"],
+    "tests/unit/ScannerRemediationTest.php": ["shieldx_save_compared_plugin_file"],
+    "tests/unit/UpdatesAddonTest.php": ["shieldx_updates_run", "shieldx_updates_run_product"],
+    "tests/unit/RecoveryAddonTest.php": ["shieldx_recovery_approve_restore"],
+    "tests/unit/LoginSecurityResetTest.php": ["shieldx_confirm_2fa_reset"],
+    "tests/integration/IsolatedRestoreDatabaseTest.php": ["shieldx_recovery_continue_restore_point"],
+    "tests/unit/AiAddonTest.php": [
+      "shieldx_ai_analyze_database_review", "shieldx_ai_analyze_file", "shieldx_ai_analyze_shadow_review", "shieldx_ai_connect", "shieldx_ai_confirm_shadow_current", "shieldx_ai_disconnect", "shieldx_ai_refresh_models", "shieldx_ai_refresh_usage", "shieldx_ai_replace_scanned_file", "shieldx_ai_save_model", "shieldx_ai_test_connection"
+    ],
+    "tests/unit/CloudflareAddonTest.php": [
+      "shieldx_cloudflare_apply", "shieldx_cloudflare_disconnect", "shieldx_cloudflare_oauth_callback", "shieldx_cloudflare_oauth_start", "shieldx_cloudflare_remove_control", "shieldx_cloudflare_rollback"
+    ],
+    "tests/unit/CloudflareVirtualPatchAdapterTest.php": [
+      "shieldx_cloudflare_virtual_patch_apply", "shieldx_cloudflare_virtual_patch_prepare"
+    ],
+    "tests/unit/ThreatIntelligenceAddonTest.php": ["shieldx_threat_intelligence_update"],
+    "tests/unit/VirtualPatchTest.php": ["shieldx_virtual_patch_state"]
+  }
+}

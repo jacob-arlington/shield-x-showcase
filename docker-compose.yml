@@ -1,0 +1,138 @@
+name: shield-x
+
+services:
+  db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${WORDPRESS_DB_NAME:-shieldx}
+      MYSQL_USER: ${WORDPRESS_DB_USER:-shieldx}
+      MYSQL_PASSWORD: ${WORDPRESS_DB_PASSWORD:-shieldx}
+      MYSQL_ROOT_PASSWORD: ${WORDPRESS_DB_ROOT_PASSWORD:-shieldxroot}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$${MYSQL_USER} -p$${MYSQL_PASSWORD} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_PORT:-8025}:8025"
+
+  wordpress:
+    build:
+      context: ./docker/wordpress/php8.3-apache
+    entrypoint:
+      - bash
+      - -ec
+      - >-
+        install -d -m 0700 -o www-data -g www-data /var/www/shieldx-private;
+        exec bash /usr/local/bin/docker-entrypoint.sh "$$@"
+      - --
+    command: ["apache2-foreground"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: ${WORDPRESS_DB_NAME:-shieldx}
+      WORDPRESS_DB_USER: ${WORDPRESS_DB_USER:-shieldx}
+      WORDPRESS_DB_PASSWORD: ${WORDPRESS_DB_PASSWORD:-shieldx}
+      WORDPRESS_TABLE_PREFIX: ${WORDPRESS_TABLE_PREFIX:-wp_}
+      WORDPRESS_DEBUG: ${WORDPRESS_DEBUG:-1}
+      WP_ENVIRONMENT_TYPE: local
+      SHIELDX_TUNNEL_HOST: ${SHIELDX_TUNNEL_HOST:-}
+      SHIELDX_LOCAL_CRON_LOOPBACK_URL: ${SHIELDX_LOCAL_CRON_LOOPBACK_URL:-http://wordpress}
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_ENVIRONMENT_TYPE', 'local');
+        define('SHIELDX_STORAGE_DIR', '/var/www/shieldx-private/shield-x-storage');
+        define('WP_DEBUG_LOG', true);
+        define('WP_DEBUG_DISPLAY', false);
+        $$shieldxTunnelHost = strtolower(trim((string) getenv('SHIELDX_TUNNEL_HOST')));
+        $$shieldxRequestHost = strtolower(trim((string) ($$_SERVER['HTTP_HOST'] ?? '')));
+        if (
+            $$shieldxTunnelHost !== ''
+            && preg_match('/^[a-z0-9.-]+$/', $$shieldxTunnelHost) === 1
+        ) {
+            if ($$shieldxRequestHost === $$shieldxTunnelHost) {
+                if (strtolower((string) ($$_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https') {
+                    $$_SERVER['HTTPS'] = 'on';
+                }
+                define('WP_HOME', 'https://' . $$shieldxTunnelHost);
+                define('WP_SITEURL', 'https://' . $$shieldxTunnelHost);
+            } elseif (preg_match('/^(?:localhost|127\\.0\\.0\\.1)(?::[0-9]{1,5})?$/', $$shieldxRequestHost) === 1) {
+                define('WP_HOME', 'http://localhost:8080');
+                define('WP_SITEURL', 'http://localhost:8080');
+            }
+        }
+    volumes:
+      - wordpress_data:/var/www/html
+      - recovery_vault:/var/www/shieldx-recovery
+      - private_storage:/var/www/shieldx-private
+      - ./src/plugin:/var/www/html/wp-content/plugins/xerotact-shield-x-security
+      - ./src/mu-plugin:/var/www/html/wp-content/mu-plugins:ro
+      - ./tests/fixtures:/var/www/html/wp-content/shield-x-fixtures:ro
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      wordpress:
+        condition: service_started
+    ports:
+      # Keep both origin ports local. Public traffic enters only through the
+      # Cloudflare Tunnel at https://localhost:8080 (without a port).
+      - "127.0.0.1:${WORDPRESS_PORT:-8080}:80"
+      - "127.0.0.1:${SHIELDX_TLS_PORT:-8443}:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./docker/caddy/data:/data
+      - caddy_config:/config
+
+  wpcli:
+    image: wordpress:cli-php8.3
+    profiles: ["tools"]
+    entrypoint: ["wp"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: ${WORDPRESS_DB_NAME:-shieldx}
+      WORDPRESS_DB_USER: ${WORDPRESS_DB_USER:-shieldx}
+      WORDPRESS_DB_PASSWORD: ${WORDPRESS_DB_PASSWORD:-shieldx}
+      WORDPRESS_TABLE_PREFIX: ${WORDPRESS_TABLE_PREFIX:-wp_}
+      WP_ENVIRONMENT_TYPE: local
+      SHIELDX_LOCAL_CRON_LOOPBACK_URL: ${SHIELDX_LOCAL_CRON_LOOPBACK_URL:-http://wordpress}
+      WORDPRESS_CONFIG_EXTRA: "define('SHIELDX_STORAGE_DIR', '/var/www/shieldx-private/shield-x-storage');"
+    working_dir: /var/www/html
+    volumes:
+      - wordpress_data:/var/www/html
+      - recovery_vault:/var/www/shieldx-recovery
+      - private_storage:/var/www/shieldx-private
+      - ./src/plugin:/var/www/html/wp-content/plugins/xerotact-shield-x-security
+      - ./src/mu-plugin:/var/www/html/wp-content/mu-plugins:ro
+      - ./tests/fixtures:/var/www/html/wp-content/shield-x-fixtures:ro
+
+  composer:
+    image: composer:2
+    profiles: ["tools"]
+    entrypoint: ["composer"]
+    working_dir: /app
+    volumes:
+      - .:/app
+
+volumes:
+  db_data:
+  recovery_vault:
+  private_storage:
+  wordpress_data:
+  caddy_config:

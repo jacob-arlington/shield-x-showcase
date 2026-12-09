@@ -1,0 +1,46 @@
+{
+    "schema":  1,
+    "generated_at":  "2026-12-09T04:18:04.4067746Z",
+    "products":  {
+                     "shield-x":  {
+                                      "version":  "2.0.240",
+                                      "fingerprint":  "95f617a56f60484a19842aa6851501ec491d56fc816d15c4dbcc5be44236a433"
+                                  },
+                     "shieldx-ai":  {
+                                        "version":  "1.0.65",
+                                        "fingerprint":  "61581ae7024e0416ffc525fedf6c281f0e0ea996be23dec339e109a020734e67"
+                                    },
+                     "shieldx-cloudflare":  {
+                                                "version":  "1.0.62",
+                                                "fingerprint":  "4b2e83b04c206a1e7c045873c2013385d1cd2da0731a55771fa3f8e6429c4f41"
+                                            },
+                     "shieldx-notifications":  {
+                                                   "version":  "2.0.80",
+                                                   "fingerprint":  "48c8d325c76f0489948c541a72f5ddc1e2494ea0dde5dd35665631769c6a7a0e"
+                                               },
+                     "shieldx-pulse":  {
+                                           "version":  "2.0.82",
+                                           "fingerprint":  "8d64483cfa24168ecd05ebe57d9cd9d582ccf191854bb4200a1a7b652ecf0c10"
+                                       },
+                     "shieldx-recovery":  {
+                                              "version":  "2.0.101",
+                                              "fingerprint":  "a6af1b90675477d4eabc3f2e2b6dc7c08027edfe67546ecffecd90360be6a4d6"
+                                          },
+                     "shieldx-scheduler":  {
+                                               "version":  "2.0.83",
+                                               "fingerprint":  "412763b667113d12071623e9df3608a4bc55817e4a52feddb13994857173b063"
+                                           },
+                     "shieldx-threat-intelligence":  {
+                                                         "version":  "1.0.12",
+                                                         "fingerprint":  "7d718f1d648f9deea1c9f0050f9565dafb4e0cd0fabfad1f50ab66193cb1c226"
+                                                     },
+                     "shieldx-updates":  {
+                                             "version":  "2.0.82",
+                                             "fingerprint":  "f5b6c0f84e70f6fe1669623b41f3fcc5ac06e3e5cc2d2a58a6b419264831ba5d"
+                                         }
+                 },
+    "update_server":  {
+                          "build":  "20261209.1",
+                          "fingerprint":  "7051291b308d10b35a948bb07e0934e08cf767008570bcb1b04baff6fa35b809"
+                      }
+}

@@ -1,0 +1,25 @@
+{
+    "schema": "shieldx.virtual-patch-repository.v1",
+    "repository_id": "plugin:elementor",
+    "component": {
+        "type": "plugin",
+        "slug": "elementor"
+    },
+    "type": "full",
+    "sequence": 9,
+    "base_sequence": 0,
+    "version": "2026.12.03.1",
+    "issued_at": "2026-12-03T00:51:20+00:00",
+    "expires_at": "2026-12-10T00:51:20+00:00",
+    "key_id": "xerotact-ti-2026-01",
+    "definitions": [],
+    "revocations": [
+        {
+            "id": "SX-VP-FF2AFD2FF311A0BC",
+            "revision": 1,
+            "reason": "Withdrawn because the matcher could block legitimate script-bearing Elementor editor content.",
+            "original_test_report": "8a4f27d2c467a30d786b015a9fa40acabb531f01704e95f2c3d81c6c5fff32b7"
+        }
+    ],
+    "signature": "CsB+T0PLgPLmn7IbMPGqQCiDupFrNFyCq8uLCEPVIv8/HNG7O1brIlLUcBc234dHoIx0kcaMFnExldUhcK8ZS00JLxg3MAajWGj6EgW5iDj02Tfwl1UOS2iPwLYUat8kkA5ZYVWF2AhTdH4gyquRGxlAcyde4/toI6naEBglac7oAYr0tZMFK2Lqp0bYcjmYY8YOR9oDC3bUxhpkeNBeU/14EMJGCOvSQfm7mT2lQfit8SPRByzMi+qcKCgB6a92RNO8bwWNQNSCo+NNq4uxea97Glb+soJ10N/mjlTomwJn801+IV/itXtx/EcdD6iZxmXHtx0U+VsAYnRlf07Ofcmy91t1y0nG7ft7ZsLUfavBIwUYDXTA31apmMCXFx1g98Q0znfOoRsbR4XFvPym/9hkxd2m/coqdwTHIOBc7btx6Vor+HzXLGZR5zGfJxyXXUBMyVTwIGcM8TFpGBdp/ZZkQQapdcSuqD/6nvvp/aY/bVpgAzdmB6IGf0YS36md"
+}

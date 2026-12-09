@@ -1,0 +1,98 @@
+{
+    "scope": "Codex review of expiry-only renewal of previously approved unchanged matchers; no changes to routes, patterns, component selectors, or other definition fields.",
+    "reviewed_at": "2026-11-21T07:22:31+00:00",
+    "source": "scripts/threat-intelligence/curation/2026-10-memory-release/candidates.json",
+    "review_note": "CVE Program records reviewed for affected component/version and described attack surface; legitimate current releases should be updated. The regexes are bounded previously approved mitigations and do not replace patching.",
+    "renewals": [
+        {
+            "id": "SX-VP-3CE99B9DB02115F6",
+            "cve": "CVE-2023-6449",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2023/6xxx/CVE-2023-6449.json",
+            "previous_hash": "6f08cce7fbc3bf4f3d91c033e0cdf03c38d2881ec64c66a8e8ac7ae85d6e4a5f",
+            "new_hash": "1194114113640cb6e191700133aa6d1d756aab6fdc787e261d56043db5fbae0c",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-CB6D70CE1F1706D8",
+            "cve": "CVE-2026-3375",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/3xxx/CVE-2026-3375.json",
+            "previous_hash": "9484bcba37d361092c2fa98acd8ddd215c919b6d22be9e6595cc23d961b2c9cf",
+            "new_hash": "700480ba38c996825773696342110d746bb548ff0406f42a9b70c12d0674f4c6",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-4C59454674131FB6",
+            "cve": "CVE-2022-50958",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2022/50xxx/CVE-2022-50958.json",
+            "previous_hash": "d064c09a34ad550c5ca5f6af5e1930e379d31c133edb849aabc8385337487968",
+            "new_hash": "d9fcc0522e92ccdc0926d5c2e3321ec6e6071f7ebffd025a7ccc1420e5e3cf3b",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-BC3DB305A6B970BD",
+            "cve": "CVE-2026-8832",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/8xxx/CVE-2026-8832.json",
+            "previous_hash": "568d6cb7c3fa5eacfe8d010ab6c360668a7ca03984624fd2ab8ddb454605e10e",
+            "new_hash": "af59d79a7fc062df951b62e1871062be4b0de18324c07bb29df4d75d49439380",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-27B6FFF4087740F1",
+            "cve": "CVE-2026-18109",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/18xxx/CVE-2026-18109.json",
+            "previous_hash": "0ccede49eb352b81372ebdadbfe65185de7c508d29524730198c57f995411016",
+            "new_hash": "74defc338e34e66d0514e04c513272a6b7887f721a79bdf9dcb2ba37de29a6d0",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-D504356649D71FB1",
+            "cve": "CVE-2026-18146",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/18xxx/CVE-2026-18146.json",
+            "previous_hash": "5b8cb435a2574235e4a8ad73ca5522d697b51ca6cf49c1310e890b2805d94413",
+            "new_hash": "b3b1bf642e6cba5f5871a48149724f01d5b51de7bd42cc310c7ea99da9f7c0b5",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-6A65663C058F6AFE",
+            "cve": "CVE-2026-61982",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/61xxx/CVE-2026-61982.json",
+            "previous_hash": "5d2ab59f941dfbab20da0233ae371971d776c1fdb069ef4304beb0e3016c0142",
+            "new_hash": "d2edee27c79c012d22e8b1fbab3a7e987c94fac4ab4e7955fa34261b062e7552",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-240F01AC56B6AD16",
+            "cve": "CVE-2026-5231",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/5xxx/CVE-2026-5231.json",
+            "previous_hash": "8000e1b9dc5ab22e8b29c959c70c959489fbd114509098e18d40cae242751e0a",
+            "new_hash": "104390dad5b6fb3036524efa683525e928f12dd6ac58540b841185309cdd3fd2",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        },
+        {
+            "id": "SX-VP-FC279D1118429984",
+            "cve": "CVE-2026-9282",
+            "advisory": "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/9xxx/CVE-2026-9282.json",
+            "previous_hash": "b2de9d436b2ca923b744ef9504c0c9bcae25c183ea82f8d90675426bba89e948",
+            "new_hash": "3f3c7b975ad59d42ffeee6a76f9e51e1413e0a670c46d7a939df0256be916972",
+            "previous_expiry": "2026-11-18T00:00:00+00:00",
+            "new_expiry": "2026-12-21T00:00:00+00:00",
+            "matcher_unchanged": true
+        }
+    ]
+}
