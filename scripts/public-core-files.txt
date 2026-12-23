@@ -206,6 +206,7 @@ includes/Scanner/DatabaseScanner.php
 includes/Scanner/LocalScanner.php
 includes/Scanner/PluginFileVerifier.php
 includes/Scanner/ProgressiveDatabaseScanner.php
+includes/Scanner/ScanFile.php
 includes/Scanner/ScannerRemediation.php
 includes/Scanner/ScanRepository.php
 includes/Scanner/ScanRuleEngine.php
@@ -214,6 +215,7 @@ includes/Scanner/ScheduledScanSettings.php
 includes/Scanner/ScopedScannerMetadata.php
 includes/Scanner/TargetedCronEvents.php
 includes/Scanner/TargetedDatabaseRepair.php
+includes/Scanner/TemporaryScanFailure.php
 includes/Scanner/VulnerabilityScanner.php
 includes/Security/AuditLogger.php
 includes/Security/ClientIpResolver.php

@@ -862,6 +862,119 @@ final class ScannerRemediationTest extends TestCase
         }
     }
 
+    /** @return array{0:string,1:ScannerFindingsRepository,2:ScannerRemediation} */
+    private function findingsSite(): array
+    {
+        $base = sys_get_temp_dir() . '/shieldx-findings-' . bin2hex(random_bytes(4));
+        mkdir($base . '/site/wp-content/uploads', 0777, true);
+        mkdir($base . '/site/wp-content/plugins/example', 0777, true);
+        $repository = new ScannerFindingsRepository();
+
+        return [$base, $repository, new ScannerRemediation($repository, new FileStorage($base . '/storage'), $base . '/site')];
+    }
+
+    public function testIssue1306RecheckFindsTheSameMalwareAsTheScan(): void
+    {
+        [$base, $repository, $remediation] = $this->findingsSite();
+        $shell = '<?php @eval(base64_decode($_POST["x"])); system($_GET["c"]);';
+        try {
+            foreach (['a.php7', 'pic.ico', 'n.txt', 'ctl.php'] as $name) {
+                $path = 'wp-content/uploads/' . $name;
+                file_put_contents($base . '/site/' . $path, $shell);
+                $result = $remediation->recheckFile($path);
+                self::assertSame('remaining', $result['status'], $name);
+                self::assertContains('SX-SCAN-MALWARE-002', array_column($result['issues'], 'rule_id'), $name);
+                self::assertNotEmpty($repository->open($path), $name);
+            }
+            file_put_contents($base . '/site/wp-content/uploads/clean.txt', 'Opening hours');
+            self::assertSame('clean', $remediation->recheckFile('wp-content/uploads/clean.txt')['status']);
+        } finally {
+            $this->removePath($base);
+        }
+    }
+
+    public function testIssue1312RecheckDoesNotAcceptAChangeThatNobodyTrusted(): void
+    {
+        [$base, $repository, $remediation] = $this->findingsSite();
+        $path = 'wp-content/plugins/example/ok.php';
+        $known = hash('sha256', '<?php echo 1;');
+        try {
+            file_put_contents($base . '/site/' . $path, '<?php echo 1; include "/tmp/x.dat";');
+            $repository->files[$path] = ['file_hash' => $known, 'file_size' => 13];
+            foreach ([1, 2] as $attempt) {
+                $result = $remediation->recheckFile($path);
+                self::assertSame('remaining', $result['status']);
+                self::assertContains('SX-SCAN-INTEGRITY-001', array_column($result['issues'], 'rule_id'));
+                self::assertSame($known, $repository->files[$path]['file_hash']);
+                self::assertCount(1, $repository->open($path));
+            }
+
+            self::assertTrue($remediation->trustCurrentFile($path, 3)['ok']);
+            self::assertSame(hash_file('sha256', $base . '/site/' . $path), $repository->files[$path]['file_hash']);
+            self::assertSame([], $repository->open($path));
+            self::assertSame('clean', $remediation->recheckFile($path)['status'], 'An unchanged trusted file must stay clean.');
+        } finally {
+            $this->removePath($base);
+        }
+    }
+
+    public function testIssue1311RecheckClosesFindingsOnlyWhenTheFileIsCertainlyGone(): void
+    {
+        [$base, $repository, $remediation] = $this->findingsSite();
+        $gone = 'wp-content/plugins/example/gone.php';
+        $upload = 'wp-content/uploads/2026/shell.php';
+        $repository->issues = [
+            'sx-1' => ['threat_id' => 'sx-1', 'rule_id' => 'SX-SCAN-MALWARE-001', 'status' => 'active', 'affected_path' => $gone],
+            'sx-2' => ['threat_id' => 'sx-2', 'rule_id' => 'SX-SCAN-MALWARE-002', 'status' => 'quarantined', 'affected_path' => $gone],
+            'sx-3' => ['threat_id' => 'sx-3', 'rule_id' => 'SX-SCAN-MALWARE-001', 'status' => 'active', 'affected_path' => $upload],
+        ];
+        try {
+            file_put_contents($base . '/site/wp-content/plugins/example/other.php', '<?php');
+            self::assertSame('missing', $remediation->recheckFile($gone)['status']);
+            self::assertSame('resolved', $repository->issues['sx-1']['status']);
+            self::assertSame('quarantined', $repository->issues['sx-2']['status']);
+
+            // An empty uploads folder is what an unmounted drive looks like.
+            $result = $remediation->recheckFile($upload);
+            self::assertFalse($result['ok']);
+            self::assertSame('unavailable', $result['status']);
+            self::assertSame('active', $repository->issues['sx-3']['status']);
+
+            file_put_contents($base . '/site/wp-content/uploads/photo.jpg', 'x');
+            self::assertSame('missing', $remediation->recheckFile($upload)['status']);
+            self::assertSame('resolved', $repository->issues['sx-3']['status']);
+        } finally {
+            $this->removePath($base);
+        }
+    }
+
+    public function testIssue1313OddFileNamesCanBeRecheckedQuarantinedAndRestored(): void
+    {
+        $shell = '<?php @eval(base64_decode($_POST["x"])); system($_GET["c"]);';
+        foreach (["caf\xe9.php" => 'caf{xE9}.php', "nl\nx.php" => 'nl{x0A}x.php', 'plain.php' => 'plain.php'] as $name => $stored) {
+            [$base, $repository, $remediation] = $this->findingsSite();
+            $file = $base . '/site/wp-content/uploads/' . $name;
+            $path = 'wp-content/uploads/' . $stored;
+            try {
+                file_put_contents($file, $shell);
+                self::assertTrue($remediation->hasExistingFile($path), $stored);
+                self::assertSame('remaining', $remediation->recheckFile($path)['status'], $stored);
+                $ids = array_keys($repository->open($path));
+                self::assertGreaterThan(1, count($ids));
+
+                self::assertTrue($remediation->quarantine($ids[0], 4)['ok'], $stored);
+                self::assertFileDoesNotExist($file);
+                self::assertSame([], $repository->open($path), 'Every finding of a quarantined file must close with it.');
+
+                self::assertTrue($remediation->restore($ids[1], 4)['ok'], 'Any finding of the file must be able to restore it.');
+                self::assertSame($shell, file_get_contents($file));
+                self::assertSame('active', $repository->issues[$ids[1]]['status']);
+            } finally {
+                $this->removePath($base);
+            }
+        }
+    }
+
     private function removePath(string $path): void
     {
         if (!file_exists($path)) {
@@ -982,5 +1095,86 @@ final class ScannerRemediationFakeRepository extends ScanRepository
         $this->removed[] = [$type === 'rule' ? 'rule' : 'path', $value, $userId];
 
         return true;
+    }
+}
+
+/** Keeps findings and baselines by their state, like the database does. */
+final class ScannerFindingsRepository extends ScanRepository
+{
+    /** @var array<string,array<string,mixed>> */
+    public $issues = [];
+
+    /** @var array<string,array<string,mixed>> */
+    public $files = [];
+
+    /** @return array<string,array<string,mixed>> */
+    public function open(string $path): array
+    {
+        return array_filter($this->issues, static function (array $issue) use ($path): bool {
+            return $issue['affected_path'] === $path && $issue['status'] === 'active';
+        });
+    }
+
+    public function issueByThreatId(string $threatId): ?array
+    {
+        return $this->issues[$threatId] ?? null;
+    }
+
+    public function issuesForPath(string $path, int $limit = 10): array
+    {
+        return array_values($this->open($path));
+    }
+
+    public function activeIssueCountForPath(string $path): int
+    {
+        return count($this->open($path));
+    }
+
+    public function upsertIssue(array $issue): void
+    {
+        $this->issues[$issue['threat_id']] = ['status' => 'active'] + $issue;
+    }
+
+    public function markIssueStatus(string $threatId, string $status, int $userId = 0): bool
+    {
+        $this->issues[$threatId]['status'] = $status;
+
+        return true;
+    }
+
+    public function markScannerIssuesForPath(string $path, string $status, int $userId = 0): bool
+    {
+        foreach (array_keys($this->open($path)) as $id) {
+            $this->issues[$id]['status'] = $status;
+        }
+
+        return true;
+    }
+
+    public function quarantineOtherFileIssues(string $path, string $threatId, int $userId = 0): array
+    {
+        $ids = array_values(array_diff(array_keys($this->open($path)), [$threatId]));
+        $this->markScannerIssuesForPath($path, 'quarantined');
+
+        return $ids;
+    }
+
+    public function fileRecord(string $path): ?array
+    {
+        return $this->files[$path] ?? null;
+    }
+
+    public function recordFileBaseline(array $file): void
+    {
+        $this->files[$file['path']] = ['file_hash' => $file['hash'], 'file_size' => $file['size'] ?? 0];
+    }
+
+    public function resolveScannerIssuesForInspectedPaths(array $activeThreatIds, array $inspectedPaths): void
+    {
+        foreach ($this->issues as $id => $issue) {
+            if ($issue['status'] === 'active' && in_array($issue['affected_path'], $inspectedPaths, true) && !in_array($id, $activeThreatIds, true)) {
+                $this->issues[$id]['status'] = 'resolved';
+            }
+        }
     }
 }

@@ -6,6 +6,11 @@ if (!defined('WP_UNINSTALL_PLUGIN')) {
     exit;
 }
 
+// WordPress defines this constant again for the next plugin of the same request. Keep that warning out of the redirect.
+if (ob_get_level() === 0) {
+    ob_start();
+}
+
 if (!defined('SHIELDX_PLUGIN_DIR')) {
     define('SHIELDX_PLUGIN_DIR', __DIR__ . '/');
 }
@@ -21,6 +26,19 @@ if (!defined('SHIELDX_CONTENT_DIR')) {
 }
 
 unset($shieldxPluginsDir, $shieldxContentDir);
+
+// WordPress deletes only inactive plugins, so shield-x.php did not run. Without the version every add-on is refused.
+if (!defined('SHIELDX_VERSION')) {
+    define('SHIELDX_VERSION', (string) get_file_data(__DIR__ . '/shield-x.php', ['Version' => 'Version'])['Version']);
+}
+
+// The same is true for the extensions plugin, which holds the code that removes the Recovery layers.
+if (!defined('SHIELDX_EXTENSIONS_DIR') && is_dir(SHIELDX_PLUGINS_DIR . 'xerotact-shield-x-extensions/addons')) {
+    define('SHIELDX_EXTENSIONS_DIR', SHIELDX_PLUGINS_DIR . 'xerotact-shield-x-extensions/');
+    if (!defined('SHIELDX_EXTENSIONS_PACKAGE_SIGNATURES_REQUIRED')) {
+        define('SHIELDX_EXTENSIONS_PACKAGE_SIGNATURES_REQUIRED', true);
+    }
+}
 
 require_once SHIELDX_PLUGIN_DIR . 'includes/Autoloader.php';
 

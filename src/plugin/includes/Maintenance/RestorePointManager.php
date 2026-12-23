@@ -258,6 +258,7 @@ final class RestorePointManager
         if (!in_array($eventPolicy, ['retain', 'legacy'], true)) {
             throw new \InvalidArgumentException('The setup visitor-event policy is invalid.');
         }
+        $this->storage->ensure();
         \ShieldX\Support\PrivateStoragePath::assertOutsideServedRoot($this->storage->baseDir());
         return $this->createScopedRestorePoint($mode, $userId, $beforeComponents, $eventPolicy);
     }
@@ -310,6 +311,7 @@ final class RestorePointManager
             || !is_array($rateScope['fields'] ?? null) || $rateScope['fields'] === [])) {
             throw new \RuntimeException('A valid rate-limit backup scope is required.');
         }
+        $this->storage->ensure();
         \ShieldX\Support\PrivateStoragePath::assertOutsideServedRoot($this->storage->baseDir());
 
         if ($reservedId !== '' && (!ScopedFileStream::supports($mode)
@@ -6088,6 +6090,14 @@ final class RestorePointManager
         }
         unset($state['kind'], $state['job_checksum']);
         return $state;
+    }
+
+    /** A job file remains until its restore point is complete. */
+    public function hasUnfinishedCreate(string $restoreId): bool
+    {
+        $path = $this->restoreJobPath($restoreId);
+
+        return $path !== '' && is_file($path);
     }
 
     public function clearScheduledCheckpoint(): bool

@@ -256,7 +256,8 @@ final class ScheduledScanRunner
             $result = $this->runScanForType($type, $currentId, $expectedScanId !== '');
             $result['scan_type'] = $type;
             $busy = !empty($result['busy']);
-            if ($busy || (string) ($result['status'] ?? '') === 'running') {
+            // A temporary fault keeps its checkpoint. Retry it soon instead of waiting for the next scheduled run.
+            if ($busy || !empty($result['retry_pending']) || (string) ($result['status'] ?? '') === 'running') {
                 $scanId = (string) ($result['scan_id'] ?? '');
                 $manual = $force || ($scanId === $currentId && !empty($state['forced']));
                 // Keep the retry marker until the next batch consumes this cursor. A lock
@@ -500,6 +501,17 @@ final class ScheduledScanRunner
         if ($status === 'running') {
             $result['scheduled_progressive'] = true;
             $result['reason'] = 'scheduled_scan_continuing';
+
+            return $result;
+        }
+
+        if ($status === 'paused' && !empty($result['recovery_required'])) {
+            // This job can never continue. Keep its files for review and let the next run start a new scan.
+            $this->deleteProgressState($type);
+            $result['status'] = 'failed';
+            $result['reason'] = 'scan_blocked';
+            $result['error'] = trim((string) ($result['error'] ?? '')) ?: 'Scheduled scan job is blocked.';
+            $result['issues_found'] = (int) ($result['issues_found'] ?? 0);
 
             return $result;
         }

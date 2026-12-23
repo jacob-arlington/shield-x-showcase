@@ -1279,6 +1279,7 @@ final class RemoteSettingsSave
     private static function jobs(): ResumableJobStore
     {
         $storage = FileStorage::fromWordPress();
+        $storage->ensure();
         PrivateStoragePath::assertOutsideServedRoot($storage->baseDir());
         return new ResumableJobStore($storage);
     }

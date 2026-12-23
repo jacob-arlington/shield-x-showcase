@@ -85,7 +85,7 @@ final class GoogleDriveClient
             || !is_string($decoded['device_code'] ?? null) || trim($decoded['device_code']) === ''
             || !is_string($decoded['user_code'] ?? null) || !GoogleDriveSettings::validUserCode($decoded['user_code'])
             || !is_string($url) || !filter_var($url, FILTER_VALIDATE_URL) || strpos($url, 'https://') !== 0) {
-            return $this->googleError($decoded, 'Google did not start device authorization.');
+            return $this->googleError($decoded, 'Google did not start device authorization.', $response);
         }
 
         return [
@@ -133,7 +133,7 @@ final class GoogleDriveClient
                 ];
             }
 
-            return $this->googleError($decoded, 'Google authorization failed.');
+            return $this->googleError($decoded, 'Google authorization failed.', $response);
         }
 
         if (!is_string($decoded['refresh_token'] ?? null) || trim($decoded['refresh_token']) === '') {
@@ -169,7 +169,7 @@ final class GoogleDriveClient
 
         $decoded = $this->decodeResponse($response);
         if (!$this->isHttpOk($response['code'] ?? 0)) {
-            return $this->googleError($decoded, 'Google Drive token revocation failed.');
+            return $this->googleError($decoded, 'Google Drive token revocation failed.', $response);
         }
 
         return [
@@ -193,7 +193,7 @@ final class GoogleDriveClient
         if (!$this->isHttpOk($response['code'] ?? 0)
             || !is_string($decoded['user']['emailAddress'] ?? null)
             || !filter_var($decoded['user']['emailAddress'], FILTER_VALIDATE_EMAIL)) {
-            return $this->googleError($decoded, 'Google Drive connection test failed.');
+            return $this->googleError($decoded, 'Google Drive connection test failed.', $response);
         }
 
         $user = isset($decoded['user']) && is_array($decoded['user']) ? $decoded['user'] : [];
@@ -341,7 +341,7 @@ final class GoogleDriveClient
         );
 
         if (!in_array((int) ($session['code'] ?? 0), [200, 201], true)) {
-            return $this->googleError($this->decodeResponse($session), 'Google Drive upload session failed.');
+            return $this->googleError($this->decodeResponse($session), 'Google Drive upload session failed.', $session);
         }
 
         $uploadUrl = $this->headerValue($session['headers'] ?? [], 'location');
@@ -407,7 +407,7 @@ final class GoogleDriveClient
                         break;
                     }
 
-                    return $this->googleError($this->decodeResponse($response), 'Google Drive upload failed.');
+                    return $this->googleError($this->decodeResponse($response), 'Google Drive upload failed.', $response);
                 }
             }
         } finally {
@@ -632,7 +632,7 @@ final class GoogleDriveClient
                 $expectedBytes
             );
             if (($response['code'] ?? 0) !== 200) {
-                return $this->googleError($this->decodeResponse($response), 'Google Drive download failed.');
+                return $this->googleError($this->decodeResponse($response), 'Google Drive download failed.', $response);
             }
 
             $length = $this->headerValue($response['headers'] ?? [], 'content-length');
@@ -766,7 +766,7 @@ final class GoogleDriveClient
         );
         $decoded = $this->decodeResponse($response);
         if (!$this->isHttpOk($response['code'] ?? 0)) {
-            $failure = $this->googleError($decoded, 'Google Drive file is not available.');
+            $failure = $this->googleError($decoded, 'Google Drive file is not available.', $response);
             $code = (int) ($response['code'] ?? 0);
             if ($this->confirmedMissing($code, $decoded)) {
                 $failure['status'] = 'missing';
@@ -820,7 +820,7 @@ final class GoogleDriveClient
             ];
         }
 
-        return $this->googleError($this->decodeResponse($response), 'Google Drive file cleanup failed.');
+        return $this->googleError($this->decodeResponse($response), 'Google Drive file cleanup failed.', $response);
     }
 
     /** @param array<string,mixed> $decoded */
@@ -863,7 +863,7 @@ final class GoogleDriveClient
         $seconds = is_int($lifetime) || is_string($lifetime) ? filter_var($lifetime, FILTER_VALIDATE_INT) : false;
         if (!$this->isHttpOk($response['code'] ?? 0) || $seconds === false || $seconds <= 0
             || !is_string($decoded['access_token'] ?? null) || trim($decoded['access_token']) === '') {
-            return $this->googleError($decoded, 'Google Drive token refresh failed.');
+            return $this->googleError($decoded, 'Google Drive token refresh failed.', $response);
         }
 
         $accessToken = trim($decoded['access_token']);
@@ -929,7 +929,7 @@ final class GoogleDriveClient
         $response = $this->authorizedRequest('GET', $url, $accessToken);
         $decoded = $this->decodeResponse($response);
         if (!$this->isHttpOk($response['code'] ?? 0) || !is_array($decoded['files'] ?? null)) {
-            return $this->googleError($decoded, 'Google Drive folder lookup failed.');
+            return $this->googleError($decoded, 'Google Drive folder lookup failed.', $response);
         }
 
         $files = $decoded['files'];
@@ -977,7 +977,7 @@ final class GoogleDriveClient
             return $this->ensureFolderWithToken($name, $parentId, $accessToken, true);
         }
         if ((array_key_exists('name', $created) && $created['name'] !== $name) || !$this->isHttpOk($create['code'] ?? 0) || empty($created['id']) || !is_string($created['id']) || $this->cleanId($created['id']) !== $created['id']) {
-            return $this->googleError($created, 'Google Drive folder creation failed.');
+            return $this->googleError($created, 'Google Drive folder creation failed.', $create);
         }
 
         return [
@@ -1037,7 +1037,7 @@ final class GoogleDriveClient
                 'code' => 0,
                 'body' => '',
                 'headers' => [],
-                'error' => method_exists($response, 'get_error_message') ? (string) $response->get_error_message() : 'HTTP request failed.',
+                'error' => $this->connectionError($response, $url),
             ];
         }
 
@@ -1214,9 +1214,36 @@ final class GoogleDriveClient
      * @param array<string,mixed> $decoded
      * @return array{ok:false,message:string,status:string}
      */
-    private function googleError(array $decoded, string $fallback): array
+    /** @param object $error */
+    private function connectionError($error, string $url): string
+    {
+        if (function_exists('_wp_http_get_object') && _wp_http_get_object()->block_request($url)) {
+            /* translators: 1: WordPress setting name, 2: WordPress setting name, 3: list of host names. */
+            return sprintf(__('%1$s in wp-config.php blocks this request. Add these hosts to %2$s: %3$s', 'xerotact-shield-x-security'),
+                'WP_HTTP_BLOCK_EXTERNAL', 'WP_ACCESSIBLE_HOSTS', 'oauth2.googleapis.com, www.googleapis.com');
+        }
+
+        if (function_exists('wp_http_validate_url') && !wp_http_validate_url($url)) {
+            // WordPress looks up the host first, and reports a failed lookup as an invalid address.
+            /* translators: %s: host name. */
+            return sprintf(__('the server could not find a public address for %s. Check its DNS settings.', 'xerotact-shield-x-security'), (string) wp_parse_url($url, PHP_URL_HOST));
+        }
+
+        return method_exists($error, 'get_error_message') ? (string) $error->get_error_message() : 'HTTP request failed.';
+    }
+
+    /** @param array<string,mixed> $decoded @param array<string,mixed> $response @return array<string,mixed> */
+    private function googleError(array $decoded, string $fallback, array $response = []): array
     {
         $message = '';
+        if ((int) ($response['code'] ?? 0) === 0 && is_string($response['error'] ?? null)
+            && !in_array($response['error'], ['', BoundedHttp::LIMIT_ERROR], true)) {
+            // Google never answered, so its account and settings are not the cause. An upload address holds a session key.
+            $reason = (string) preg_replace('~https?://\S+~i', 'Google', sanitize_text_field($response['error']));
+
+            /* translators: 1: action that failed, 2: connection error from WordPress. */
+            return $this->error(sprintf(__('%1$s This site could not connect to Google: %2$s', 'xerotact-shield-x-security'), $fallback, substr($reason, 0, 500)));
+        }
         if (isset($decoded['error_description']) && is_scalar($decoded['error_description'])) {
             $message = (string) $decoded['error_description'];
         } elseif (isset($decoded['error']['message']) && is_scalar($decoded['error']['message'])) {

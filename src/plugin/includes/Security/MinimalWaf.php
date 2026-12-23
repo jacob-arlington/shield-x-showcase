@@ -29,6 +29,15 @@ final class MinimalWaf
     // A table name, but not a word that shows the text is an ordinary sentence.
     private const SQL_TABLE = '(?!(?:is|was|are|were|has|had|have|been|be|and|or|it|its|them|all|my|the|your|our|this|that|now|then|to|not)\b)[\w$.@\x60"\[\]()\\\\\x80-\xff]{1,128}';
     private const SQL_DELETE = 'delete\b' . self::SQL_GAP . '(?:(?:low_priority|quick|ignore|top' . self::SQL_GAP . '\([^()]{1,40}\))' . self::SQL_GAP . ')*+';
+    // Event attributes of HTML, SVG, and older browsers. A field with one of these names is still inspected.
+    private const EVENT_NAMES = '(?:(?:after|animation|before|cell|content|context|data|device|drag|error|focus|fullscreen|gamepad|gesture|key|layout|load|media|message|mouse|move|moz|ms|page(?:hide|reveal|show|swap)|play|pointer|property|row|scroll|seek|select|touch|transition|webkit)[a-z]*'
+        . '|abort|activate|appinstalled|auxclick|begin|blur|bounce|cancel|canplay(?:through)?|change|click|close|command|connect|controlselect|copy|cuechange|cut|dblclick|deactivate|disconnect|drop|durationchange|emptied|encrypted|end|ended|enter[a-z]*|fetch|filterchange|finish'
+        . '|formdata|freeze|gotpointercapture|hashchange|help|input|install|interest|invalid|languagechange|leave[a-z]*|lose(?:capture|interest)|lostpointercapture|offline|online|open|orientationchange|outofsync|paste|pause|popstate|progress|push|ratechange|readystatechange|redo|rejectionhandled'
+        . '|repeat|reset|resize|resume|reverse|search|securitypolicyviolation|show|slotchange|stalled|start|stop|storage|submit|suspend|syncrestored|time(?:error|update)|toggle|trackchange|undo|unhandledrejection|unload|urlflip|visibilitychange|volumechange|waiting(?:forkey)?|wheel|zoom)';
+    // "?onsale=1" and "&onsale=1" are field names. Text there cannot start an attribute, except when a page prints the
+    // name itself, so known event names, values with a script call and very long values still count.
+    private const EVENT_ATTRIBUTE = '~[?&][\w.-]*(?<!\w)on(?!' . self::EVENT_NAMES . '\s*=)[a-z]{3,40}\s*=(?=[^&\s]{0,256}+(?:[&\s]|\z))(?![^&\s]{0,256}(?:[\w$\]]\(|\x60))(*SKIP)(*FAIL)'
+        . '|\bon(?!line\s*=\s*(?:true|false|0|1)\b)[a-z]{3,40}\s*=~i';
     private const SQL_TABLE_REFERENCE = self::SQL_TABLE . '(?:(?=[\s\xA0\xC2+/\\\\\#-])' . self::SQL_GAP . '(?:as\b' . self::SQL_GAP . ')?' . self::SQL_TABLE . ')?';
 
     /**
@@ -222,6 +231,10 @@ final class MinimalWaf
                                     'message' => $result['error'],
                                 ];
                             }
+                        }
+
+                        if ($result['matched'] && $ruleId === 'SX-WAF-CRS-003A' && self::onlyPlainFieldNames($request, $field, $this->maxBodyBytes, $deadline, $cpuStartedAt)) {
+                            continue 3;
                         }
 
                         if ($result['matched']) {
@@ -455,6 +468,50 @@ final class MinimalWaf
     }
 
     /**
+     * Shop filters and forms use field names such as "onsale". Look again with every field name marked by "&".
+     * The mark takes space, so allow twice the length and never cut text that the first look could see.
+     * When the time for this request is used up, the first result stands.
+     *
+     * @param array<string,mixed> $request
+     */
+    private static function onlyPlainFieldNames(array $request, string $field, int $limit, float $deadline, ?float $cpuStartedAt): bool
+    {
+        if ($field === 'query_string') {
+            $request['query_string'] = '&' . (string) ($request['query_string'] ?? '');
+        } elseif ($field === 'body') {
+            if (isset($request['body_marked_fields'])) {
+                $request['body'] = $request['body_marked_fields'];
+            } elseif (empty(array_intersect(['parsed_form', 'upload_metadata'], (array) ($request['body_sources'] ?? [])))
+                && stripos((string) ($request['content_type'] ?? ''), 'application/x-www-form-urlencoded') !== false) {
+                $request['body'] = '&' . (string) ($request['body'] ?? '');
+            }
+        } elseif ($field === 'headers' && is_array($request['headers'] ?? null)) {
+            $lines = [];
+            foreach ($request['headers'] as $name => $value) {
+                if (is_scalar($value)) {
+                    $value = self::truncate((string) $value, self::MAX_HEADER_VALUE_BYTES);
+                    $name = strtolower((string) $name);
+                    $lines[] = $name . ': ' . ($name === 'cookie' ? '&' . str_replace('; ', ';&', $value) : $value);
+                }
+            }
+            $request['headers'] = implode(' ', $lines);
+        }
+
+        [$surfaces, $bodies] = self::buildInspectionSurfaces($request, 2 * $limit + 2, [$field]);
+        foreach ($field === 'body' ? $bodies : [$surfaces[$field] ?? ''] as $value) {
+            if (self::evaluationBudgetReason($deadline, 0, self::elapsedClock(), $cpuStartedAt) !== '') {
+                return false;
+            }
+            $result = self::safePregMatch(self::patternWithPcreLimits(self::EVENT_ATTRIBUTE), $value);
+            if ($result['matched'] || $result['error'] !== '') {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * @return array{matched:bool,error:string}
      */
     private static function safePregMatch(string $pattern, string $value): array
@@ -667,6 +724,21 @@ final class MinimalWaf
             'body_is_inspection_text' => !empty($body['sources']),
             'content_type' => $contentType,
         ];
+
+        $posted = in_array('parsed_form', $request['body_sources'], true) && preg_match('~\bon[a-z]{3,24}\s*=~i', $request['body']) === 1
+            ? self::postedFieldsFromGlobals()
+            : [];
+        if ($posted !== []) {
+            // Only the parsed form shows which lines start with a field name. A value can contain line breaks too.
+            $limit = $settings->maxBodyInspectionBytes();
+            $marked = '';
+            self::appendParsedFields($marked, $posted, 2 * $limit + 2, '', '&');
+            if (in_array('upload_metadata', $request['body_sources'], true)) {
+                // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Upload names become bounded inspection text only.
+                $marked .= "\n" . self::filesMetadataToString($_FILES, $limit);
+            }
+            $request['body_marked_fields'] = $marked;
+        }
 
         return $request;
     }
@@ -1923,7 +1995,7 @@ final class MinimalWaf
     /**
      * @param array<string|int,mixed> $fields
      */
-    private static function appendParsedFields(string &$body, array $fields, int $limit, string $prefix = ''): void
+    private static function appendParsedFields(string &$body, array $fields, int $limit, string $prefix = '', string $mark = ''): void
     {
         foreach ($fields as $key => $value) {
             if (strlen($body) >= $limit) {
@@ -1937,11 +2009,11 @@ final class MinimalWaf
 
             $fieldName = $prefix !== '' ? $prefix . '[' . $name . ']' : $name;
             if (is_array($value)) {
-                self::appendParsedFields($body, $value, $limit, $fieldName);
+                self::appendParsedFields($body, $value, $limit, $fieldName, $mark);
             } elseif (is_scalar($value)) {
                 // Form values are used only for inspection. Match results contain rule metadata.
                 $remaining = $limit - strlen($body);
-                $line = ($body === '' ? '' : "\n") . $fieldName . '=';
+                $line = ($body === '' ? '' : "\n") . $mark . $fieldName . '=';
                 $valueBytes = $remaining - strlen($line);
                 if ($valueBytes > 0) {
                     // WordPress slashing can double the size of the inspected prefix.

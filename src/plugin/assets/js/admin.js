@@ -3900,7 +3900,7 @@
     (scope || root).querySelectorAll('form.shieldx-bulk-toolbar').forEach(function (form) {
       var select = form.querySelector('select[name="bulk_scan_action"]');
       var missingNotice = form.querySelector('[data-shieldx-bulk-missing-selection]');
-      var fileActionValues = ['recheck', 'trust_current', 'quarantine'];
+      var fileActionValues = ['trust_current', 'quarantine'];
 
       if (!select || form.getAttribute('data-shieldx-bulk-availability-ready') === '1') {
         return;

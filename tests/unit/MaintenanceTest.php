@@ -5583,6 +5583,100 @@ final class MaintenanceTest extends TestCase
         }
     }
 
+    /** Issue 1316: a restored options table brought back the lock and progress of the backup it came from. */
+    public function testScheduledRunsStartANewBackupAfterADatabaseRestore(): void
+    {
+        $previous = $GLOBALS['shieldx_test_options'] ?? [];
+        $GLOBALS['shieldx_test_options'] = [];
+        try {
+            $storage = new FileStorage($this->baseDir . '/after-restore');
+            $storage->ensure();
+            $manager = new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage);
+            $runner = new ScheduledBackupRunner($manager, new ScheduledBackupSettings(['enabled' => true]));
+            $finished = $runner->run();
+            self::assertSame('completed', $finished['status']);
+            update_option(ScheduledBackupRunner::PROGRESS_OPTION, ['backup_id' => $finished['backup_id'], 'forced' => false, 'destination' => '']);
+            $next = $runner->run();
+            self::assertSame('completed', $next['status']);
+            self::assertNotSame($finished['backup_id'], $next['backup_id']);
+
+            // Control: a job that did not finish continues, also when only its option is left.
+            $open = $manager->startProgressiveBackup([], 0, false, true)['backup_id'];
+            update_option(ScheduledBackupRunner::PROGRESS_OPTION, ['backup_id' => $open, 'forced' => false, 'destination' => '']);
+            self::assertSame($open, $runner->run()['backup_id']);
+
+            $root = $this->baseDir . '/after-restore-site';
+            mkdir($root . '/wp-content/plugins/demo', 0777, true);
+            file_put_contents($root . '/wp-content/plugins/demo/demo.php', '<?php // stable');
+            $points = new RestorePointManager($storage, $manager, $root, new RestorePointSettings([
+                'include_database' => false, 'default_paths' => [$root . '/wp-content/plugins/demo'],
+            ]));
+            $pointRunner = new ScheduledRestorePointRunner($points, new ScheduledRestorePointSettings(['enabled' => true, 'include_database' => false]));
+            $run = static function () use ($pointRunner): array {
+                for ($step = 0; $step < 20; $step++) {
+                    $result = $pointRunner->run($step === 0);
+                    if (($result['status'] ?? '') !== 'running') {
+                        break;
+                    }
+                }
+                return $result;
+            };
+            $first = $run();
+            self::assertSame('completed', $first['status']);
+            update_option(ScheduledRestorePointRunner::PROGRESS_OPTION, ['restore_id' => $first['restore_id'], 'forced' => false, 'destination' => '']);
+            $second = $run();
+            self::assertSame('completed', $second['status']);
+            self::assertNotSame($first['restore_id'], $second['restore_id']);
+        } finally {
+            $GLOBALS['shieldx_test_options'] = $previous;
+        }
+    }
+
+    public function testRestoredOptionsTableKeepsTheCurrentUploadQueue(): void
+    {
+        $previous = $GLOBALS['shieldx_test_options'] ?? [];
+        $queue = ScheduledBackupRunner::HOOK . '_transfers';
+        $lock = 'shieldx_scheduled_backup_lock';
+        $live = [$queue => ['pending' => ['db-live' => ['due' => 5]]], 'unrelated' => 'live'];
+        $old = [
+            $queue => ['pending' => ['db-old' => ['due' => 1]]],
+            ScheduledRestorePointRunner::HOOK . '_verified_transfers' => ['restore-old' => []],
+            ScheduledBackupRunner::PROGRESS_OPTION => ['backup_id' => 'db-old'],
+            ScheduledRestorePointRunner::PROGRESS_OPTION => ['restore_id' => 'restore-old'],
+            $lock => ['owner' => 'old', 'expires' => time() + 1800],
+            'shieldx_scheduled_restore_point_lock' => ['owner' => 'old', 'expires' => time() + 1800],
+            'unrelated' => 'restored',
+        ];
+        $manager = new DatabaseBackupManager(new class {
+            public $options = 'wp_options';
+        }, new FileStorage($this->baseDir . '/restored-options'));
+        $method = new ReflectionMethod($manager, 'withLiveRunState');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $restore = static function (bool $ok) use ($old): callable {
+            return static function () use ($old, $ok): array {
+                $GLOBALS['shieldx_test_options'] = $old;
+                return ['ok' => $ok];
+            };
+        };
+        try {
+            $GLOBALS['shieldx_test_options'] = $live;
+            self::assertTrue($method->invoke($manager, [['name' => 'wp_options']], $restore(true))['ok']);
+            self::assertEquals([$queue => $live[$queue], 'unrelated' => 'restored'], $GLOBALS['shieldx_test_options']);
+
+            // Controls: other tables and failed restores change none of these options.
+            $GLOBALS['shieldx_test_options'] = $live;
+            $method->invoke($manager, [['name' => 'wp_posts']], $restore(true));
+            self::assertSame($old, $GLOBALS['shieldx_test_options']);
+            $GLOBALS['shieldx_test_options'] = $live;
+            $method->invoke($manager, [['name' => 'wp_options']], $restore(false));
+            self::assertSame($old, $GLOBALS['shieldx_test_options']);
+        } finally {
+            $GLOBALS['shieldx_test_options'] = $previous;
+        }
+    }
+
     public function testScheduledDatabaseStoragePauseResumesAtNextRegularRun(): void
     {
         $previous = $GLOBALS['shieldx_test_options'] ?? [];

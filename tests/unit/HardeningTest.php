@@ -2325,4 +2325,111 @@ final class HardeningTest extends TestCase
         @chmod($path, 0755);
         @rmdir($path);
     }
+
+    /** Run a request handler that may end the request. Returns its output, or "allowed". */
+    private function runInChild(string $code): string
+    {
+        $code = 'require ' . var_export(dirname(__DIR__) . '/bootstrap.php', true) . ';'
+            . 'if (!class_exists("WP_User")) { class WP_User {} }'
+            . 'function wp_validate_user_request_key($id, $key) { return $id === 7 && $key === "goodkey" ? true : new WP_Error("invalid_key"); }'
+            . 'function check_password_reset_key($key, $login) { return $key === "goodkey" && $login === "cust" ? new WP_User() : new WP_Error("invalid_key"); }'
+            . 'define("COOKIEHASH", "abc"); $_SERVER["REQUEST_METHOD"] = "GET"; $GLOBALS["shieldx_test_is_user_logged_in"] = false; $GLOBALS["shieldx_test_current_user_id"] = 0;'
+            . $code . 'echo "allowed";';
+        exec(escapeshellarg(PHP_BINARY) . ' -r ' . escapeshellarg($code) . ' 2>&1', $output);
+
+        return strip_tags(implode("\n", $output));
+    }
+
+    /** Issue 1308: author pages and feeds are public. Probes for usernames stay blocked. */
+    public function testIssue1308AuthorPagesOpenWhileProbesStayBlocked(): void
+    {
+        $run = function (array $vars, array $get = [], array $post = []): string {
+            return $this->runInChild('$_GET = ' . var_export($get, true) . '; $_POST = ' . var_export($post, true) . ';'
+                . '(new \ShieldX\Security\Hardening(new \ShieldX\Security\HardeningSettings(["block_author_scans" => true])))'
+                . '->enforceAuthorQuery((object) ["query_vars" => ' . var_export($vars, true) . ']);');
+        };
+        self::assertSame('allowed', $run(['author_name' => 'jane']));
+        self::assertSame('allowed', $run(['author_name' => 'jane', 'feed' => 'feed']));
+        self::assertStringContainsString('403', $run(['author' => '1']));
+        self::assertStringContainsString('403', $run(['author' => '1', 'author_name' => 'jane']));
+        self::assertStringContainsString('403', $run(['author_name' => 'jane'], ['author_name' => 'jane']));
+        self::assertStringContainsString('403', $run(['author_name' => 'jane'], [], ['author_name' => 'jane']));
+    }
+
+    /** Issue 1319: page passwords and real reset links work. Everything else on wp-login.php stays hidden. */
+    public function testIssue1319GateAllowsPagePasswordsAndGenuineResetLinksOnly(): void
+    {
+        $run = function (string $method, array $get, array $post = [], array $cookies = [], string $path = '/wp-login.php'): string {
+            return $this->runInChild('$_GET = ' . var_export($get, true) . '; $_POST = ' . var_export($post, true) . '; $_REQUEST = array_merge($_GET, $_POST); $_COOKIE = ' . var_export($cookies, true) . ';'
+                . '$_SERVER["REQUEST_METHOD"] = ' . var_export($method, true) . '; $_SERVER["REQUEST_URI"] = ' . var_export($path . ($get ? '?' . http_build_query($get) : ''), true) . ';'
+                . '(new \ShieldX\Security\Hardening(new \ShieldX\Security\HardeningSettings(["admin_gate_enabled" => true, "admin_gate_key" => "private-entry"])))->enforceAdminGate();');
+        };
+        $good = ['wp-resetpass-abc' => 'cust:goodkey'];
+        self::assertSame('allowed', $run('POST', ['action' => 'postpass'], ['post_password' => 'open']));
+        self::assertSame('allowed', $run('GET', ['action' => 'rp', 'key' => 'goodkey', 'login' => 'cust']));
+        self::assertSame('allowed', $run('GET', ['action' => 'rp'], [], $good));
+        self::assertSame('allowed', $run('POST', ['action' => 'resetpass'], ['pass1' => 'x', 'rp_key' => 'goodkey'], $good));
+        self::assertSame('allowed', $run('GET', ['action' => 'confirmaction', 'request_id' => '7', 'confirm_key' => 'goodkey']));
+
+        foreach ([
+            ['GET', []],
+            ['GET', ['action' => 'login']],
+            ['GET', ['action' => 'lostpassword']],
+            ['GET', ['action' => 'register']],
+            ['GET', ['action' => 'postpass']],
+            ['POST', ['action' => 'postpass']],
+            ['POST', ['action' => 'postpass'], ['post_password' => 'x', 'action' => 'login', 'log' => 'admin']],
+            ['POST', ['action' => 'postpass', 'checkemail' => 'confirm'], ['post_password' => 'x']],
+            ['POST', ['action' => 'postpass', 'key' => 'x'], ['post_password' => 'x']],
+            ['GET', ['action' => 'confirmaction']],
+            ['GET', ['action' => 'confirmaction', 'request_id' => '7', 'confirm_key' => 'badkey']],
+            ['GET', ['action' => 'confirmaction', 'request_id' => '8', 'confirm_key' => 'goodkey']],
+            ['GET', ['action' => 'confirmaction', 'request_id' => '7', 'confirm_key' => 'goodkey', 'key' => 'x']],
+            ['GET', ['action' => 'rp']],
+            ['GET', ['action' => 'rp', 'key' => 'badkey', 'login' => 'cust']],
+            ['GET', ['action' => 'rp', 'key' => 'badkey', 'login' => 'cust'], [], $good],
+            ['GET', ['action' => 'login', 'key' => 'goodkey', 'login' => 'cust']],
+            ['GET', ['action' => 'rp', 'checkemail' => 'confirm'], [], $good],
+            ['GET', ['action' => 'rp'], [], ['wp-resetpass-abc' => 'cust:badkey']],
+            ['POST', ['action' => 'postpass'], ['post_password' => 'open'], [], '/wp-admin/'],
+            ['GET', ['action' => 'rp'], [], $good, '/wp-admin/index.php/wp-login.php'],
+        ] as $request) {
+            self::assertStringContainsString('404', $run(...$request), json_encode($request));
+        }
+    }
+
+    /** Issue 1323: keep the site's own policies and never send a competing one. */
+    public function testIssue1323SitePoliciesAreKept(): void
+    {
+        $settings = new HardeningSettings(['response_headers' => array_fill_keys([
+            HardeningSettings::RESPONSE_HEADER_FRAME_EMBEDDING_PROTECTION, HardeningSettings::RESPONSE_HEADER_REFERRER_PRIVACY,
+            HardeningSettings::RESPONSE_HEADER_PERMISSIONS_POLICY, HardeningSettings::RESPONSE_HEADER_MIME_TYPE_PROTECTION,
+        ], true)]);
+        $call = static function (string $name, ...$args) {
+            $method = new \ReflectionMethod(Hardening::class, $name);
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            return $method->invoke(null, ...$args);
+        };
+        $all = $call('responseHeaderValues', $settings, []);
+        $sent = static function (array $current) use ($call, $all): array {
+            return $call('withoutSitePolicies', $all, $current);
+        };
+
+        self::assertSame($all, $sent([]));
+        self::assertSame($all, $sent(['Content-Type: text/html', 'Referrer-Policy:', 'Content-Security-Policy-Report-Only: frame-ancestors *']));
+        // A policy without frame-ancestors gets ours in addition.
+        self::assertSame($all, $sent(["Content-Security-Policy: default-src 'self'; script-src 'self'"]));
+        foreach (["content-security-policy: frame-ancestors 'self' https://partner.example", "Content-Security-Policy: default-src 'self';FRAME-ANCESTORS 'none'", 'X-Frame-Options: deny'] as $line) {
+            $headers = $sent([$line]);
+            self::assertArrayNotHasKey('Content-Security-Policy', $headers, $line);
+            self::assertArrayNotHasKey('X-Frame-Options', $headers, $line);
+            self::assertArrayHasKey('X-Content-Type-Options', $headers);
+        }
+        $headers = $sent(['Referrer-Policy: no-referrer', 'permissions-policy: camera=()']);
+        self::assertArrayNotHasKey('Referrer-Policy', $headers);
+        self::assertArrayNotHasKey('Permissions-Policy', $headers);
+        self::assertSame("frame-ancestors 'self'", $headers['Content-Security-Policy']);
+    }
 }

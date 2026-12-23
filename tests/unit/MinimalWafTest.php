@@ -2384,4 +2384,93 @@ final class MinimalWafTest extends TestCase
         self::assertFalse($benign['matched']);
     }
 
+    /** Issue 1322: field names such as "onsale" are not event handlers. */
+    public function testIssue1322PlainFieldNamesStartingWithOnAreAllowed(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $form = ['method' => 'POST', 'content_type' => 'application/x-www-form-urlencoded'];
+        foreach ([
+            ['query_string' => 'onsale=1'],
+            ['query_string' => 'onboarding=1'],
+            ['query_string' => 'onlinestore=1'],
+            ['query_string' => 'color=red&ongoing=true'],
+            ['query_string' => 'onsale=1&color=dark%20red'],
+            ['query_string' => 'is-onsale=1&ontime=1'],
+            ['query_string' => 'redirect_to=' . rawurlencode('https://example.test/shop/?onsale=1')],
+            ['headers' => ['referer' => 'https://example.test/shop/?onsale=1']],
+            ['headers' => ['cookie' => 'a=1; onboarding=done; b=2']],
+            $form + ['body' => 'onboarding=yes&name=Ann'],
+        ] as $request) {
+            $result = $waf->evaluate($request + ['method' => 'GET', 'uri' => '/', 'path' => '/', 'user_agent' => 'Mozilla/5.0']);
+            self::assertSame([], $result['rules'], json_encode($request));
+        }
+    }
+
+    /** Issue 1322 control: handlers in values, encoded, oddly spaced, or beside a plain field name are still found. */
+    public function testIssue1322EventHandlersAreStillDetected(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $attacks = [
+            'onclick=run', 'a=1&onerror=run', 'onfuture=alert(1)', 'onfuture=alert%281%29', 'onfuture=alert%601%60',
+            'q=%22%20onclick%3Drun', 'q=%22%20onfuture%3Drun', 'q=x%2520onfuture%253Drun', 'q=%22/onfuture=run', "q='onfuture=run",
+            'q=%3Cb%0Aonfuture%0D%0A%09=%20run', 'q=%26Tab;onfuture=run', 'onsale=%22%20onfuture=run', 'onsale=1&q=%22%20onfuture=run',
+            'q=x%20onfuture%3Drun&onsale=1', 'q=' . base64_encode('<b onfuture=run> preview text'),
+        ];
+        foreach ($attacks as $attack) {
+            foreach ([
+                ['query_string' => $attack],
+                ['method' => 'POST', 'content_type' => 'application/x-www-form-urlencoded', 'body' => $attack],
+                ['headers' => ['referer' => 'https://example.test/?' . $attack]],
+            ] as $request) {
+                $result = $waf->evaluate($request + ['method' => 'GET', 'uri' => '/', 'path' => '/', 'user_agent' => 'Mozilla/5.0']);
+                self::assertContains('SX-WAF-CRS-003A', $result['rules'], json_encode($request));
+            }
+        }
+
+        // The extra marks must not push the end of a full-size body out of view.
+        $tail = '&q=" onfuture=run';
+        $body = substr(str_repeat('a=1&', 8192), 0, MinimalWaf::MAX_BODY_BYTES - strlen($tail) - 9) . '&onsale=1' . $tail;
+        $result = $waf->evaluate(['method' => 'POST', 'content_type' => 'application/x-www-form-urlencoded', 'body' => $body, 'uri' => '/', 'user_agent' => 'Mozilla/5.0']);
+        self::assertContains('SX-WAF-CRS-003A', $result['rules']);
+    }
+
+    /** Issue 1322: the second look at field names took about two seconds for a body made of "?onaaa=". */
+    public function testIssue1322SecondLookStaysFast(): void
+    {
+        $limit = MinimalWaf::MAX_BODY_BYTES;
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce', 'max_body_inspection_bytes' => $limit]));
+        foreach (['?onaaa=', '&onaaa=', str_repeat('?onaaa=', 35) . '&'] as $unit) {
+            $tail = '%2520+%26amp;%5Cu0041/**/x -- ';
+            $body = 'a=x' . str_repeat($unit, intdiv($limit - 60, strlen($unit))) . $tail;
+            $started = microtime(true);
+            $waf->evaluate(['method' => 'POST', 'content_type' => 'application/x-www-form-urlencoded', 'body' => $body, 'uri' => '/', 'path' => '/', 'user_agent' => 'Mozilla/5.0']);
+            self::assertLessThan(0.7, microtime(true) - $started, $unit);
+        }
+
+        $result = $waf->evaluate(['method' => 'GET', 'query_string' => 'onfuture=' . str_repeat('x', 300) . 'alert(1)', 'uri' => '/', 'path' => '/', 'user_agent' => 'Mozilla/5.0']);
+        self::assertContains('SX-WAF-CRS-003A', $result['rules']);
+    }
+
+    /** Issue 1322: in a parsed form only a real field name is trusted, not a line inside a value. */
+    public function testIssue1322ParsedFormFieldNames(): void
+    {
+        $server = $_SERVER;
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $rules = static function (array $post, string $type) use ($waf): array {
+            $_POST = $post;
+            $_SERVER = ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/wp-comments-post.php', 'CONTENT_TYPE' => $type, 'HTTP_USER_AGENT' => 'Mozilla/5.0'];
+            return $waf->evaluate(MinimalWaf::requestFromGlobals(new WafSettings()))['rules'];
+        };
+        try {
+            foreach (['application/x-www-form-urlencoded', 'multipart/form-data; boundary=x'] as $type) {
+                self::assertSame([], $rules(['name' => 'Ann', 'onboarding' => 'We need help'], $type));
+                self::assertContains('SX-WAF-CRS-003A', $rules(['comment' => "<b\nonfuture=run>"], $type));
+                self::assertContains('SX-WAF-CRS-003A', $rules(['onboarding' => 'yes', 'comment' => "<b\nonfuture=run>"], $type));
+                self::assertContains('SX-WAF-CRS-003A', $rules(['onboarding' => '" onfuture=run'], $type));
+                self::assertContains('SX-WAF-CRS-003A', $rules(['onclick' => 'run'], $type));
+            }
+        } finally {
+            $_SERVER = $server;
+        }
+    }
 }

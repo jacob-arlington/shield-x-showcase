@@ -306,5 +306,44 @@ namespace ShieldX\Tests {
             self::assertStringContainsString('/about', $requests);
             self::assertStringNotContainsString('/files', $requests);
         }
+
+        /**
+         * Issue 1332: Google was blamed when this site could not send the request.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testSignInNamesTheConnectionProblemOfThisSite(): void
+        {
+            eval('namespace { function _wp_http_get_object() { return new class { public function block_request($url) { return !empty($GLOBALS["shieldx_blocked"]); } }; } }');
+            $GLOBALS['shieldx_test_google_client_id'] = 'client-id.apps.googleusercontent.com';
+            $GLOBALS['shieldx_test_google_client_secret'] = 'fixture-secret';
+            $client = new \ShieldX\Maintenance\GoogleDriveClient(new GoogleDriveSettings());
+            $GLOBALS['shieldx_drive_http'] = static function () {
+                return new \WP_Error('http_request_failed', 'cURL error 28: timed out for https://www.googleapis.com/upload?upload_id=private');
+            };
+            foreach ([$client->startDeviceAuthorization(), $client->completeDeviceAuthorization('private-device')] as $result) {
+                self::assertFalse($result['ok']);
+                self::assertStringContainsString('This site could not connect to Google: cURL error 28', $result['message']);
+                foreach (['upload_id', 'private', 'fixture-secret', 'WP_ACCESSIBLE_HOSTS'] as $hidden) {
+                    self::assertStringNotContainsString($hidden, $result['message']);
+                }
+            }
+            $GLOBALS['shieldx_blocked'] = true;
+            $message = $client->startDeviceAuthorization()['message'];
+            foreach (['WP_HTTP_BLOCK_EXTERNAL', 'WP_ACCESSIBLE_HOSTS', 'oauth2.googleapis.com', 'www.googleapis.com'] as $part) {
+                self::assertStringContainsString($part, $message);
+            }
+
+            // An answer from Google keeps its own message.
+            $GLOBALS['shieldx_drive_http'] = static function () {
+                return ['response' => ['code' => 400], 'body' => '{"error":"invalid_scope"}'];
+            };
+            self::assertSame('invalid_scope', $client->startDeviceAuthorization()['message']);
+            $GLOBALS['shieldx_drive_http'] = static function () {
+                return ['response' => ['code' => 500], 'body' => ''];
+            };
+            self::assertSame('Google did not start device authorization.', $client->startDeviceAuthorization()['message']);
+        }
     }
 }

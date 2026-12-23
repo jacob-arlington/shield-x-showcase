@@ -33,9 +33,16 @@ final class LocalScanner
     private const MAX_JOB_CHECKPOINT_BYTES = 4194304;
     private const SCOPE_COUNT_CACHE_TTL = 600;
     private const QUICK_SCAN_MAX_SECONDS = 8;
+    private const QUICK_SCAN_CHUNK_FILES = 2000;
+    private const DISCOVERY_GROUP_FILES = 500;
+    private const DISCOVERY_SAVE_SECONDS = 2.0;
+    private const MAX_TEMPORARY_FAILURES = 5;
+    private const BLOCKED_JOBS_KEPT = 2;
     /** Deprecated compatibility values. Zero means an unbounded queue. */
     public const DEFAULT_MAX_FILES = 0;
     public const DEFAULT_SHADOW_MAX_FILES = 0;
+    /** File type context => time of the last scan that left trusted files without a shadow copy. */
+    public const SHADOW_GAP_OPTION = 'shieldx_shadow_copies_incomplete';
 
     /** @var ScanRepository */
     private $repository;
@@ -84,6 +91,30 @@ final class LocalScanner
 
     /** @var bool */
     private $unboundedContentMode = false;
+
+    /** @var int Findings that the database refused in this scan. */
+    private $unsavedFindings = 0;
+
+    /** @var string */
+    private $unsavedPath = '';
+
+    /** @var bool Whether the shadow index fits in the memory limit of this request. */
+    private $shadowIndexFits = true;
+
+    /** @var int */
+    private $memoryBeforeShadows = 0;
+
+    /** @var bool */
+    private $shadowCopiesSkipped = false;
+
+    /** @var string */
+    private $shadowContext = FileTypeSettings::CONTEXT_MALWARE;
+
+    /** @var bool */
+    private $shadowGapNoted = false;
+
+    /** @var bool A scan with a fixed time limit leaves missing copies to the scans that can continue later. */
+    private $shadowCatchUpAllowed = true;
 
     /** @var array<string,array{file_count:int,count_truncated:bool}> */
     private static $scopeCountCache = [];
@@ -149,9 +180,12 @@ final class LocalScanner
         $scanStartedAt = gmdate('c');
         $scopeDetails = $this->scanScopes($scopes);
         $fileTypeContext = $type === 'admin_change' ? FileTypeSettings::CONTEXT_BACKUP : FileTypeSettings::CONTEXT_MALWARE;
-        $discovery = $this->discoverFiles($maxFiles, $scopeDetails, $fileTypeContext, true);
+        $this->startShadowTracking($fileTypeContext, false);
+        $this->shadowCatchUpAllowed = false;
+        $discovery = $this->discoverFiles($maxFiles, $scopeDetails, $fileTypeContext);
         $files = isset($discovery['files']) && is_array($discovery['files']) ? $discovery['files'] : [];
-        $fileInfos = isset($discovery['file_infos']) && is_array($discovery['file_infos']) ? $discovery['file_infos'] : $files;
+        $this->unsavedFindings = 0;
+        $this->unsavedPath = '';
         $scopeIds = $this->scopeIds($scopeDetails);
         $scopeLabels = $this->scopeLabels($scopeDetails);
         $scopePaths = $this->scopePaths($scopeDetails);
@@ -179,7 +213,16 @@ final class LocalScanner
         }
 
         try {
-            $batch = $this->processFileBatch($fileInfos, $scanId, $scanStartedAt, $started + self::QUICK_SCAN_MAX_SECONDS);
+            $deadline = $started + self::QUICK_SCAN_MAX_SECONDS;
+            $batch = $this->processFileBatch([], $scanId, $scanStartedAt, $deadline);
+            foreach (array_chunk($files, self::QUICK_SCAN_CHUNK_FILES) as $chunk) {
+                $next = $this->processFileBatch($chunk, $scanId, $scanStartedAt, $deadline);
+                $batch = $this->mergeProgressiveAggregate($batch, $next);
+                $batch['time_limited'] = !empty($next['time_limited']);
+                if ($batch['time_limited']) {
+                    break;
+                }
+            }
             $activeThreatIds = $batch['active_threat_ids'];
             $inspectedPaths = $batch['inspected_paths'];
             $issues = $batch['issues'];
@@ -227,6 +270,11 @@ final class LocalScanner
                 isset($databaseResult['inspected_paths']) && is_array($databaseResult['inspected_paths']) ? array_map('strval', $databaseResult['inspected_paths']) : []
             );
 
+            if ($this->unsavedFindings > 0 && $status !== 'failed') {
+                $status = 'partial';
+                $databaseResult['error'] = trim(($databaseResult['error'] ?? '') . ' ' . $this->unsavedFindingsMessage($this->unsavedFindings, $this->unsavedPath));
+            }
+
             $activeThreatIds = array_values(array_unique($activeThreatIds));
             $this->repository->resolveScannerIssuesForInspectedPaths($activeThreatIds, $inspectedPaths);
             $this->repository->resolveScannerIssuesForInspectedPaths([], $this->engine->retiredFalsePositivePaths());
@@ -254,6 +302,7 @@ final class LocalScanner
                 'active_issue_paths_loaded' => $activeIssuePathsLoaded,
                 'bytes_scanned' => $bytesScanned,
                 'shadow_copies_created' => $shadowCopiesCreated,
+                'shadow_copies_skipped' => $this->shadowCopiesSkipped,
                 'shadow_changes_pending' => $shadowChangesPending,
                 'shadow_changed_items' => $this->shadowChangedItemSummaries($shadowChangedItems),
                 'database_selected' => $databaseSelected,
@@ -267,6 +316,9 @@ final class LocalScanner
                 'issues' => $issues,
             ];
             $this->repository->finishScan($scanId, $status, count($files), $filesScanned, count($issues), $result);
+            if ($this->shadowCopiesSkipped) {
+                $this->logShadowMemoryWarning();
+            }
 
             return $result;
         } catch (\Throwable $error) {
@@ -291,6 +343,7 @@ final class LocalScanner
                 'active_issue_paths_loaded' => $activeIssuePathsLoaded,
                 'bytes_scanned' => $bytesScanned,
                 'shadow_copies_created' => $shadowCopiesCreated,
+                'shadow_copies_skipped' => $this->shadowCopiesSkipped,
                 'shadow_changes_pending' => $shadowChangesPending,
                 'shadow_changed_items' => $this->shadowChangedItemSummaries($shadowChangedItems),
                 'database_selected' => $databaseSelected,
@@ -373,6 +426,7 @@ final class LocalScanner
             'discovery_file_type_context' => $fileTypeContext,
             'discovery_max_files' => $maxFiles,
             'discovery_precheck_queue' => $precheckQueue,
+            'whole_site' => $this->coversWholeSite($scopeIds),
             'redirect_page' => $redirectPage,
             'batches' => 0,
             'aggregate' => $aggregate,
@@ -458,6 +512,14 @@ final class LocalScanner
         $processedThisRequest = 0;
         $aggregate = $this->emptyProgressiveAggregate();
         $retryChunk = false;
+        $temporaryFailures = (int) ($job['temporary_failures'] ?? 0);
+        unset($job['temporary_failures']);
+        $this->unsavedFindings = (int) ($job['unsaved_findings'] ?? 0);
+        $this->unsavedPath = (string) ($job['unsaved_path'] ?? '');
+        $this->startShadowTracking(
+            ($job['scan_mode'] ?? '') === 'shadow' ? FileTypeSettings::CONTEXT_BACKUP : FileTypeSettings::CONTEXT_MALWARE,
+            !empty($job['shadow_copies_skipped'])
+        );
 
         try {
             $this->scanResults = new ScanResultStore($this->storage ?: FileStorage::fromWordPress(), $scanId);
@@ -469,7 +531,16 @@ final class LocalScanner
             $job['aggregate'] = $this->archiveProgressiveAggregate((array) ($job['aggregate'] ?? []));
             $job['results_external'] = true;
             if (!empty($job['discovery_pending'])) {
-                $job = $this->initializeProgressiveJobFiles($job);
+                $job = $this->continueDiscovery($job, $started + max(0.1, $maxSeconds - 0.35));
+                if (!empty($job['discovery_pending'])) {
+                    $job['shadow_copies_skipped'] = $this->shadowCopiesSkipped;
+                    $job['batches'] = (int) ($job['batches'] ?? 0) + 1;
+                    $job['updated_at'] = gmdate('c');
+                    $this->writeScanJob($job);
+                    $this->checkpointResumableScan($job);
+
+                    return $this->publicProgressiveState($job);
+                }
             }
 
             $files = !empty($job['files_durable'])
@@ -581,12 +652,21 @@ final class LocalScanner
 
                     $databaseStatus = (string) ($job['database_state']['status'] ?? 'failed');
                     if ($databaseStatus === 'failed') {
-                        throw new \RuntimeException((string) ($job['database_state']['error'] ?? 'Database scan failed.'));
+                        // The failed step is not in the checkpoint, so a retry repeats it.
+                        throw new TemporaryScanFailure((string) ($job['database_state']['error'] ?? 'Database scan failed.'));
                     }
                     $job['database_done'] = in_array($databaseStatus, ['completed', 'partial'], true);
                 } else {
                     $job['database_done'] = true;
                 }
+            }
+
+            if ($this->unsavedFindings > 0) {
+                $job['unsaved_findings'] = $this->unsavedFindings;
+                $job['unsaved_path'] = $this->unsavedPath;
+            }
+            if ($this->shadowCopiesSkipped) {
+                $job['shadow_copies_skipped'] = true;
             }
 
             if ($cursor >= $total && !empty($job['database_done'])) {
@@ -602,6 +682,17 @@ final class LocalScanner
                     $this->checkpointResumableScan($job);
 
                     return $this->publicProgressiveState($job);
+                }
+                if (empty($job['absent_done'])) {
+                    $absence = $this->resolveAbsentFiles($job);
+                    $job['absent_cursor'] = $absence['cursor'];
+                    $job['absent_done'] = $absence['done'];
+                    if (!$absence['done']) {
+                        $this->writeScanJob($job);
+                        $this->checkpointResumableScan($job);
+
+                        return $this->publicProgressiveState($job);
+                    }
                 }
                 // Count the committed records once, including resumed batches. Keep
                 // this work bounded even when the ten-row preview is much smaller.
@@ -627,9 +718,11 @@ final class LocalScanner
                     );
                 } catch (\Throwable $historyError) {
                     // Keep the running checkpoint so a retry only repeats finalization.
+                    $job['temporary_failures'] = $temporaryFailures + 1;
                     $this->writeScanJob($job);
                     $this->checkpointResumableScan($job);
                     $job['status'] = 'paused';
+                    $job['retry_pending'] = $temporaryFailures < self::MAX_TEMPORARY_FAILURES;
                     $job['error'] = 'Could not save scan history. Retry the final batch.';
                     return $this->publicProgressiveState($job);
                 }
@@ -654,6 +747,10 @@ final class LocalScanner
 
             return $this->publicProgressiveState($job);
         } catch (\Throwable $error) {
+            $retry = $error instanceof TemporaryScanFailure ? $this->pauseForRetry($scanId, $error->getMessage()) : null;
+            if ($retry !== null) {
+                return $this->publicProgressiveState($retry);
+            }
             $job['status'] = 'paused';
             $job['recovery_required'] = true;
             $job['error'] = $error->getMessage();
@@ -680,6 +777,89 @@ final class LocalScanner
 
             return $this->publicProgressiveState($job);
         }
+    }
+
+    /**
+     * A database error can pass. Keep the last checkpoint and count the failure, so the next batch repeats the step.
+     *
+     * @return array<string,mixed>|null Null when the scan must be blocked.
+     */
+    private function pauseForRetry(string $scanId, string $message): ?array
+    {
+        try {
+            $job = $this->readScanJob($scanId);
+            if (!is_array($job) || ($job['status'] ?? '') !== 'running') {
+                return null;
+            }
+            $job['temporary_failures'] = (int) ($job['temporary_failures'] ?? 0) + 1;
+            if ($job['temporary_failures'] > self::MAX_TEMPORARY_FAILURES) {
+                return null;
+            }
+            $this->writeScanJob($job);
+        } catch (\Throwable $error) {
+            return null;
+        }
+        $job['status'] = 'paused';
+        $job['retry_pending'] = true;
+        $job['error'] = $message;
+
+        return $job;
+    }
+
+    /**
+     * Close findings for files that were deleted. Only a scan that saw every folder may do this.
+     *
+     * @param array<string,mixed> $job
+     * @return array{cursor:int,done:bool}
+     */
+    private function resolveAbsentFiles(array $job): array
+    {
+        $cursor = (int) ($job['absent_cursor'] ?? 0);
+        $scopes = [];
+        $ids = explode(',', (string) ($job['scope'] ?? ''));
+        foreach ($this->scopeDefinitions() as $scope) {
+            if (empty($scope['database']) && in_array($scope['id'], $ids, true)) {
+                $scopes[] = $scope;
+            }
+        }
+        if ($scopes === [] || $this->progressiveShadowMode($job) || !empty($job['truncated'])
+            || !empty($job['unreadable_directories']) || !empty($job['unsaved_findings'])) {
+            return ['cursor' => $cursor, 'done' => true];
+        }
+        $wholeSite = $job['whole_site'] ?? $this->coversWholeSite($ids);
+
+        return $this->repository->resolveAbsentFileIssues(function (string $path) use ($scopes, $wholeSite): bool {
+            return $this->pathInScopes($path, $scopes, $wholeSite) && ScanFile::isAbsent($path, $this->rootDir, $this->contentDir);
+        }, $cursor, (string) ($job['scan_started_at'] ?? ''));
+    }
+
+    /** @param array<int,array<string,mixed>> $scopes */
+    private function pathInScopes(string $path, array $scopes, bool $wholeSite): bool
+    {
+        $absolute = ScanFile::absolute($path, $this->rootDir, $this->contentDir);
+        foreach ($scopes as $scope) {
+            $folder = rtrim(str_replace('\\', '/', (string) $scope['absolute_path']), '/');
+            $topOnly = !empty($scope['root_only']) && !$wholeSite;
+            if (strpos($absolute, $folder . '/') !== 0 || ($topOnly && dirname($absolute) !== $folder)) {
+                continue;
+            }
+            $excluded = false;
+            foreach ((array) ($scope['exclude_segments'] ?? []) as $segment) {
+                $excluded = $excluded || $this->relativePathHasPrefix($path, (string) $segment);
+            }
+            if (!$excluded) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @param array<int,string> $ids */
+    private function coversWholeSite(array $ids): bool
+    {
+        return in_array('root', $ids, true) && count($ids) > 1
+            && !array_diff(array_column($this->availableScopes(false), 'id'), $ids, ['database']);
     }
 
     /**
@@ -855,8 +1035,7 @@ final class LocalScanner
         $unreadable = 0;
         $malware = $fileTypeContext === FileTypeSettings::CONTEXT_MALWARE;
         $ids = array_column($scopes, 'id');
-        $wholeSite = $malware && in_array('root', $ids, true) && count($ids) > 1
-            && !array_diff(array_column($this->availableScopes(false), 'id'), $ids, ['database']);
+        $wholeSite = $malware && $this->coversWholeSite($ids);
 
         foreach ($scopes as $scope) {
             if ($wholeSite && $scope['id'] !== 'root' && $this->resolvedPathInsideRoot((string) ($scope['absolute_path'] ?? ''))) {
@@ -985,7 +1164,7 @@ final class LocalScanner
             return true;
         }
         return $this->fileTypes->allowsPath($this->relativePath($path), $context)
-            || ($context === FileTypeSettings::CONTEXT_MALWARE && !is_link($path) && $this->withinScanRoots($path) && $this->hasEmbeddedPhp($path));
+            || ($context === FileTypeSettings::CONTEXT_MALWARE && !is_link($path) && $this->withinScanRoots($path) && ScanFile::hasEmbeddedPhp($path));
     }
 
     /**
@@ -1122,7 +1301,7 @@ final class LocalScanner
             return '';
         }
 
-        return ltrim(substr($storage, strlen($root) + 1), '/');
+        return ScanFile::encode(ltrim(substr($storage, strlen($root) + 1), '/'));
     }
 
     private function relativePathHasPrefix(string $path, string $prefix): bool
@@ -1288,65 +1467,6 @@ final class LocalScanner
         return ['wp-content/upgrade-temp-backup/plugins/'];
     }
 
-    private function isPhpErrorLogAppend(string $path, string $absolute, string $hash, int $size, string $knownHash, int $knownSize): bool
-    {
-        if (!in_array($path, ['error_log', 'wp-admin/error_log'], true) || $knownSize < 0
-            || $size <= $knownSize || $size > 1048576 || is_link($absolute) || !is_readable($absolute)) {
-            return false;
-        }
-        $bytes = file_get_contents($absolute, false, null, 0, $size + 1);
-        if (!is_string($bytes) || strlen($bytes) !== $size || !hash_equals($hash, hash('sha256', $bytes))
-            || !hash_equals($knownHash, hash('sha256', substr($bytes, 0, $knownSize)))) {
-            return false;
-        }
-        $appended = substr($bytes, $knownSize);
-        if (strpos($appended, '<') !== false || substr($appended, -1) !== "\n") {
-            return false;
-        }
-        foreach (explode("\n", rtrim($appended, "\r\n")) as $line) {
-            if (!preg_match('~^\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} [^]]{1,48}\] PHP ~', $line)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private function isProtectedJsonLog(string $path, string $absolute, string $hash): bool
-    {
-        if (!preg_match('~^wp-content/plugins/jch-optimize/logs/jch-optimize-general(?:\.1)?\.log\.php$~D', $path)
-            || is_link($absolute) || !is_readable($absolute)) {
-            return false;
-        }
-        $handle = fopen($absolute, 'rb');
-        if (!$handle) {
-            return false;
-        }
-        try {
-            $header = fgets($handle, 64);
-            if (!is_string($header) || rtrim($header, "\r\n") !== "#<?php die('Forbidden.'); ?>") {
-                return false;
-            }
-            $context = hash_init('sha256');
-            hash_update($context, $header);
-            $bytes = 0;
-            while (($line = fgets($handle, 262145)) !== false) {
-                $bytes += strlen($line);
-                if ($bytes > 4194304 || strpos($line, '<?') !== false || substr($line, -1) !== "\n") {
-                    return false;
-                }
-                $item = \ShieldX\Support\Json::decodeArrayRaw($line, 262144, 32);
-                if (!is_array($item) || !is_string($item['time'] ?? null) || !is_string($item['level'] ?? null)
-                    || !is_string($item['message'] ?? null) || array_diff(array_keys($item), ['time', 'level', 'message', 'context'])) {
-                    return false;
-                }
-                hash_update($context, $line);
-            }
-            return $bytes > 0 && feof($handle) && hash_equals($hash, hash_final($context));
-        } finally {
-            fclose($handle);
-        }
-    }
-
     private function metadataMatchesBaseline(string $knownModified, string $currentModified, int $knownSize, int $currentSize, string $knownChanged = '', string $currentChanged = ''): bool
     {
         if ($knownModified === '' || $knownModified !== $currentModified) {
@@ -1372,21 +1492,16 @@ final class LocalScanner
             return null;
         }
 
+        if ($this->unboundedContentMode) {
+            return ScanFile::payload($metadata, $filePath, $hash);
+        }
+
         $contents = '';
         $size = (int) ($metadata['size'] ?? 0);
-        $contentRead = true;
-
-        $metadata['embedded_php'] = $this->hasEmbeddedPhp($filePath);
-        $text = $metadata['embedded_php'] || $this->isTextCandidate($filePath);
+        $metadata['embedded_php'] = ScanFile::hasEmbeddedPhp($filePath);
+        $text = $metadata['embedded_php'] || ScanFile::isTextCandidate($filePath);
         $contentRead = !$text;
-        if ($this->unboundedContentMode && $text) {
-            // Large authenticated scans are evaluated through a bounded
-            // stream by ScanRuleEngine; no file is rejected because of size.
-            $contentRead = true;
-            $metadata['content_stream'] = true;
-            $metadata['content_stream_path'] = $filePath;
-            $metadata['content_stream_size'] = $size;
-        } elseif ($size <= self::MAX_CONTENT_BYTES && $text) {
+        if ($size <= self::MAX_CONTENT_BYTES && $text) {
             $bytesToRead = min($size, self::MAX_CONTENT_BYTES);
             $contentRead = $bytesToRead === 0;
             if ($bytesToRead > 0 && ($this->contentBytesRead + $bytesToRead) <= self::MAX_CONTENT_BYTES_PER_RUN) {
@@ -1414,29 +1529,6 @@ final class LocalScanner
         $hash = !is_link($filePath) && $this->withinScanRoots($filePath) && is_file($filePath) ? hash_file('sha256', $filePath) : false;
 
         return is_string($hash) ? $hash : '';
-    }
-
-    private function hasEmbeddedPhp(string $path): bool
-    {
-        if (is_link($path) || !is_file($path) || !is_readable($path) || preg_match('~\.(?:php[0-9]?|inc|phtml|phar)$~i', $path)) {
-            return false;
-        }
-        $prefix = file_get_contents($path, false, null, 0, 4096);
-        return is_string($prefix) && (stripos($prefix, '<?php') !== false || strpos($prefix, '<?=') !== false);
-    }
-
-    private function isTextCandidate(string $filePath): bool
-    {
-        $basename = strtolower(basename($filePath));
-        $extension = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
-
-        if ($basename === '.env' || strpos($basename, '.env.') === 0 || in_array($basename, ['.htaccess', '.user.ini', 'web.config'], true)
-            || ScanRuleEngine::isPhpIniFile($basename)) {
-            return true;
-        }
-
-        return (bool) preg_match('~^php[0-9]?$~', $extension)
-            || in_array($extension, ['phtml', 'phar', 'inc', 'js', 'css', 'html', 'htm', 'txt', 'log', 'sql', 'xml', 'json', 'md', 'bak', 'old', 'orig', 'save', 'swp'], true);
     }
 
     /**
@@ -1529,14 +1621,7 @@ final class LocalScanner
 
     private function relativePath(string $filePath): string
     {
-        $normalized = ScanRuleEngine::normalizePath($filePath);
-        $root = ScanRuleEngine::normalizePath($this->rootDir);
-
-        if ($root !== '' && strpos($normalized, $root . '/') === 0) {
-            return substr($normalized, strlen($root) + 1);
-        }
-
-        return $normalized;
+        return ScanFile::relative($filePath, $this->rootDir);
     }
 
     /**
@@ -1748,6 +1833,85 @@ final class LocalScanner
     }
 
     /**
+     * @param array<int,string> $paths
+     * @return array<string,array<string,mixed>>
+     */
+    private function knownFileRecords(array $paths): array
+    {
+        $failures = $this->repository->storageFailures();
+        $records = $this->repository->fileRecords($paths);
+        if (empty($records) && !$this->repository->available()) {
+            foreach ($paths as $path) {
+                $record = $this->repository->fileRecord($path);
+                if (is_array($record)) {
+                    $records[$path] = $record;
+                }
+            }
+        }
+        if ($this->repository->storageFailures() !== $failures) {
+            // Without the known hashes, a changed file would look new and lose its warning.
+            throw new TemporaryScanFailure('The saved file hashes could not be read from the database.');
+        }
+
+        return $records;
+    }
+
+    /**
+     * @param array<int,string> $paths
+     * @return array<int,string>
+     */
+    private function knownActiveIssuePaths(array $paths): array
+    {
+        $failures = $this->repository->storageFailures();
+        $active = $this->repository->activeScannerIssuePaths($paths);
+        if (empty($active) && !$this->repository->available()) {
+            foreach ($paths as $path) {
+                if ($this->repository->activeIssueCountForPath($path) > 0) {
+                    $active[] = $path;
+                }
+            }
+        }
+        if ($this->repository->storageFailures() !== $failures) {
+            return $this->activeIssuePathsWithoutRefusedNames($paths);
+        }
+
+        return $active;
+    }
+
+    /**
+     * One name that the database cannot compare makes the lookup of its whole group fail. Find that name, and treat it
+     * as a file with open findings, so it is scanned and does not stop the scan of the other files.
+     *
+     * @param array<int,string> $paths
+     * @return array<int,string>
+     */
+    private function activeIssuePathsWithoutRefusedNames(array $paths): array
+    {
+        $odd = array_values((array) preg_grep('~[^\x20-\x7E]~', $paths));
+        // Plain names always work, so when they fail too, the database has a problem.
+        $failures = $this->repository->storageFailures();
+        $active = $this->repository->activeScannerIssuePaths(array_diff($paths, $odd) ?: ['index.php']);
+        if ($odd === [] || $this->repository->storageFailures() !== $failures) {
+            throw new TemporaryScanFailure('The open scanner findings could not be read from the database.');
+        }
+        $groups = [$odd];
+        while ($groups !== []) {
+            $group = array_pop($groups);
+            $failures = $this->repository->storageFailures();
+            $found = $this->repository->activeScannerIssuePaths($group);
+            if ($this->repository->storageFailures() === $failures) {
+                $active = array_merge($active, $found);
+            } elseif (count($group) === 1) {
+                $active[] = $group[0];
+            } else {
+                array_push($groups, ...array_chunk($group, (int) ceil(count($group) / 2)));
+            }
+        }
+
+        return $active;
+    }
+
+    /**
      * Build a smaller progressive queue before the modal opens. This keeps the
      * second scan from walking every unchanged file through the visible batch
      * progress, while still reporting skipped files in the final result.
@@ -1759,26 +1923,12 @@ final class LocalScanner
     {
         $metadataList = $this->fileMetadataList($files);
         $paths = $this->metadataPaths($metadataList);
-        $fileRecords = $this->repository->fileRecords($paths);
-        if (empty($fileRecords) && !$this->repository->available()) {
-            foreach ($paths as $path) {
-                $record = $this->repository->fileRecord($path);
-                if (is_array($record)) {
-                    $fileRecords[$path] = $record;
-                }
-            }
-        }
+        $fileRecords = $this->knownFileRecords($paths);
 
-        $activeIssuePaths = $this->repository->activeScannerIssuePaths($paths);
-        if (empty($activeIssuePaths) && !$this->repository->available()) {
-            foreach ($paths as $path) {
-                if ($this->repository->activeIssueCountForPath($path) > 0) {
-                    $activeIssuePaths[] = $path;
-                }
-            }
-        }
+        $activeIssuePaths = $this->knownActiveIssuePaths($paths);
 
         $activeIssueLookup = array_fill_keys($activeIssuePaths, true);
+        $catchUp = $this->shadowCatchUp();
         $queued = [];
         $skipped = 0;
 
@@ -1803,7 +1953,8 @@ final class LocalScanner
             $currentSize = (int) ($file['size'] ?? 0);
             $preserveExistingBaseline = false;
 
-            if (is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !isset($activeIssueLookup[$path]) && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)) {
+            if (is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !isset($activeIssueLookup[$path]) && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)
+                && !($catchUp && $this->shadowCopyMissing($path, $knownHash, true))) {
                 $skipped++;
                 continue;
             }
@@ -1820,62 +1971,261 @@ final class LocalScanner
     }
 
     /**
-     * Populate a newly-created progressive scan job outside the initial admin
-     * request. This keeps recursive traversal out of the modal-open path while
-     * preserving the existing queue precheck and external-file-list behavior.
+     * List the folders first, then check the found files in groups. The lists are on disk and the checkpoint keeps
+     * only positions, so memory stays small and a stopped request continues from the last save.
      *
      * @param array<string,mixed> $job
-     * @return array<string,mixed>
+     * @return array<string,mixed> The job, with discovery_pending still set when time ran out.
      */
-    private function initializeProgressiveJobFiles(array $job): array
+    private function continueDiscovery(array $job, float $deadline): array
     {
-        $scopeDetails = isset($job['discovery_scopes']) && is_array($job['discovery_scopes']) ? $job['discovery_scopes'] : [];
-        $maxFiles = max(0, (int) ($job['discovery_max_files'] ?? 0));
-        $fileTypeContext = (string) ($job['discovery_file_type_context'] ?? FileTypeSettings::CONTEXT_MALWARE);
-        if (!in_array($fileTypeContext, [FileTypeSettings::CONTEXT_MALWARE, FileTypeSettings::CONTEXT_BACKUP], true)) {
-            $fileTypeContext = FileTypeSettings::CONTEXT_MALWARE;
+        $scanId = (string) ($job['scan_id'] ?? '');
+        $context = (string) ($job['discovery_file_type_context'] ?? '') === FileTypeSettings::CONTEXT_BACKUP
+            ? FileTypeSettings::CONTEXT_BACKUP : FileTypeSettings::CONTEXT_MALWARE;
+        $malware = $context === FileTypeSettings::CONTEXT_MALWARE;
+        $scopes = array_values((array) ($job['discovery_scopes'] ?? []));
+        // Folders can appear or go between two requests, but the queued scopes stay the same. Decide this once.
+        $job['whole_site'] = $job['whole_site'] ?? $this->coversWholeSite(array_column($scopes, 'id'));
+        $wholeSite = $malware && $job['whole_site'];
+        $precheck = !empty($job['discovery_precheck_queue']);
+        $fresh = !isset($job['discovery']) || !is_array($job['discovery']);
+        $state = ($fresh ? [] : $job['discovery']) + [
+            'folders' => 0, 'folders_read' => 0, 'found' => 0, 'found_read' => 0, 'files' => 0,
+            'found_count' => 0, 'queued' => 0, 'excluded' => 0, 'skipped' => 0, 'unreadable' => 0, 'records' => 0, 'active' => 0,
+        ];
+        $lists = [];
+        foreach (['folders', 'found', 'files'] as $name) {
+            $lists[$name] = $this->openDiscoveryList($scanId, $name, (int) $state[$name]);
         }
 
-        $precheckQueue = !empty($job['discovery_precheck_queue']);
-        $discovery = $this->discoverFiles($maxFiles, $scopeDetails, $fileTypeContext, $precheckQueue);
-        $discoveredFiles = isset($discovery['files']) && is_array($discovery['files']) ? array_values(array_map('strval', $discovery['files'])) : [];
-        $discoveredFileInfos = isset($discovery['file_infos']) && is_array($discovery['file_infos']) ? $discovery['file_infos'] : $discoveredFiles;
-        $queue = $precheckQueue
-            ? $this->prepareProgressiveFileQueue($discoveredFileInfos)
-            : [
-                'files' => $discoveredFiles,
-                'files_prechecked_skipped' => 0,
-                'baseline_records_loaded' => 0,
-                'active_issue_paths_loaded' => 0,
-            ];
-        $files = isset($queue['files']) && is_array($queue['files']) ? array_values(array_map('strval', $queue['files'])) : [];
-        $fileQueue = $this->prepareProgressiveJobFiles((string) ($job['scan_id'] ?? ''), $files);
-        $aggregate = isset($job['aggregate']) && is_array($job['aggregate']) ? $job['aggregate'] : $this->emptyProgressiveAggregate();
-        $aggregate['files_skipped'] = (int) ($queue['files_prechecked_skipped'] ?? 0) + (int) ($discovery['excluded'] ?? 0);
-        $aggregate['baseline_records_loaded'] = (int) ($queue['baseline_records_loaded'] ?? 0);
-        $aggregate['active_issue_paths_loaded'] = (int) ($queue['active_issue_paths_loaded'] ?? 0);
+        try {
+            if ($fresh) {
+                foreach ($scopes as $index => $scope) {
+                    $folder = (string) ($scope['absolute_path'] ?? '');
+                    if (!empty($scope['database']) || ($wholeSite && $scope['id'] !== 'root' && $this->resolvedPathInsideRoot($folder))) {
+                        continue;
+                    }
+                    if ($malware && is_link($folder) && is_dir($folder)) {
+                        $state['found'] += $this->appendDiscoveryList($lists['found'], [$folder]);
+                        ++$state['found_count'];
+                    } elseif ($this->withinScanRoots($folder) && is_dir($folder)) {
+                        $state['folders'] += $this->appendDiscoveryList($lists['folders'], [$index . ':' . $folder]);
+                    }
+                }
+            }
 
-        $job['unreadable_directories'] = $discovery['unreadable_directories'];
-        $job['truncated'] = !empty($discovery['truncated']);
-        $job['files'] = $fileQueue['files'];
-        $job['files_external'] = (bool) ($fileQueue['files_external'] ?? false);
-        $job['files_durable'] = (bool) ($fileQueue['files_durable'] ?? false);
-        $job['files_ref'] = (string) ($fileQueue['files_ref'] ?? '');
+            $savedAt = microtime(true);
+            while ($state['folders_read'] < $state['folders'] || $state['found_read'] < $state['found']) {
+                if ($state['folders_read'] < $state['folders']) {
+                    list($index, $folder) = explode(':', $this->readDiscoveryList($lists['folders'], $state['folders_read'], $state['folders'], 1)[0], 2);
+                    $scope = ['malware' => $malware] + ($scopes[(int) $index] ?? []);
+                    $this->listDiscoveryFolder($folder, (int) $index, $scope, !$wholeSite && !empty($scope['root_only']), $lists, $state);
+                    $job['files_discovered'] = $state['found_count'];
+                } else {
+                    $group = [];
+                    foreach ($this->readDiscoveryList($lists['found'], $state['found_read'], $state['found'], self::DISCOVERY_GROUP_FILES) as $path) {
+                        if ($this->fileTypeAllowed($path, $context)) {
+                            $group[] = $path;
+                        } else {
+                            ++$state['excluded'];
+                        }
+                    }
+                    if ($precheck) {
+                        $queue = $this->prepareProgressiveFileQueue($group);
+                        $group = $queue['files'];
+                        $state['skipped'] += $queue['files_prechecked_skipped'];
+                        $state['records'] += $queue['baseline_records_loaded'];
+                        $state['active'] += $queue['active_issue_paths_loaded'];
+                    }
+                    $state['files'] += $this->appendDiscoveryList($lists['files'], $group);
+                    $state['queued'] += count($group);
+                }
+
+                $now = microtime(true);
+                if ($now >= $deadline) {
+                    break;
+                }
+                if ($now - $savedAt >= self::DISCOVERY_SAVE_SECONDS) {
+                    $job['discovery'] = $state;
+                    $this->writeScanJob($job);
+                    $savedAt = $now;
+                }
+            }
+
+            $job['discovery'] = $state;
+            if ($state['folders_read'] < $state['folders'] || $state['found_read'] < $state['found']) {
+                return $job;
+            }
+            $files = $this->inlineDiscoveredFiles($lists['files'], $state);
+        } finally {
+            foreach ($lists as $handle) {
+                fclose($handle);
+            }
+        }
+
+        $aggregate = isset($job['aggregate']) && is_array($job['aggregate']) ? $job['aggregate'] : $this->emptyProgressiveAggregate();
+        $aggregate['files_skipped'] = $state['skipped'] + $state['excluded'];
+        $aggregate['baseline_records_loaded'] = $state['records'];
+        $aggregate['active_issue_paths_loaded'] = $state['active'];
+
+        $job['unreadable_directories'] = $state['unreadable'];
+        $job['truncated'] = false;
+        $job['files'] = $files ?? [];
+        $job['files_external'] = $files === null;
+        $job['files_durable'] = false;
+        $job['files_ref'] = $files === null ? basename($this->scanJobFileListPath($scanId)) : '';
         $job['files_byte_offset'] = 0;
-        $job['files_total'] = count($files);
-        $job['files_discovered'] = count($discoveredFiles);
-        $job['files_prechecked_skipped'] = (int) ($queue['files_prechecked_skipped'] ?? 0);
+        $job['files_total'] = $state['queued'];
+        $job['files_discovered'] = $state['found_count'] - $state['excluded'];
+        $job['files_prechecked_skipped'] = $state['skipped'];
         $job['cursor'] = 0;
         $job['aggregate'] = $aggregate;
         $job['discovery_pending'] = false;
         unset(
+            $job['discovery'],
             $job['discovery_scopes'],
             $job['discovery_file_type_context'],
             $job['discovery_max_files'],
             $job['discovery_precheck_queue']
         );
+        // The checkpoint must stop needing the lists before they are removed.
+        $this->writeScanJob($job);
+        foreach ($files === null ? ['folders', 'found'] : ['folders', 'found', 'files'] as $name) {
+            $this->deleteScanJobList($scanId, $name);
+        }
 
         return $job;
+    }
+
+    /**
+     * One folder is listed in one go, because the order of its entries can change between two requests.
+     *
+     * @param array<string,mixed> $scope
+     * @param array<string,resource> $lists
+     * @param array<string,int> $state
+     */
+    private function listDiscoveryFolder(string $folder, int $index, array $scope, bool $topOnly, array $lists, array &$state): void
+    {
+        clearstatcache(true, $folder);
+        if (!is_dir($folder)) {
+            return;
+        }
+        $handle = ScanFile::openFolder($folder);
+        if (!is_resource($handle)) {
+            ++$state['unreadable'];
+            return;
+        }
+        $folders = [];
+        $files = [];
+        try {
+            while (($entry = readdir($handle)) !== false) {
+                $path = rtrim($folder, '/\\') . '/' . $entry;
+                if ($entry === '.' || $entry === '..' || $this->shouldSkipPath($path, $scope)) {
+                    continue;
+                }
+                // Links are never followed; scans must stay within the resolved WordPress root.
+                $linked = is_link($path);
+                if (!$linked && is_dir($path)) {
+                    if (!$topOnly) {
+                        $folders[] = $index . ':' . $path;
+                    }
+                } elseif (is_file($path) || ($linked && !$topOnly && !empty($scope['malware']) && is_dir($path))) {
+                    $files[] = $path;
+                    ++$state['found_count'];
+                }
+                if (count($files) + count($folders) >= self::DISCOVERY_GROUP_FILES) {
+                    $state['found'] += $this->appendDiscoveryList($lists['found'], $files);
+                    $state['folders'] += $this->appendDiscoveryList($lists['folders'], $folders);
+                    $files = [];
+                    $folders = [];
+                }
+            }
+        } finally {
+            closedir($handle);
+        }
+        $state['found'] += $this->appendDiscoveryList($lists['found'], $files);
+        $state['folders'] += $this->appendDiscoveryList($lists['folders'], $folders);
+    }
+
+    /** @return resource */
+    private function openDiscoveryList(string $scanId, string $name, int $length)
+    {
+        $path = $this->scanJobListPath($scanId, $name, true);
+        $handle = $path !== '' && !is_link($path) ? fopen($path, 'c+b') : false;
+        if (!is_resource($handle)) {
+            throw new \RuntimeException('Scan file list could not be opened.');
+        }
+        chmod($path, 0600);
+        $stat = fstat($handle);
+        // Drop lines that a stopped request wrote after its last save.
+        if (!is_array($stat) || $stat['size'] < $length || !ftruncate($handle, $length)) {
+            fclose($handle);
+            throw new \RuntimeException('Scan file list is shorter than its checkpoint.');
+        }
+
+        return $handle;
+    }
+
+    /**
+     * @param resource $handle
+     * @param array<int,string> $values
+     */
+    private function appendDiscoveryList($handle, array $values): int
+    {
+        if ($values === []) {
+            return 0;
+        }
+        $lines = implode("\n", array_map('base64_encode', $values)) . "\n";
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Internal private scan queue file.
+        if (fseek($handle, 0, SEEK_END) !== 0 || fwrite($handle, $lines) !== strlen($lines)) {
+            throw new \RuntimeException('Scan file list could not be written completely.');
+        }
+
+        return strlen($lines);
+    }
+
+    /**
+     * @param resource $handle
+     * @return array<int,string>
+     */
+    private function readDiscoveryList($handle, int &$offset, int $length, int $limit): array
+    {
+        $values = [];
+        if (fseek($handle, $offset) !== 0) {
+            throw new \RuntimeException('Scan queue offset is unavailable.');
+        }
+        while ($offset < $length && count($values) < $limit) {
+            $line = fgets($handle, self::PROGRESSIVE_FILE_LIST_LINE_BYTES);
+            $value = is_string($line) && substr($line, -1) === "\n" ? base64_decode(substr($line, 0, -1), true) : false;
+            if (!is_string($value) || $value === '') {
+                throw new \RuntimeException('Scan queue contains an incomplete or invalid entry.');
+            }
+            $offset += strlen($line);
+            $values[] = $value;
+        }
+
+        return $values;
+    }
+
+    /**
+     * Keep a short queue inside the checkpoint.
+     *
+     * @param resource $handle
+     * @param array<string,int> $state
+     * @return array<int,string>|null Null when the queue stays on disk.
+     */
+    private function inlineDiscoveredFiles($handle, array $state): ?array
+    {
+        if ($state['queued'] > self::PROGRESSIVE_EXTERNAL_FILE_LIST_THRESHOLD || $state['files'] > 98304) {
+            return null;
+        }
+        $offset = 0;
+        $files = $this->readDiscoveryList($handle, $offset, $state['files'], self::PROGRESSIVE_EXTERNAL_FILE_LIST_THRESHOLD);
+        sort($files, SORT_STRING);
+        // The JSON checkpoint would silently change a name that is not valid text.
+        $json = preg_match('//u', implode("\n", $files)) === 1 ? wp_json_encode($files) : false;
+
+        return is_string($json) && strlen($json) <= 65536 ? $files : null;
     }
 
     /**
@@ -1884,28 +2234,15 @@ final class LocalScanner
      */
     private function processFileBatch(array $files, string $scanId, string $scanStartedAt, ?float $deadline = null, array $streamOffsets = []): array
     {
+        $this->shadowIndexFits = $this->shadowIndexFits();
         $metadataList = $this->fileMetadataList($files, true);
         $paths = $this->metadataPaths($metadataList);
-        $fileRecords = $this->repository->fileRecords($paths);
-        if (empty($fileRecords) && !$this->repository->available()) {
-            foreach ($paths as $path) {
-                $record = $this->repository->fileRecord($path);
-                if (is_array($record)) {
-                    $fileRecords[$path] = $record;
-                }
-            }
-        }
+        $fileRecords = $this->knownFileRecords($paths);
 
-        $activeIssuePaths = $this->repository->activeScannerIssuePaths($paths);
-        if (empty($activeIssuePaths) && !$this->repository->available()) {
-            foreach ($paths as $path) {
-                if ($this->repository->activeIssueCountForPath($path) > 0) {
-                    $activeIssuePaths[] = $path;
-                }
-            }
-        }
+        $activeIssuePaths = $this->knownActiveIssuePaths($paths);
 
         $activeIssueLookup = array_fill_keys($activeIssuePaths, true);
+        $catchUp = $this->shadowCatchUp();
         $issues = [];
         $activeThreatIds = [];
         $inspectedPaths = [];
@@ -1966,8 +2303,9 @@ final class LocalScanner
             $currentChanged = (string) ($file['metadata_changed_at'] ?? '');
             $currentSize = (int) ($file['size'] ?? 0);
             $preserveExistingBaseline = false;
+            $copyMissing = $catchUp && $this->shadowCopyMissing($path, $knownHash, !$hasActiveIssue && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION);
 
-            if (is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !$hasActiveIssue && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)) {
+            if (!$copyMissing && is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !$hasActiveIssue && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)) {
                 $filesSkipped++;
                 $addFileBytes($file);
                 $inputProcessed = $fileIndex + 1;
@@ -1976,6 +2314,9 @@ final class LocalScanner
 
             $hash = $this->fileHash($absolutePath);
             if ($hash === '') {
+                if ($copyMissing) {
+                    $this->noteShadowGap();
+                }
                 $filesSkipped++;
                 $addFileBytes($file);
                 $inputProcessed = $fileIndex + 1;
@@ -1988,6 +2329,9 @@ final class LocalScanner
                 if ($hash === $knownHash) {
                     $filesHashUnchanged++;
                     $file['hash'] = $hash;
+                    if ($copyMissing && $this->ensureTrustedShadow($path, $absolutePath, $hash, $file)) {
+                        $shadowCopiesCreated++;
+                    }
 
                     if ($this->resolveVerifiedCoreIssues($file, $hash) || $this->resolveVerifiedPluginIssues($file, $hash)) {
                         if (($known['engine_version'] ?? '') !== ScanRuleEngine::ENGINE_VERSION) {
@@ -2013,6 +2357,7 @@ final class LocalScanner
                 } else {
                     $file['hash'] = $hash;
                     if ($this->isOfficialCoreMatch($file)) {
+                        $this->noteMissingCopy($path, $hash);
                         $file['official_core_verified'] = true;
                         $this->repository->recordFileBaseline($file);
                         $this->repository->resolveVerifiedCoreFileIssues($path);
@@ -2024,6 +2369,7 @@ final class LocalScanner
                     }
 
                     if ($this->isOfficialPluginMatch($file)) {
+                        $this->noteMissingCopy($path, $hash);
                         $file['official_plugin_verified'] = true;
                         $this->repository->recordFileBaseline($file);
                         $this->repository->resolveVerifiedCoreFileIssues($path);
@@ -2036,8 +2382,7 @@ final class LocalScanner
 
                     $filesChanged++;
                     // A guarded data log still goes through the entire content scan below.
-                    if (!$this->isProtectedJsonLog($path, $absolutePath, $hash)
-                        && !$this->isPhpErrorLogAppend($path, $absolutePath, $hash, $currentSize, $knownHash, $knownSize)) {
+                    if (!ScanFile::isExpectedChange($file, $hash, $knownHash, $knownSize)) {
                         $preserveExistingBaseline = true;
                         $integrityIssue = $this->fileModifiedIssue($file, $knownHash);
                         $issues[] = $integrityIssue;
@@ -2079,10 +2424,13 @@ final class LocalScanner
             }
 
             $streamComplete = true;
+            $stored = true;
+            $outOfTime = false;
             if (!empty($payload['content_stream']) && method_exists($this->engine, 'evaluateFileStreamProgress')) {
                 $saved = $streamOffsets[$path] ?? [];
                 $valid = ($saved['hash'] ?? '') === $hash && ($saved['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION;
                 $streamOffset = $valid ? max(0, (int) ($saved['offset'] ?? 0)) : 0;
+                $stored = !$valid || empty($saved['unsaved']);
                 $payload['scan_indicators'] = $valid ? (array) ($saved['scan_indicators'] ?? []) : [];
                 $stream = $this->engine->evaluateFileStreamProgress($payload, $deadline, $streamOffset);
                 if (!empty($stream['read_failed'])) {
@@ -2092,7 +2440,9 @@ final class LocalScanner
                     continue;
                 }
                 $evaluatedIssues = isset($stream['issues']) && is_array($stream['issues']) ? $stream['issues'] : [];
-                $streamComplete = !empty($stream['complete']);
+                $outOfTime = $valid && !empty($saved['out_of_time']);
+                // A file that ran out of time was read to its end, so it is not resumed.
+                $streamComplete = !empty($stream['complete']) || (int) ($stream['next_offset'] ?? 0) >= (int) ($file['size'] ?? 0);
                 if (!$streamComplete) {
                     $streamResume = [
                         'path' => $path,
@@ -2100,6 +2450,7 @@ final class LocalScanner
                         'engine_version' => ScanRuleEngine::ENGINE_VERSION,
                         'scan_indicators' => (array) ($stream['scan_indicators'] ?? []),
                         'hash' => $hash,
+                        'unsaved' => !$stored,
                     ];
                     $streamResumeIndex = $fileIndex;
                 }
@@ -2108,27 +2459,40 @@ final class LocalScanner
             } else {
                 $evaluatedIssues = $this->engine->evaluateFile($payload);
             }
+            $outOfTime = $outOfTime || $this->engine->ranOutOfTime();
             foreach ($evaluatedIssues as $issue) {
                 $issue['content_hash'] = $hash;
                 $issues[] = $issue;
                 $activeThreatIds[] = (string) ($issue['threat_id'] ?? '');
-                $this->persistIssue($issue);
+                $stored = $this->persistIssue($issue) && $stored;
             }
 
             if (!$streamComplete) {
+                $streamResume['unsaved'] = !$stored;
+                $streamResume['out_of_time'] = $outOfTime;
                 $timeLimited = true;
                 break;
             }
 
+            if (!$stored) {
+                // A trusted baseline would hide the finding that could not be saved from the next scan.
+                $preserveExistingBaseline = true;
+                $this->repository->requireRescan($path);
+            }
             if (!$preserveExistingBaseline) {
                 $payload['engine_version'] = ScanRuleEngine::ENGINE_VERSION;
                 $this->repository->recordFileBaseline($payload);
             }
-            if (!$preserveExistingBaseline && $this->ensureTrustedShadow($path, $absolutePath, $hash, $payload)) {
+            if (!$preserveExistingBaseline && $this->ensureTrustedShadow($path, $absolutePath, $hash, $payload, $knownHash !== '' && ($hasActiveIssue || $evaluatedIssues))) {
                 $shadowCopiesCreated++;
             }
 
-            $inspectedPaths[] = $path;
+            if ($outOfTime) {
+                // Not every rule ran: keep the stored findings open and check the file again in the next scan.
+                $this->repository->requireRescan($path);
+            } else {
+                $inspectedPaths[] = $path;
+            }
             $filesScanned++;
             $addFileBytes($file);
             $inputProcessed = $fileIndex + 1;
@@ -2172,15 +2536,9 @@ final class LocalScanner
     {
         $metadataList = $this->fileMetadataList($files);
         $paths = $this->metadataPaths($metadataList);
-        $fileRecords = $this->repository->fileRecords($paths);
-        if (empty($fileRecords) && !$this->repository->available()) {
-            foreach ($paths as $path) {
-                $record = $this->repository->fileRecord($path);
-                if (is_array($record)) {
-                    $fileRecords[$path] = $record;
-                }
-            }
-        }
+        $fileRecords = $this->knownFileRecords($paths);
+        $catchUp = $this->shadowCatchUp();
+        $activeIssueLookup = $catchUp ? array_fill_keys($this->knownActiveIssuePaths($paths), true) : [];
 
         $filesScanned = 0;
         $filesSkipped = 0;
@@ -2221,7 +2579,9 @@ final class LocalScanner
             $currentChanged = (string) ($file['metadata_changed_at'] ?? '');
             $currentSize = (int) ($file['size'] ?? 0);
 
-            if (is_array($known) && $knownHash !== '' && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)) {
+            $copyMissing = $catchUp && $this->shadowCopyMissing($path, $knownHash, !isset($activeIssueLookup[$path]) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION);
+            $unchanged = is_array($known) && $knownHash !== '' && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged);
+            if ($unchanged && !$copyMissing) {
                 $filesSkipped++;
                 $addFileBytes($file);
                 continue;
@@ -2229,6 +2589,9 @@ final class LocalScanner
 
             $hash = $this->fileHash($absolutePath);
             if ($hash === '') {
+                if ($copyMissing) {
+                    $this->noteShadowGap();
+                }
                 $filesSkipped++;
                 $addFileBytes($file);
                 continue;
@@ -2241,7 +2604,12 @@ final class LocalScanner
 
                 if ($hash === $knownHash) {
                     $filesHashUnchanged++;
-                    $this->repository->recordFileBaseline($file);
+                    if ($copyMissing && $this->ensureTrustedShadow($path, $absolutePath, $hash, $file)) {
+                        $shadowCopiesCreated++;
+                    }
+                    if (!$unchanged) {
+                        $this->repository->recordFileBaseline($file);
+                    }
                     $filesSkipped++;
                     $addFileBytes($file);
                     continue;
@@ -2374,10 +2742,25 @@ final class LocalScanner
     }
 
     /** @param array<string,mixed> $issue */
-    private function persistIssue(array $issue): void
+    private function persistIssue(array $issue): bool
     {
         $this->archiveScanIssue($issue);
+        $failures = $this->repository->storageFailures();
         $this->repository->upsertIssue($issue);
+        if ($this->repository->storageFailures() === $failures) {
+            return true;
+        }
+        if ($this->unsavedFindings++ === 0) {
+            $this->unsavedPath = ScanFile::text(substr((string) ($issue['affected_path'] ?? ''), 0, 200));
+        }
+
+        return false;
+    }
+
+    private function unsavedFindingsMessage(int $count, string $path): string
+    {
+        /* translators: 1: number of findings, 2: file path. */
+        return sprintf(__('%1$d scanner findings could not be saved in the database. First affected item: %2$s.', 'xerotact-shield-x-security'), $count, $path);
     }
 
     /** @param array<string,mixed> $issue */
@@ -2519,6 +2902,9 @@ final class LocalScanner
      */
     private function completeProgressiveScan(array $job): array
     {
+        if (!empty($job['shadow_copies_skipped'])) {
+            $this->logShadowMemoryWarning();
+        }
         $aggregate = isset($job['aggregate']) && is_array($job['aggregate']) ? $job['aggregate'] : $this->emptyProgressiveAggregate();
         $issues = isset($aggregate['issues']) && is_array($aggregate['issues']) ? $aggregate['issues'] : [];
         $issuesFound = (int) ($aggregate['issues_found'] ?? count($issues));
@@ -2539,10 +2925,11 @@ final class LocalScanner
 
         $result = [
             'scan_id' => (string) ($job['scan_id'] ?? ''),
-            'status' => !empty($job['database_state']['unread_rows']) || !empty($job['unreadable_directories']) ? 'partial' : 'completed',
+            'status' => !empty($job['database_state']['unread_rows']) || !empty($job['unreadable_directories']) || !empty($job['unsaved_findings']) ? 'partial' : 'completed',
             'unreadable_directories' => (int) ($job['unreadable_directories'] ?? 0),
             'database_unread_rows' => (int) ($job['database_state']['unread_rows'] ?? 0),
-            'error' => trim(($job['database_state']['error'] ?? '') . (!empty($job['unreadable_directories']) ? ' Some directories could not be read.' : '')),
+            'error' => trim(($job['database_state']['error'] ?? '') . (!empty($job['unreadable_directories']) ? ' Some directories could not be read.' : '')
+                . (!empty($job['unsaved_findings']) ? ' ' . $this->unsavedFindingsMessage((int) $job['unsaved_findings'], (string) ($job['unsaved_path'] ?? '')) : '')),
             'engine_version' => ScanRuleEngine::ENGINE_VERSION,
             'smart_mode' => 'mtime_hash_incremental',
             'scan_mode' => (string) ($job['scan_mode'] ?? 'scan'),
@@ -2564,6 +2951,8 @@ final class LocalScanner
             'baseline_records_loaded' => (int) ($aggregate['baseline_records_loaded'] ?? 0),
             'active_issue_paths_loaded' => (int) ($aggregate['active_issue_paths_loaded'] ?? 0),
             'shadow_copies_created' => (int) ($aggregate['shadow_copies_created'] ?? 0),
+            'shadow_copies_skipped' => !empty($job['shadow_copies_skipped']),
+            'whole_site' => !empty($job['whole_site']),
             'shadow_changes_pending' => (int) ($aggregate['shadow_changes_pending'] ?? 0),
             'shadow_changed_items' => $this->shadowChangedItemSummaries(isset($aggregate['shadow_changed_items']) && is_array($aggregate['shadow_changed_items']) ? $aggregate['shadow_changed_items'] : []),
             'database_selected' => !empty($job['database_selected']),
@@ -2586,6 +2975,9 @@ final class LocalScanner
             'result_storage' => $this->scanResults ? ['format' => 'shieldx-scan-records-v1', 'scan_id' => (string) $job['scan_id']] : null,
             'shadow_items_external' => $this->scanResults !== null,
         ];
+        if ($this->shadowCopies && $result['status'] === 'completed' && !$result['shadow_copies_skipped'] && !empty($job['whole_site'])) {
+            $this->closeShadowGap((string) ($job['scan_started_at'] ?? ''));
+        }
 
         return $result;
     }
@@ -2646,6 +3038,7 @@ final class LocalScanner
             'database_items_scanned' => (int) ($aggregate['database_items_scanned'] ?? 0),
             'error' => (string) ($job['error'] ?? ''),
             'recovery_required' => !empty($job['recovery_required']),
+            'retry_pending' => !empty($job['retry_pending']),
         ];
         if ($databaseRunning) {
             $state['indeterminate'] = true;
@@ -2671,70 +3064,6 @@ final class LocalScanner
         }
 
         return $state;
-    }
-
-    /**
-     * @param array<int,string> $files
-     * @return array{files:array<int,string>,files_external:bool,files_durable:bool,files_ref:string}
-     */
-    private function prepareProgressiveJobFiles(string $scanId, array $files): array
-    {
-        $files = array_values(array_map('strval', $files));
-        $inline = count($files) <= self::PROGRESSIVE_EXTERNAL_FILE_LIST_THRESHOLD ? wp_json_encode($files) : false;
-        if (is_string($inline) && strlen($inline) <= 65536) {
-            return [
-                'files' => $files,
-                'files_external' => false,
-                'files_durable' => false,
-                'files_ref' => '',
-            ];
-        }
-
-        // Keep all queues larger than the small inline view on disk. This
-        // prevents a WordPress-option chunk count or JSON payload size from
-        // becoming an implicit total-work ceiling; old durable option queues
-        // are still readable through readDurableProgressiveJobFiles().
-        $path = $this->scanJobFileListPath($scanId, true);
-        if ($path === '') {
-            throw new \RuntimeException('The scan file list path is unavailable.');
-        }
-        $temporary = FileStorage::temporaryFile(dirname($path), 'scan-files-');
-        if (!is_string($temporary)) {
-            throw new \RuntimeException('Scan file list temporary file could not be created.');
-        }
-
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Internal private scan queue file; large queues stay out of repeatedly rewritten job JSON.
-        $handle = fopen($temporary, 'wb');
-        if (!is_resource($handle)) {
-            throw new \RuntimeException('Scan file list could not be opened.');
-        }
-
-        try {
-            foreach ($files as $file) {
-                $line = base64_encode($file) . "\n";
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Internal private scan queue file.
-                if (fwrite($handle, $line) !== strlen($line)) {
-                    throw new \RuntimeException('Scan file list could not be written completely.');
-                }
-            }
-        } finally {
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Internal private scan queue file.
-            fclose($handle);
-        }
-
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Defense-in-depth for private scan queue metadata.
-        chmod($temporary, 0600);
-        // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Atomic replacement inside SHIELD-X private storage.
-        if (!rename($temporary, $path)) {
-            throw new \RuntimeException('Scan file list could not be committed atomically.');
-        }
-
-        return [
-            'files' => [],
-            'files_external' => true,
-            'files_durable' => false,
-            'files_ref' => basename($path),
-        ];
     }
 
     /**
@@ -2836,11 +3165,26 @@ final class LocalScanner
 
     private function scanJobFileListPath(string $scanId, bool $forWrite = false): string
     {
+        return $this->scanJobListPath($scanId, 'files', $forWrite);
+    }
+
+    private function scanJobListPath(string $scanId, string $name, bool $forWrite = false): string
+    {
         if (preg_match('/^[a-f0-9]{32}$/', $scanId) !== 1) {
             throw new \RuntimeException('Invalid scan job id.');
         }
 
-        return ($this->storage ?: FileStorage::fromWordPress())->sensitiveFile($this->scanJobDirectory() . '/' . strtolower($scanId) . '.files', $forWrite);
+        return ($this->storage ?: FileStorage::fromWordPress())->sensitiveFile($this->scanJobDirectory() . '/' . strtolower($scanId) . '.' . $name, $forWrite);
+    }
+
+    private function deleteScanJobList(string $scanId, string $name): void
+    {
+        $path = $this->scanJobListPath($scanId, $name);
+        $this->deleteScanJobFile($path);
+        // Fallback storage keeps one option for each protected file name.
+        if (basename($path) !== $scanId . '.' . $name && !is_file($path) && function_exists('delete_option')) {
+            delete_option('shieldx_private_name_' . hash('sha256', $this->scanJobDirectory() . '/' . $scanId . '.' . $name));
+        }
     }
 
     /**
@@ -2972,6 +3316,12 @@ final class LocalScanner
             if ($queueHash !== null) {
                 $this->archiveScanFile($queue, $directory . '/queue.files', $queueHash);
             }
+            foreach (['folders', 'found'] as $name) {
+                $list = $this->scanJobListPath($scanId, $name);
+                if (is_file($list)) {
+                    $this->archiveScanFile($list, $directory . '/discovery.' . $name, (string) hash_file('sha256', $list));
+                }
+            }
             $this->archiveScanFile($path, $directory . '/checkpoint.json', $checkpointHash);
             $retirement = [
                 'scan_id' => $scanId,
@@ -3025,16 +3375,12 @@ final class LocalScanner
         $this->durableJobs->delete('scan', $scanId);
         $this->durableJobs->delete('scan_queue', $scanId);
         try {
-            $paths = [
-                $this->scanJobPath($scanId),
-                $this->scanJobFileListPath($scanId),
-            ];
+            $this->deleteScanJobFile($this->scanJobPath($scanId));
+            foreach (['files', 'folders', 'found'] as $name) {
+                $this->deleteScanJobList($scanId, $name);
+            }
         } catch (\Throwable $error) {
             return;
-        }
-
-        foreach ($paths as $path) {
-            $this->deleteScanJobFile($path);
         }
     }
 
@@ -3094,6 +3440,7 @@ final class LocalScanner
         $cutoff = time() - self::PROGRESSIVE_JOB_TIMEOUT_SECONDS;
         $directory = $this->scanJobDirectory();
         $jobFiles = glob($directory . '/*.json');
+        $blocked = [];
         if (is_array($jobFiles)) {
             foreach ($jobFiles as $file) {
                 $scanId = strtolower((string) preg_replace('/\.json$/', '', FileStorage::logicalFilename((string) $file)));
@@ -3117,6 +3464,9 @@ final class LocalScanner
                         continue;
                     }
                     $job = $this->readScanJob($scanId);
+                    if ($this->stoppedForGood($scanId, $job)) {
+                        $blocked[$scanId] = (float) ($job['started_at'] ?? 0);
+                    }
                     // Unreadable, oversized and tampered state needs recovery, not
                     // deletion. Its queue and findings can still be useful.
                     if (!is_array($job) || !empty($job['recovery_required']) || (string) ($job['status'] ?? '') === 'paused') {
@@ -3153,11 +3503,17 @@ final class LocalScanner
             }
         }
 
-        $queueFiles = glob($directory . '/*.files');
-        if (is_array($queueFiles)) {
+        // A lasting fault blocks one job on every scheduled run. Keep the newest for review.
+        arsort($blocked);
+        foreach (array_keys(array_slice($blocked, self::BLOCKED_JOBS_KEPT, null, true)) as $scanId) {
+            $this->deleteBlockedJob((string) $scanId, $cutoff);
+        }
+
+        $queueFiles = array_merge(glob($directory . '/*.files') ?: [], glob($directory . '/*.folders') ?: [], glob($directory . '/*.found') ?: []);
+        if ($queueFiles !== []) {
             foreach ($queueFiles as $file) {
                 $modified = @filemtime((string) $file);
-                $scanId = strtolower((string) preg_replace('/\.files$/', '', FileStorage::logicalFilename((string) $file)));
+                $scanId = strtolower((string) preg_replace('/\.(?:files|folders|found)$/', '', FileStorage::logicalFilename((string) $file)));
                 if (preg_match('/^[a-f0-9]{32}$/', $scanId) !== 1 || $scanId === strtolower($activeScanId) || !is_int($modified) || $modified > $cutoff || is_file($this->scanJobPath($scanId))) {
                     continue;
                 }
@@ -3178,6 +3534,43 @@ final class LocalScanner
 
         // Creation time cannot identify an abandoned scan: a healthy worker
         // can keep advancing an old job. Reap only the locked stale checkpoints.
+    }
+
+    /**
+     * True only for a job with a valid checkpoint and the marker of a failed batch. It never runs again. A damaged or
+     * changed checkpoint is not included, because it needs a review.
+     *
+     * @param array<string,mixed>|null $job
+     */
+    private function stoppedForGood(string $scanId, ?array $job): bool
+    {
+        return is_array($job) && !empty($job['recovery_required']) && isset($job['scan_started_at'])
+            && is_file($this->scanJobPath($scanId) . '.blocked');
+    }
+
+    private function deleteBlockedJob(string $scanId, int $cutoff): void
+    {
+        $lock = $this->lockScanJob($scanId);
+        if (!is_resource($lock)) {
+            return;
+        }
+        try {
+            $path = $this->scanJobPath($scanId);
+            clearstatcache(true, $path);
+            $modified = @filemtime($path);
+            if (!is_int($modified) || $modified > $cutoff || !$this->stoppedForGood($scanId, $this->readScanJob($scanId))) {
+                return;
+            }
+            $this->deleteScanJob($scanId);
+            clearstatcache(true, $path);
+            // Without the marker, a checkpoint that is still there would run again.
+            if (!is_file($path)) {
+                $this->deleteScanJobFile($path . '.blocked');
+            }
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
     }
 
     /**
@@ -3256,6 +3649,116 @@ final class LocalScanner
         return function_exists('wp_salt') ? (string) wp_salt('auth') : 'shieldx-scan-job';
     }
 
+    /**
+     * One index file lists every shadow copy and is read whole, which takes about ten times its size. A malware
+     * scan must finish on a site where that does not fit, so it then works without new shadow copies.
+     */
+    private function shadowIndexFits(): bool
+    {
+        $limit = \ShieldX\Core\EnvironmentDetector::parseSizeToBytes((string) ini_get('memory_limit'));
+        if (!$this->shadowCopies || $limit <= 0) {
+            return true;
+        }
+        $this->memoryBeforeShadows = $this->memoryBeforeShadows ?: memory_get_usage(true);
+        $index = ($this->storage ?: FileStorage::fromWordPress())->sensitiveFile($this->shadowCopies->shadowDirectory() . '/index.json');
+        clearstatcache(true, $index);
+        $size = is_file($index) ? (int) filesize($index) : 0;
+
+        // The spare room is for the entries that one batch adds. A small index needs less of it.
+        return $this->memoryBeforeShadows + $size * 10 + min(16777216, 5242880 + $size * 10) < $limit;
+    }
+
+    private function startShadowTracking(string $context, bool $skipped): void
+    {
+        $this->shadowContext = $context;
+        $this->shadowCopiesSkipped = $skipped;
+        $this->shadowIndexFits = true;
+        $this->shadowGapNoted = false;
+        $this->shadowCatchUpAllowed = true;
+    }
+
+    /** @return array<string,int> */
+    private function shadowGap(): array
+    {
+        $gap = get_option(self::SHADOW_GAP_OPTION, []);
+
+        return is_array($gap) ? $gap : [];
+    }
+
+    /** Remember that a trusted file has no shadow copy, so a later scan does not skip it as unchanged. */
+    private function noteShadowGap(): void
+    {
+        if (!$this->shadowGapNoted) {
+            $this->shadowGapNoted = true;
+            update_option(self::SHADOW_GAP_OPTION, [$this->shadowContext => time()] + $this->shadowGap(), false);
+        }
+    }
+
+    /** An official update gets a new baseline here and is skipped afterwards, so a later scan must make its copy. */
+    private function noteMissingCopy(string $path, string $hash): void
+    {
+        if ($this->shadowCopies && (!$this->shadowIndexFits || $this->shadowCopies->needsTrustedCopy($path, $hash))) {
+            $this->noteShadowGap();
+        }
+    }
+
+    /** Only a scan of the whole site that started after the last gap proves that every file was checked. */
+    private function closeShadowGap(string $scanStartedAt): void
+    {
+        $gap = $this->shadowGap();
+        $types = $this->fileTypes->selected($this->shadowContext);
+        $open = [];
+        foreach ($gap as $context => $time) {
+            // The Backup page scan does not enter other folders in the site root, so it cannot stand in for a malware scan.
+            $covered = $context === $this->shadowContext || ($this->shadowContext === FileTypeSettings::CONTEXT_MALWARE
+                && !array_diff($this->fileTypes->selected((string) $context), $types));
+            if (!$covered || (int) $time >= (int) strtotime($scanStartedAt)) {
+                $open[$context] = $time;
+            }
+        }
+        if ($open !== $gap) {
+            $open ? update_option(self::SHADOW_GAP_OPTION, $open, false) : delete_option(self::SHADOW_GAP_OPTION);
+        }
+    }
+
+    /** True when an earlier scan left files without a shadow copy and the index now fits in memory. */
+    private function shadowCatchUp(): bool
+    {
+        $gap = $this->shadowCopies ? $this->shadowGap() : [];
+        if ($gap === [] || $this->shadowIndexFits()) {
+            return $gap !== [] && $this->shadowCatchUpAllowed;
+        }
+        $this->shadowCopiesSkipped = true;
+        if (isset($gap[$this->shadowContext])) {
+            $this->noteShadowGap();
+        }
+
+        return false;
+    }
+
+    /** @param bool $clean The known content passed the current rules and has no open finding. */
+    private function shadowCopyMissing(string $path, string $knownHash, bool $clean): bool
+    {
+        if ($knownHash === '' || !$this->shadowCopies || !$this->shadowCopies->needsTrustedCopy($path, $knownHash)) {
+            return false;
+        }
+        if (!$clean) {
+            $this->noteShadowGap();
+        }
+
+        return $clean;
+    }
+
+    public static function shadowMemoryWarning(): string
+    {
+        return __('The scan checked the files, but some shadow copies and shadow changes were not saved because the PHP memory limit is too low. Raise the PHP memory limit and scan again.', 'xerotact-shield-x-security');
+    }
+
+    private function logShadowMemoryWarning(): void
+    {
+        \ShieldX\Support\ErrorLog::write('SHIELD-X scan finished, but the PHP memory limit is too low to save all shadow copies and shadow changes on this site.');
+    }
+
     private function beginShadowIndexBatch(): bool
     {
         if (!$this->shadowCopies) {
@@ -3276,18 +3779,31 @@ final class LocalScanner
 
     /**
      * @param array<string,mixed> $metadata
+     * @param bool $openFinding A known file with an open finding must not become a trusted copy.
      */
-    private function ensureTrustedShadow(string $path, string $absolutePath, string $hash, array $metadata): bool
+    private function ensureTrustedShadow(string $path, string $absolutePath, string $hash, array $metadata, bool $openFinding = false): bool
     {
         if (!$this->shadowCopies || $path === '' || $absolutePath === '' || $hash === '') {
             return false;
         }
+        if (!$this->shadowIndexFits) {
+            $this->shadowCopiesSkipped = true;
+            $this->noteShadowGap();
+            return false;
+        }
 
-        if ($this->shadowCopies->hasTrustedCopy($path)) {
+        if (!$this->shadowCopies->needsTrustedCopy($path, $hash)) {
+            return false;
+        }
+        if ($openFinding) {
+            $this->noteShadowGap();
             return false;
         }
 
         $result = $this->shadowCopies->ensureTrusted($path, $absolutePath, $hash, $metadata);
+        if (empty($result['ok']) && $this->shadowGap() !== []) {
+            $this->noteShadowGap();
+        }
 
         return !empty($result['ok']);
     }
@@ -3298,6 +3814,10 @@ final class LocalScanner
     private function markShadowChange(array $file, string $knownHash, string $scanId, string $scanStartedAt): ?array
     {
         if (!$this->shadowCopies) {
+            return null;
+        }
+        if (!$this->shadowIndexFits) {
+            $this->shadowCopiesSkipped = true;
             return null;
         }
 
@@ -3361,18 +3881,7 @@ final class LocalScanner
         $unverified = $this->coreVerificationUnavailable && $this->coreVerifier && $this->coreVerifier->isCorePath($path)
             ? '; the official WordPress files were unavailable for comparison, so a WordPress update can also cause this change' : '';
 
-        return [
-            'rule_id' => 'SX-SCAN-INTEGRITY-001',
-            'type' => 'file_modified',
-            'severity' => 'medium',
-            'status' => 'active',
-            'source' => 'scanner',
-            'description' => 'Tracked file hash changed from the first SHIELD-X baseline.',
-            'affected_path' => $path,
-            'content_hash' => (string) ($file['hash'] ?? ''),
-            'evidence' => 'baseline ' . substr($knownHash, 0, 12) . ' -> current ' . substr((string) ($file['hash'] ?? ''), 0, 12) . $unverified,
-            'threat_id' => 'sx-' . substr(sha1('SX-SCAN-INTEGRITY-001|' . $path), 0, 29),
-        ];
+        return ScanFile::modifiedIssue($file, $knownHash, $unverified);
     }
 
     /**

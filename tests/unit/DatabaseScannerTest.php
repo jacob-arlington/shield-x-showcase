@@ -387,6 +387,42 @@ final class DatabaseScannerTest extends TestCase
         }
     }
 
+    public function testIssue1326OneReviewedAdministratorCanBeAccepted(): void
+    {
+        $GLOBALS['shieldx_test_options'] = ['shieldx_db_admin_baseline' => [1]];
+        $wpdb = new DatabaseScannerFakeWpdb();
+        foreach ([1 => 'owner', 2 => 'maria', 3 => 'intruder'] as $id => $login) {
+            $wpdb->adminRows[] = ['ID' => $id, 'user_login' => $login, 'user_email' => $login . '@example.com', 'user_pass' => 'hash-' . $id, 'user_registered' => '2026-01-01 00:00:00', 'capabilities' => serialize(['administrator' => true])];
+        }
+        $rules = static function (array $row) use ($wpdb): array {
+            $paths = [];
+            $inspect = new \ReflectionMethod(DatabaseScanner::class, 'inspectDeepAdministrator');
+            if (PHP_VERSION_ID < 80100) {
+                $inspect->setAccessible(true);
+            }
+
+            return $inspect->invokeArgs(new DatabaseScanner($wpdb), [$row, &$paths]);
+        };
+        $rules($wpdb->adminRows[0]);
+        $finding = $rules($wpdb->adminRows[1])[0];
+        self::assertSame('SX-DB-USER-001', $finding['rule_id']);
+        self::assertTrue(DatabaseScanner::acceptsCurrentState('SX-DB-USER-001'));
+        $scanner = new DatabaseScanner($wpdb);
+
+        $reviewed = $wpdb->adminRows[1];
+        self::assertFalse($scanner->acceptCurrentState('db:users:2', 'A finding of the old version has no state tag.'));
+        $wpdb->adminRows[1]['user_pass'] = 'changed after the review';
+        self::assertFalse($scanner->acceptCurrentState('db:users:2', $finding['evidence']));
+        self::assertSame([1], get_option('shieldx_db_admin_baseline'));
+
+        $wpdb->adminRows[1] = $reviewed;
+        self::assertTrue($scanner->acceptCurrentState('db:users:2', $finding['evidence']));
+        self::assertSame([1, 2], get_option('shieldx_db_admin_baseline'));
+        self::assertSame([], $rules($wpdb->adminRows[1]));
+        self::assertSame(['SX-DB-USER-001'], array_column($rules($wpdb->adminRows[2]), 'rule_id'), 'Another unknown administrator is still reported.');
+        self::assertSame(['SX-DB-USER-003'], array_column($rules(['user_pass' => 'taken over'] + $wpdb->adminRows[1]), 'rule_id'));
+    }
+
     public function testAdminUserEvidenceHashesLoginAndEmail(): void
     {
         $wpdb = new DatabaseScannerFakeWpdb();

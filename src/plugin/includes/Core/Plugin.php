@@ -41,6 +41,7 @@ use ShieldX\Security\LoginSecurity;
 use ShieldX\Security\MinimalWaf;
 use ShieldX\Security\VirtualPatchRepository;
 use ShieldX\Security\RateLimiter;
+use ShieldX\Security\RateLimitOptionStore;
 use ShieldX\Security\RateLimitSettings;
 use ShieldX\Security\ReputationFeed;
 use ShieldX\Security\TwoFactor;
@@ -454,6 +455,7 @@ final class Plugin
         add_action('admin_init', [\ShieldX\Maintenance\DatabaseRestoreMaintenance::class, 'removeExpired'], 0);
         add_action('admin_init', [$this, 'bootstrapAddonRequestHooks'], 0);
         add_action('admin_init', [$this, 'validateCurrentAdminSession'], 5);
+        add_action('admin_init', [Uninstaller::class, 'rememberRecoverySite'], 20);
         add_action('admin_init', [$this, 'registerPrivacyPolicyContent']);
         add_action('admin_init', [$this, 'registerAdminAuditHooks']);
         add_filter('wp_privacy_personal_data_exporters', [$privacyManager, 'registerExporters']);
@@ -469,6 +471,7 @@ final class Plugin
         add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledBackupRunner::class, 'retryContinuation']);
         add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledRestorePointRunner::class, 'retryContinuation']);
         add_action('shieldx_hourly_maintenance', [$this, 'maintenance']);
+        add_action('shieldx_hourly_maintenance', [Uninstaller::class, 'rememberRecoverySite']);
         add_action('shieldx_temp_cleanup', [$this, 'runScheduledTempCleanup']);
         add_action('shieldx_settings_imported', [$this, 'clearStatusCache']);
         add_action('shieldx_settings_updated', [$this, 'clearStatusCache']);
@@ -2399,7 +2402,7 @@ final class Plugin
      */
     public function recordLoginFailure($username, $error = null): void
     {
-        if ($error instanceof \WP_Error && in_array($error->get_error_code(), ['shieldx_login_pressure', 'shieldx_human_challenge_required'], true)) {
+        if ($error instanceof \WP_Error && in_array($error->get_error_code(), ['shieldx_login_pressure', 'shieldx_human_challenge_required', 'shieldx_2fa_prompt'], true)) {
             return;
         }
         if (!$this->rateLimitSettings()->loginProtectionEnabled() || !is_scalar($username)) {
@@ -2515,69 +2518,45 @@ final class Plugin
             $rules = array_values(array_filter(array_map('strval', $result['rules'])));
         }
 
-        $blockId = $this->wafRuleTemporaryBlockId($ip);
         $reason = sprintf(
             'Automatic WAF temporary block for %d minutes after rules: %s.',
             $minutes,
             !empty($rules) ? implode(', ', array_slice($rules, 0, 5)) : 'rule_match'
         );
-        $settings = $this->wafSettings()->all();
-        $blocks = isset($settings['temporary_blocks']) && is_array($settings['temporary_blocks']) ? $settings['temporary_blocks'] : [];
-        $replaced = false;
-        $storedExpiresAt = $expiresAt;
+        $stored = null;
+        try {
+            // Another visitor or an administrator can save this option while this request runs.
+            // Change only the block list in the current row, and never overwrite a newer save.
+            for ($attempt = 0; $attempt < 5; $attempt++) {
+                $current = RateLimitOptionStore::read(WafSettings::OPTION_NAME);
+                $settings = $current['value'] ?? [];
+                if (($settings['mode'] ?? '') !== 'temporary') {
+                    break;
+                }
 
-        foreach ($blocks as $index => $block) {
-            if (!is_array($block) || (string) ($block['id'] ?? '') !== $blockId) {
-                continue;
+                $update = WafSettings::addAutomaticBlock((array) ($settings['temporary_blocks'] ?? []), $ip, $expiresAt, $reason);
+                if (!$update['changed']) {
+                    $stored = $update['block'];
+                    break;
+                }
+
+                $settings['temporary_blocks'] = $update['blocks'];
+                if (RateLimitOptionStore::compareAndSwap($current, ['exists' => true, 'value' => $settings], WafSettings::OPTION_NAME)) {
+                    $stored = $update['block'];
+                    break;
+                }
             }
-
-            $existingExpiresAt = (int) ($block['expires_at'] ?? 0);
-            if ((string) ($block['type'] ?? '') === 'ip' && (string) ($block['value'] ?? '') === $ip && $existingExpiresAt > time()) {
-                return [
-                    'temporary_id' => $blockId,
-                    'expires_at' => $existingExpiresAt,
-                ];
-            }
-
-            $storedExpiresAt = max($expiresAt, (int) ($block['expires_at'] ?? 0));
-            $blocks[$index] = [
-                'id' => $blockId,
-                'type' => 'ip',
-                'value' => $ip,
-                'expires_at' => $storedExpiresAt,
-                'reason' => $reason,
-            ];
-            $replaced = true;
-            break;
+        } catch (\Throwable $error) {
+            \ShieldX\Support\ErrorLog::write('SHIELD-X could not store an automatic firewall block: ' . $error->getMessage());
         }
 
-        if (!$replaced) {
-            $blocks[] = [
-                'id' => $blockId,
-                'type' => 'ip',
-                'value' => $ip,
-                'expires_at' => $expiresAt,
-                'reason' => $reason,
-            ];
-        }
-
-        $settings['temporary_blocks'] = $blocks;
-        $this->wafSettings()->save(
-            isset($settings['disabled_rules']) && is_array($settings['disabled_rules']) ? $settings['disabled_rules'] : [],
-            isset($settings['plugin_whitelist']) && is_array($settings['plugin_whitelist']) ? $settings['plugin_whitelist'] : [],
-            $settings
-        );
         $this->statusCache = null;
 
-        return [
-            'temporary_id' => $blockId,
-            'expires_at' => $storedExpiresAt,
+        // Without a stored block, the caller still blocks this request.
+        return $stored === null ? [] : [
+            'temporary_id' => (string) $stored['id'],
+            'expires_at' => (int) $stored['expires_at'],
         ];
-    }
-
-    private function wafRuleTemporaryBlockId(string $ip): string
-    {
-        return substr(sha1('waf-rule|' . $ip), 0, 16);
     }
 
     /**
@@ -2591,6 +2570,16 @@ final class Plugin
 
         $ip = MinimalWaf::clientIpFromServer($_SERVER, $this->wafSettings());
         $this->rateLimiter()->clearLoginFailures($ip, $userLogin);
+
+        // The same person can sign in with the email address. Skip an address that is another account's username.
+        $email = is_object($user) && isset($user->user_email) && is_string($user->user_email) ? trim($user->user_email) : '';
+        if ($email === '' || strcasecmp($email, $userLogin) === 0) {
+            return;
+        }
+        $owner = function_exists('get_user_by') ? get_user_by('login', $email) : false;
+        if (!is_object($owner) || (int) $owner->ID === (int) ($user->ID ?? 0)) {
+            $this->rateLimiter()->clearLoginFailures($ip, $email);
+        }
     }
 
     /**

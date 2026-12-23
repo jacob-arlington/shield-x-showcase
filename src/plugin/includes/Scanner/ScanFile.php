@@ -1,0 +1,344 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Scanner;
+
+use ShieldX\Support\WordPressPaths;
+
+defined('ABSPATH') || exit;
+
+// phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.WP.AlternativeFunctions.file_system_operations_fopen,WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- The scanner reads local files that WordPress did not write.
+
+/** File naming and content rules that a scan and a recheck must share. */
+final class ScanFile
+{
+    /** Bytes the database cannot store or would change. A slash or dot is never encoded, so decoding cannot leave the folder. */
+    private const TOKEN = '\{x(?:0[1-9A-F]|1[0-9A-F]|20|5C|7B|7F|[89A-F][0-9A-F])\}';
+
+    /** Stored name of a file: relative to the root, valid text, and reversible with decode(). */
+    public static function relative(string $path, string $root): string
+    {
+        $path = self::slashes($path);
+        $root = rtrim(self::slashes($root), '/');
+        if ($root !== '' && strpos($path, $root . '/') === 0) {
+            $path = substr($path, strlen($root) + 1);
+        }
+
+        return self::encode(ltrim($path, '/'));
+    }
+
+    /** Turn bytes that are not valid text into tokens such as {xE9}. Ordinary names stay as they are. */
+    public static function encode(string $path): string
+    {
+        if (preg_match('~[^\x21-\x5B\x5D-\x7A\x7C-\x7E]~', $path) !== 1) {
+            return $path;
+        }
+        $backslash = DIRECTORY_SEPARATOR === '\\' ? '' : '\\\\';
+
+        return self::tokens($path, '\A\x20|\x20\z|\{(?=' . substr(self::TOKEN, 2) . ')|[\x01-\x1F\x7F' . $backslash . ']');
+    }
+
+    public static function decode(string $stored): string
+    {
+        if (strpos($stored, '{x') === false) {
+            return $stored;
+        }
+
+        return (string) preg_replace_callback('~' . self::TOKEN . '~', static function (array $match): string {
+            $byte = substr($match[0], 2, 2);
+
+            return $byte === '5C' && DIRECTORY_SEPARATOR === '\\' ? $match[0] : chr((int) hexdec($byte));
+        }, $stored);
+    }
+
+    /** Text such as a code sample from the file: keep lines and tabs, replace bytes that the database would refuse. */
+    public static function text(string $value): string
+    {
+        return preg_match('~[^\x09\x0A\x0D\x20-\x7E]~', $value) === 1
+            ? self::tokens($value, '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]')
+            : $value;
+    }
+
+    private static function tokens(string $value, string $pattern): string
+    {
+        $valid = '[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]';
+        if (preg_match('~[\xF0-\xF4]~', $value) === 1 && self::storesFourByteText()) {
+            $valid .= '|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}';
+        }
+
+        return preg_replace_callback('~(?:' . $valid . ')(*SKIP)(*FAIL)|' . $pattern . '|[\x80-\xFF]~', static function (array $match): string {
+            return sprintf('{x%02X}', ord($match[0]));
+        }, $value) ?? $value;
+    }
+
+    /** Emoji need utf8mb4 in the connection and in the columns. A converted or imported table can have less than the connection. */
+    private static function storesFourByteText(): bool
+    {
+        global $wpdb;
+        if (in_array(strtolower((string) ($wpdb->charset ?? '')), ['utf8', 'utf8mb3'], true)) {
+            return false;
+        }
+        if (!is_object($wpdb) || !isset($wpdb->prefix) || !method_exists($wpdb, 'get_col_charset')) {
+            return true;
+        }
+        // WordPress remembers the answer for the rest of the request. A missing table must not print an error.
+        $suppressed = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : null;
+        $stores = true;
+        foreach (['threats' => 'affected_path', 'files' => 'file_path'] as $table => $column) {
+            $charset = $wpdb->get_col_charset($wpdb->prefix . 'shieldx_' . $table, $column);
+            $stores = $stores && (!is_string($charset) || $charset === '' || strtolower($charset) === 'utf8mb4');
+        }
+        if ($suppressed !== null) {
+            $wpdb->suppress_errors($suppressed);
+        }
+
+        return $stores;
+    }
+
+    /** Real location of a stored name. Content outside the root is stored with its full path. */
+    public static function absolute(string $stored, string $root, string $content = ''): string
+    {
+        $real = self::decode($stored);
+        $root = rtrim(self::slashes($root), '/');
+        if ($root === '' || $real === '' || strpos($real, "\0") !== false || preg_match('~(?:^|/)\.\.?(?:/|$)~', $real) === 1) {
+            return '';
+        }
+        $content = rtrim(self::slashes($content), '/');
+        if ($content !== '' && strpos($content . '/', $root . '/') !== 0 && strpos($real, ltrim($content, '/') . '/') === 0) {
+            return $content . substr($real, strlen(ltrim($content, '/')));
+        }
+
+        return $root . '/' . $real;
+    }
+
+    /**
+     * True only when the file is certainly gone. An unreadable folder, a link, or an empty or missing main content
+     * folder (a drive that is not mounted) gives false.
+     */
+    public static function isAbsent(string $stored, string $root, string $content): bool
+    {
+        if ($stored === '' || $root === '' || preg_match('~^[a-z][a-z0-9_-]*:~i', $stored) === 1) {
+            return false;
+        }
+        // Admin and cron requests can use different roots when WordPress has its own folder.
+        $roots = array_unique(array_filter([$root, WordPressPaths::siteRoot(), defined('ABSPATH') ? (string) ABSPATH : '']));
+        foreach ($roots as $candidate) {
+            $candidate = rtrim(self::slashes($candidate), '/');
+            $path = self::absolute($stored, $candidate, $content);
+            if ($path === '' || !self::pathIsGone($path, strpos($path, $candidate . '/') === 0 ? $candidate : rtrim(self::slashes($content), '/'), $content)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static function pathIsGone(string $path, string $base, string $content): bool
+    {
+        clearstatcache(true, $path);
+        if (@lstat($path) !== false) {
+            return false;
+        }
+        $content = rtrim(self::slashes($content), '/');
+        $folders = [$content, $content . '/uploads', $content . '/plugins', $content . '/themes'];
+        if (function_exists('wp_get_upload_dir')) {
+            $folders[] = rtrim(self::slashes((string) (wp_get_upload_dir()['basedir'] ?? '')), '/');
+        }
+        foreach ($folders as $folder) {
+            if ($folder !== '' && strpos($path, $folder . '/') === 0 && self::folderEntries($folder) < 1) {
+                return false;
+            }
+        }
+        $parent = dirname($path);
+        while (strlen($parent) > strlen($base) && @lstat($parent) === false) {
+            $parent = dirname($parent);
+        }
+        if (self::folderEntries($parent) < 0) {
+            return false;
+        }
+        while (strlen($parent) > strlen($base)) {
+            if (is_link($parent)) {
+                return false;
+            }
+            $parent = dirname($parent);
+        }
+
+        return $parent === $base;
+    }
+
+    /** -1 when the folder cannot be read, 0 when it is empty, 1 when it has an entry. */
+    private static function folderEntries(string $folder): int
+    {
+        $handle = self::openFolder($folder);
+        if (!is_resource($handle)) {
+            return -1;
+        }
+        do {
+            $entry = readdir($handle);
+        } while ($entry === '.' || $entry === '..');
+        closedir($handle);
+
+        return $entry === false ? 0 : 1;
+    }
+
+    /** @return resource|null Null when the folder, or the state of its entries, cannot be read. */
+    public static function openFolder(string $folder)
+    {
+        clearstatcache(true, $folder);
+        if (!is_dir($folder) || !is_readable($folder) || (DIRECTORY_SEPARATOR === '/' && !is_executable($folder))) {
+            return null;
+        }
+
+        return @opendir($folder) ?: null;
+    }
+
+    /**
+     * Content fields for the rule engine. Every text file is read as a stream, without a size limit.
+     *
+     * @param array<string,mixed> $file
+     * @return array<string,mixed>
+     */
+    public static function payload(array $file, string $path, string $hash): array
+    {
+        $file['embedded_php'] = self::hasEmbeddedPhp($path);
+        $file['contents'] = '';
+        $file['hash'] = $hash;
+        $file['content_read'] = true;
+        if ($file['embedded_php'] || self::isTextCandidate($path)) {
+            $file['content_stream'] = true;
+            $file['content_stream_path'] = $path;
+            $file['content_stream_size'] = (int) ($file['size'] ?? 0);
+        }
+
+        return $file;
+    }
+
+    public static function hasEmbeddedPhp(string $path): bool
+    {
+        if (is_link($path) || !is_file($path) || !is_readable($path) || preg_match('~\.(?:php[0-9]?|inc|phtml|phar)$~i', $path)) {
+            return false;
+        }
+        $prefix = file_get_contents($path, false, null, 0, 4096);
+
+        return is_string($prefix) && (stripos($prefix, '<?php') !== false || strpos($prefix, '<?=') !== false);
+    }
+
+    public static function isTextCandidate(string $path): bool
+    {
+        $basename = strtolower(basename($path));
+        $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+
+        if ($basename === '.env' || strpos($basename, '.env.') === 0 || in_array($basename, ['.htaccess', '.user.ini', 'web.config'], true)
+            || ScanRuleEngine::isPhpIniFile($basename)) {
+            return true;
+        }
+
+        return (bool) preg_match('~^php[0-9]?$~', $extension)
+            || in_array($extension, ['phtml', 'phar', 'inc', 'js', 'css', 'html', 'htm', 'txt', 'log', 'sql', 'xml', 'json', 'md', 'bak', 'old', 'orig', 'save', 'swp'], true);
+    }
+
+    /**
+     * A normal change that needs no warning: a data log or an appended PHP error log.
+     *
+     * @param array<string,mixed> $file
+     */
+    public static function isExpectedChange(array $file, string $hash, string $knownHash, int $knownSize): bool
+    {
+        $path = (string) ($file['path'] ?? '');
+        $absolute = (string) ($file['absolute_path'] ?? '');
+
+        return self::isProtectedJsonLog($path, $absolute, $hash)
+            || self::isPhpErrorLogAppend($path, $absolute, $hash, (int) ($file['size'] ?? 0), $knownHash, $knownSize);
+    }
+
+    /**
+     * @param array<string,mixed> $file
+     * @return array<string,mixed>
+     */
+    public static function modifiedIssue(array $file, string $knownHash, string $note = ''): array
+    {
+        $path = (string) ($file['path'] ?? '');
+
+        return [
+            'rule_id' => 'SX-SCAN-INTEGRITY-001',
+            'type' => 'file_modified',
+            'severity' => 'medium',
+            'status' => 'active',
+            'source' => 'scanner',
+            'description' => 'Tracked file hash changed from the first SHIELD-X baseline.',
+            'affected_path' => $path,
+            'content_hash' => (string) ($file['hash'] ?? ''),
+            'evidence' => 'baseline ' . substr($knownHash, 0, 12) . ' -> current ' . substr((string) ($file['hash'] ?? ''), 0, 12) . $note,
+            'threat_id' => 'sx-' . substr(sha1('SX-SCAN-INTEGRITY-001|' . $path), 0, 29),
+        ];
+    }
+
+    private static function isPhpErrorLogAppend(string $path, string $absolute, string $hash, int $size, string $knownHash, int $knownSize): bool
+    {
+        if (!in_array($path, ['error_log', 'wp-admin/error_log'], true) || $knownSize < 0
+            || $size <= $knownSize || $size > 1048576 || is_link($absolute) || !is_readable($absolute)) {
+            return false;
+        }
+        $bytes = file_get_contents($absolute, false, null, 0, $size + 1);
+        if (!is_string($bytes) || strlen($bytes) !== $size || !hash_equals($hash, hash('sha256', $bytes))
+            || !hash_equals($knownHash, hash('sha256', substr($bytes, 0, $knownSize)))) {
+            return false;
+        }
+        $appended = substr($bytes, $knownSize);
+        if (strpos($appended, '<') !== false || substr($appended, -1) !== "\n") {
+            return false;
+        }
+        foreach (explode("\n", rtrim($appended, "\r\n")) as $line) {
+            if (!preg_match('~^\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} [^]]{1,48}\] PHP ~', $line)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static function isProtectedJsonLog(string $path, string $absolute, string $hash): bool
+    {
+        if (!preg_match('~^wp-content/plugins/jch-optimize/logs/jch-optimize-general(?:\.1)?\.log\.php$~D', $path)
+            || is_link($absolute) || !is_readable($absolute)) {
+            return false;
+        }
+        $handle = fopen($absolute, 'rb');
+        if (!$handle) {
+            return false;
+        }
+        try {
+            $header = fgets($handle, 64);
+            if (!is_string($header) || rtrim($header, "\r\n") !== "#<?php die('Forbidden.'); ?>") {
+                return false;
+            }
+            $context = hash_init('sha256');
+            hash_update($context, $header);
+            $bytes = 0;
+            while (($line = fgets($handle, 262145)) !== false) {
+                $bytes += strlen($line);
+                if ($bytes > 4194304 || strpos($line, '<?') !== false || substr($line, -1) !== "\n") {
+                    return false;
+                }
+                $item = \ShieldX\Support\Json::decodeArrayRaw($line, 262144, 32);
+                if (!is_array($item) || !is_string($item['time'] ?? null) || !is_string($item['level'] ?? null)
+                    || !is_string($item['message'] ?? null) || array_diff(array_keys($item), ['time', 'level', 'message', 'context'])) {
+                    return false;
+                }
+                hash_update($context, $line);
+            }
+            return $bytes > 0 && feof($handle) && hash_equals($hash, hash_final($context));
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    private static function slashes(string $path): string
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $path = str_replace('\\', '/', $path);
+        }
+
+        return preg_replace('~/+~', '/', $path) ?? $path;
+    }
+}

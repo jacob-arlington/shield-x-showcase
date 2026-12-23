@@ -57,6 +57,11 @@ final class CommandFixture
     {
         return ['status' => 'completed'];
     }
+
+    public static function shadowMemoryWarning(): string
+    {
+        return 'Shadow copies were not saved.';
+    }
 }
 
 final class CommandOutcomeTest extends TestCase
@@ -122,6 +127,19 @@ final class CommandOutcomeTest extends TestCase
         self::assertSame(['file', 'database', 'vulnerability'], array_keys($report['results']));
         foreach (array_values($report['results']) as $i => $result) {
             self::assertStringContainsString($result['status'], $text[$i]);
+        }
+    }
+
+    public function testDefect8ScanOutputWarnsWhenShadowCopiesWereNotSaved(): void
+    {
+        $print = new \ReflectionMethod(ScanCommand::class, 'printResult');
+        if (PHP_VERSION_ID < 80100) {
+            $print->setAccessible(true);
+        }
+        foreach ([false, true] as $skipped) {
+            CommandFixture::$lines = [];
+            $print->invoke(new ScanCommand(), 'file', ['status' => 'completed', 'shadow_copies_skipped' => $skipped]);
+            self::assertSame($skipped, in_array('Shadow copies were not saved.', CommandFixture::$lines, true));
         }
     }
 

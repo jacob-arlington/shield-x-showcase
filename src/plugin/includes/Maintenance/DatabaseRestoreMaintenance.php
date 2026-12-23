@@ -6,6 +6,8 @@ namespace ShieldX\Maintenance;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Support\PrivateStoragePath;
+
 // phpcs:disable WordPress.WP.AlternativeFunctions -- The core maintenance marker must be replaced atomically, also when WP_Filesystem needs credentials.
 
 /**
@@ -13,6 +15,9 @@ defined('ABSPATH') || exit;
  *
  * WordPress reads the marker before plugins load. Only this restore's own steps pass, and they still need their nonce and
  * capability. The marker expires by itself, so an interrupted restore cannot keep the site offline.
+ *
+ * All sites of a network share the marker, so there it closes only the public pages of the restored site, after WordPress
+ * knows which site was asked for. Administration and cron stay open, and a table they change is saved again first.
  */
 final class DatabaseRestoreMaintenance
 {
@@ -26,8 +31,7 @@ final class DatabaseRestoreMaintenance
 
     public static function begin(string $backupId, int $seconds = self::LEASE_SECONDS): bool
     {
-        // One marker would close every site of a network.
-        if (!self::validId($backupId) || (function_exists('is_multisite') && is_multisite())) {
+        if (!self::validId($backupId)) {
             return false;
         }
         if (self::owner() !== self::key($backupId) && self::present() && !self::expired()) {
@@ -69,6 +73,8 @@ final class DatabaseRestoreMaintenance
     /** A browser that was closed during a restore leaves an expired marker, which core reports as a failed update. */
     public static function removeExpired(): void
     {
+        // This runs first in every admin request, so it also keeps the served folder current for command-line tasks.
+        PrivateStoragePath::rememberServedRoot();
         if (self::present() && self::owner() !== '' && self::expired()) {
             self::remove();
             unset($GLOBALS['upgrading']);
@@ -120,13 +126,13 @@ final class DatabaseRestoreMaintenance
         $until = time() + max(30, min(600, $seconds)) - self::CORE_SECONDS;
         $source = "<?php\n// SHIELD-X database restore " . self::key($backupId) . "\n// Started " . $started . "\n"
             . '$upgrading = ' . $until . ";\n"
-            . "if ((defined('WP_CLI') && WP_CLI)\n"
+            . (function_exists('is_multisite') && is_multisite() ? self::networkRule($until, (int) get_current_blog_id()) : "if ((defined('WP_CLI') && WP_CLI)\n"
             . "    || (basename((string) (\$_SERVER['SCRIPT_NAME'] ?? '')) === 'admin-post.php'\n"
             . "        && in_array(\$_GET['action'] ?? '', ['shieldx_continue_backup', 'shieldx_resume_backup'], true)\n"
             . "        && is_string(\$_GET['backup_id'] ?? null)\n"
             . "        && hash('sha256', \$_GET['backup_id']) === '" . self::key($backupId) . "')) {\n"
             . "    \$upgrading = 0;\n"
-            . "}\n";
+            . "}\n");
         $path = self::path();
         $temporary = $path . '-shieldx-' . bin2hex(random_bytes(6));
         if (is_link($path) || @file_put_contents($temporary, $source, LOCK_EX) !== strlen($source)) {
@@ -141,6 +147,33 @@ final class DatabaseRestoreMaintenance
         self::forget();
 
         return true;
+    }
+
+    /** WordPress reads the marker before it knows the site. Let every request pass there, and decide on ms_loaded. */
+    private static function networkRule(int $until, int $site): string
+    {
+        return "add_action('ms_loaded', static function () {\n"
+            . "    unset(\$GLOBALS['upgrading']);\n"
+            . "    if (time() - " . $until . " >= " . self::CORE_SECONDS . " || (int) get_current_blog_id() !== " . $site . "\n"
+            . "        || (defined('WP_CLI') && WP_CLI) || (defined('DOING_CRON') && DOING_CRON) || (defined('WP_ADMIN') && WP_ADMIN)\n"
+            . "        || basename((string) (\$_SERVER['SCRIPT_NAME'] ?? '')) === 'wp-login.php') {\n"
+            . "        return;\n"
+            . "    }\n"
+            . "    \$request = explode('?', (string) (\$_SERVER['REQUEST_URI'] ?? ''), 2);\n"
+            . "    \$home = rtrim((string) (\$GLOBALS['current_blog']->path ?? '/'), '/');\n"
+            . "    if (rtrim(\$request[0], '/') === \$home . '/shieldx-recovery'\n"
+            . "        || (\$request[0] === \$home . '/index.php' && (\$request[1] ?? '') === 'shieldx_recovery=1')) {\n"
+            . "        return;\n"
+            . "    }\n"
+            . "    if (file_exists(WP_CONTENT_DIR . '/maintenance.php')) {\n"
+            . "        require_once WP_CONTENT_DIR . '/maintenance.php';\n"
+            . "        die();\n"
+            . "    }\n"
+            . "    wp_load_translations_early();\n"
+            . "    header('Retry-After: 120');\n"
+            . "    wp_die(__('Briefly unavailable for scheduled maintenance. Check back in a minute.'), __('Maintenance'), 503);\n"
+            . "});\n"
+            . "\$upgrading = 0;\n";
     }
 
     private static function remove(): void

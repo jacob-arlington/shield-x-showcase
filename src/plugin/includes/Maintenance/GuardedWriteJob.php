@@ -32,8 +32,7 @@ final class GuardedWriteJob
     public function __construct(FileStorage $storage, string $siteRoot, string $siteScope, string $key, ?string $documentRoot = null)
     {
         $resolved = realpath($siteRoot);
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Pass the host path to realpath without transforming its path separators.
-        $documentRoot = $documentRoot ?? (isset($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '');
+        $documentRoot = $documentRoot ?? PrivateStoragePath::documentRoot();
         $resolvedDocumentRoot = $documentRoot !== '' ? realpath($documentRoot) : false;
         if (DIRECTORY_SEPARATOR !== '/' || !function_exists('fsync') || !CryptoBox::isAvailable()
             || !is_string($resolved) || !is_dir($resolved) || is_link($siteRoot)

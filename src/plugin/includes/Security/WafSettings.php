@@ -15,6 +15,7 @@ final class WafSettings
     public const OPTION_NAME = 'shieldx_waf_settings';
     public const MAX_REPUTATION_FEED_URL_LENGTH = 2048;
     public const DEFAULT_TEMPORARY_RULE_BLOCK_MINUTES = 5;
+    public const MAX_AUTOMATIC_BLOCKS = 1000;
     public const DEFAULT_MAX_BODY_INSPECTION_BYTES = 32768;
     public const MIN_MAX_BODY_INSPECTION_BYTES = 8192;
     public const MAX_MAX_BODY_INSPECTION_BYTES = 131072;
@@ -392,7 +393,7 @@ final class WafSettings
         $settings = self::normalize($extra);
 
         if ($exactName) {
-            RateLimitOptionStore::saveFromForm(self::OPTION_NAME, $settings, true);
+            self::saveFormSettings($settings);
         } elseif (function_exists('update_option')) {
             // The WAF consults this option on normal front-end requests, so keep it in WordPress'
             // autoloaded options set instead of forcing a separate options lookup per request.
@@ -403,6 +404,44 @@ final class WafSettings
         $this->settings = $settings;
         $this->activeTemporaryBlocks = null;
         RequestCache::rememberOption(self::class, self::OPTION_NAME, $this);
+    }
+
+    /**
+     * During an attack, new automatic blocks keep changing this row. Such a change does not conflict
+     * with the form, so try again. Every other change is still reported.
+     *
+     * @param array<string,mixed> $settings
+     */
+    private static function saveFormSettings(array $settings): void
+    {
+        for ($attempt = 1; ; $attempt++) {
+            $before = self::storedState();
+            try {
+                RateLimitOptionStore::saveFromForm(self::OPTION_NAME, $settings, true);
+                return;
+            } catch (\RuntimeException $failure) {
+                $after = self::storedState();
+                if ($attempt >= 10 || $before === null || $after === null
+                    || $before['raw'] === $after['raw'] || $before['other'] !== $after['other']) {
+                    throw $failure;
+                }
+            }
+        }
+    }
+
+    /** @return array{raw:?string,other:array<string,mixed>}|null */
+    private static function storedState(): ?array
+    {
+        try {
+            $state = RateLimitOptionStore::read(self::OPTION_NAME);
+        } catch (\Throwable $error) {
+            return null;
+        }
+
+        $other = $state['value'] ?? [];
+        unset($other['temporary_blocks']);
+
+        return ['raw' => $state['raw'], 'other' => $other];
     }
 
     /**
@@ -735,9 +774,72 @@ final class WafSettings
             }
         }
 
+        $clean = self::limitAutomaticBlocks($clean, self::MAX_AUTOMATIC_BLOCKS);
         ksort($clean);
 
         return array_values($clean);
+    }
+
+    public static function automaticBlockId(string $ip): string
+    {
+        return substr(sha1('waf-rule|' . $ip), 0, 16);
+    }
+
+    /**
+     * Add the firewall's own block for one address. Every other entry keeps its place,
+     * except that the automatic entries closest to expiry make room at the limit.
+     *
+     * @param array<int,mixed> $blocks
+     * @return array{changed:bool,blocks:array<int,array<string,mixed>>,block:?array<string,mixed>}
+     */
+    public static function addAutomaticBlock(array $blocks, string $ip, int $expiresAt, string $reason): array
+    {
+        $byId = array_column(self::cleanTemporaryBlocks($blocks), null, 'id');
+        $ip = self::sanitizeIpRange($ip);
+        if ($ip === '') {
+            return ['changed' => false, 'blocks' => array_values($byId), 'block' => null];
+        }
+
+        $id = self::automaticBlockId($ip);
+        $existing = $byId[$id] ?? null;
+        if ($existing !== null && $existing['type'] === 'ip' && $existing['value'] === $ip) {
+            return ['changed' => false, 'blocks' => array_values($byId), 'block' => $existing];
+        }
+
+        $block = ['id' => $id, 'type' => 'ip', 'value' => $ip, 'expires_at' => $expiresAt, 'reason' => self::sanitizeTextToken($reason)];
+        unset($byId[$id]);
+        $byId = self::limitAutomaticBlocks($byId, self::MAX_AUTOMATIC_BLOCKS - 1);
+        $byId[$id] = $block;
+        ksort($byId);
+
+        return ['changed' => true, 'blocks' => array_values($byId), 'block' => $block];
+    }
+
+    /**
+     * Entries an administrator added have another ID and are never removed.
+     *
+     * @param array<string,array<string,mixed>> $blocks
+     * @return array<string,array<string,mixed>>
+     */
+    private static function limitAutomaticBlocks(array $blocks, int $limit): array
+    {
+        if (count($blocks) <= $limit) {
+            return $blocks;
+        }
+
+        $automatic = [];
+        foreach ($blocks as $id => $block) {
+            if ($block['type'] === 'ip' && (string) $id === self::automaticBlockId((string) $block['value'])) {
+                $automatic[$id] = (int) $block['expires_at'];
+            }
+        }
+        if (count($automatic) <= $limit) {
+            return $blocks;
+        }
+
+        asort($automatic);
+
+        return array_diff_key($blocks, array_slice($automatic, 0, count($automatic) - $limit, true));
     }
 
     /**

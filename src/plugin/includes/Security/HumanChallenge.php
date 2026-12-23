@@ -36,6 +36,9 @@ final class HumanChallenge
     /** @var AuditLogger|null */
     private $logger;
 
+    /** @var array<int,bool> Accounts created during this request. */
+    private $newUsers = [];
+
     public function __construct(HumanChallengeSettings $settings, ?AuditLogger $logger = null)
     {
         $this->settings = $settings;
@@ -59,6 +62,7 @@ final class HumanChallenge
         add_filter('authenticate', [$this, 'enforceLoginChallenge'], 1, 3);
         add_filter('authenticate', [$this, 'finishLoginChallenge'], PHP_INT_MAX, 1);
         add_filter('allow_password_reset', [$this, 'enforcePasswordResetChallenge'], 20, 2);
+        add_action('user_register', [$this, 'rememberNewUser'], PHP_INT_MIN, 1);
     }
 
     /**
@@ -229,7 +233,10 @@ final class HumanChallenge
      */
     public function enforcePasswordResetChallenge($allow, $userId)
     {
-        unset($userId);
+        // A new account needs a key for its first "set your password" email. Nobody asked for a reset.
+        if (is_scalar($userId) && isset($this->newUsers[(int) $userId])) {
+            return $allow;
+        }
 
         if (!$this->settings->enabledForPasswordReset() || !$this->isPasswordResetSubmission() || $this->isWpError($allow) || $allow === false) {
             return $allow;
@@ -240,6 +247,14 @@ final class HumanChallenge
         }
 
         return $this->genericError(__('Password reset could not be processed. Complete the security challenge and try again.', 'xerotact-shield-x-security'));
+    }
+
+    /** @param mixed $userId */
+    public function rememberNewUser($userId): void
+    {
+        if (is_scalar($userId) && (int) $userId > 0) {
+            $this->newUsers[(int) $userId] = true;
+        }
     }
 
     public function maybeRunLoginPrelude(): void

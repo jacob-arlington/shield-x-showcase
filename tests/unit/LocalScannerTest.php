@@ -1771,6 +1771,630 @@ final class LocalScannerTest extends TestCase
         }
     }
 
+    /** @return array{0:string,1:string} The ID and checkpoint path of the scheduled scan. */
+    private function scheduledJob(): array
+    {
+        $id = (string) (get_option('shieldx_scheduled_scan_progress_file')['scan_id'] ?? '');
+
+        return [$id, $this->rootDir . '/storage/jobs/scans/' . $id . '.json'];
+    }
+
+    public function testIssue1310BlockedScheduledScanIsReportedAndTheNextRunStartsANewScan(): void
+    {
+        $runner = $this->interruptedScan();
+        self::assertSame('running', $runner->run(true)['status'], 'Control: a healthy scan continues.');
+        [$id, $checkpoint] = $this->scheduledJob();
+        file_put_contents($checkpoint . '.blocked', 'x');
+
+        $blocked = $runner->run(true);
+        self::assertSame('failed', $blocked['status']);
+        self::assertSame('scan_blocked', $blocked['reason']);
+        self::assertSame($id, $blocked['scan_id']);
+        self::assertNotSame('', $blocked['error']);
+        self::assertSame('failed', get_option('shieldx_scheduled_scan_last_run_file')['last_status']);
+        self::assertEmpty(get_option('shieldx_scheduled_scan_progress_file'));
+        self::assertFileExists($checkpoint, 'The blocked scan must stay available for review.');
+
+        $next = $runner->run(true);
+        self::assertSame('completed', $next['status']);
+        self::assertNotSame($id, $next['scan_id']);
+    }
+
+    public function testIssue1310TemporaryDatabaseFaultIsRetriedFromTheCheckpoint(): void
+    {
+        $this->interruptedScan();
+        $repository = new class extends ScanRepository {
+            /** @var int */
+            public $faults = 1;
+
+            public function resolveScannerIssuesFromResults(\ShieldX\Storage\ScanResultStore $results, array $completedPrefixes, int $cursor, string $scanStartedAt): array
+            {
+                if ($this->faults-- > 0) {
+                    throw new \ShieldX\Scanner\TemporaryScanFailure('Scan result reconciliation update failed.');
+                }
+
+                return ['cursor' => $cursor, 'done' => true];
+            }
+        };
+        $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+        $runner = new ScheduledScanRunner($scanner, new ScheduledScanSettings(['sections' => ['file' => ['enabled' => false, 'scopes' => ['plugins']]]]));
+        $id = $runner->run(true)['scan_id'];
+        $paused = $runner->run(true, 'file', $id);
+        self::assertSame('paused', $paused['status']);
+        self::assertStringContainsString('reconciliation update failed', $paused['error']);
+        self::assertNotFalse(wp_next_scheduled(ScheduledScanRunner::MANUAL_CONTINUATION, ['file', $id]));
+        self::assertSame('completed', $runner->run(true, 'file', $id)['status']);
+
+        // A fault that never ends must not retry for ever.
+        $repository->faults = 1000;
+        $id = $runner->run(true)['scan_id'];
+        for ($i = 0; $i < 10 && ($last = $runner->run(true, 'file', $id))['status'] === 'paused'; ++$i) {
+            continue;
+        }
+        self::assertSame('failed', $last['status']);
+        self::assertSame('scan_blocked', $last['reason']);
+        self::assertLessThanOrEqual(6, $i);
+    }
+
+    public function testIssue1311FullScanClosesFindingsOfDeletedFilesOnly(): void
+    {
+        $repository = new class extends ScanRepository {
+            /** @var array<int,string> */
+            public $open = [];
+
+            public function resolveAbsentFileIssues(callable $isAbsent, int $cursor, string $scanStartedAt): array
+            {
+                $this->open = array_values(array_filter($this->open, static function (string $path) use ($isAbsent): bool {
+                    return !$isAbsent($path);
+                }));
+
+                return ['cursor' => $cursor, 'done' => true];
+            }
+        };
+        $scan = function () use ($repository): array {
+            $repository->open = ['wp-content/plugins/example/gone.php', 'wp-content/plugins/removed/x.php', 'wp-content/plugins/example/here.php', 'wp-content/uploads/2026/06/gone.php', 'db:users:2', 'plugin:example'];
+            $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+            $job = $scanner->startProgressiveScan(null, ['plugins']);
+            for ($i = 0; $i < 20 && ($job['status'] ?? '') === 'running'; ++$i) {
+                $job = $scanner->runProgressiveScanBatch($job['scan_id']);
+            }
+
+            return $job;
+        };
+        file_put_contents($this->contentDir . '/plugins/example/here.php', '<?php echo 1;');
+        self::assertSame('completed', $scan()['status']);
+        self::assertSame(['wp-content/plugins/example/here.php', 'wp-content/uploads/2026/06/gone.php', 'db:users:2', 'plugin:example'], $repository->open);
+
+        // An empty plugins folder can be a drive that is not mounted.
+        $this->removePath($this->contentDir . '/plugins');
+        mkdir($this->contentDir . '/plugins');
+        $scan();
+        self::assertCount(6, $repository->open);
+    }
+
+    public function testIssue1313EmojiNamesAreEncodedWhenAColumnCannotStoreThem(): void
+    {
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $wpdb = new class {
+            /** @var string */
+            public $prefix = 'wp_';
+
+            /** @var string */
+            public $charset = 'utf8mb4';
+
+            /** @var array<string,mixed> */
+            public $columns = [];
+
+            /** @return mixed */
+            public function get_col_charset(string $table, string $column)
+            {
+                return $this->columns[$table . '.' . $column] ?? false;
+            }
+        };
+        $GLOBALS['wpdb'] = $wpdb;
+        try {
+            $name = "\u{1F4C4} caf\u{E9}.php";
+            foreach ([['utf8mb3', 'utf8mb4'], ['utf8', 'utf8'], ['utf8mb4', 'utf8mb3']] as [$threats, $files]) {
+                $wpdb->columns = ['wp_shieldx_threats.affected_path' => $threats, 'wp_shieldx_files.file_path' => $files];
+                $stored = \ShieldX\Scanner\ScanFile::encode($name);
+                self::assertSame("{xF0}{x9F}{x93}{x84} caf\u{E9}.php", $stored);
+                self::assertSame($name, \ShieldX\Scanner\ScanFile::decode($stored));
+            }
+            foreach (['utf8mb4', false] as $charset) {
+                $wpdb->columns = ['wp_shieldx_threats.affected_path' => $charset, 'wp_shieldx_files.file_path' => $charset];
+                self::assertSame($name, \ShieldX\Scanner\ScanFile::encode($name));
+            }
+        } finally {
+            $GLOBALS['wpdb'] = $previous;
+        }
+    }
+
+    public function testIssue1313OneNameThatTheDatabaseRefusesDoesNotStopTheScan(): void
+    {
+        $repository = new class extends ScanRepository {
+            /** @var bool */
+            public $down = false;
+
+            /** @var array<int,string> */
+            public $found = [];
+
+            /** @var int */
+            private $failures = 0;
+
+            public function storageFailures(): int
+            {
+                return $this->failures;
+            }
+
+            public function activeScannerIssuePaths(array $paths): array
+            {
+                if ($this->down || preg_grep('~\xF0~', $paths)) {
+                    ++$this->failures;
+                    return [];
+                }
+
+                return array_values(array_intersect($this->found, $paths));
+            }
+
+            public function upsertIssue(array $issue): void
+            {
+                $this->found[] = $issue['affected_path'];
+            }
+        };
+        $scan = function () use ($repository): array {
+            $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+            $job = $scanner->startProgressiveScan(null, ['uploads']);
+            for ($i = 0; $i < 20 && ($job['status'] ?? '') === 'running'; ++$i) {
+                $job = $scanner->runProgressiveScanBatch($job['scan_id']);
+            }
+
+            return $job;
+        };
+        $folder = $this->contentDir . '/uploads/2026/06/';
+        foreach (["\u{1F4C4}.php", "\u{1F4C5}.php", "caf\u{E9}.php", 'plain.php'] as $name) {
+            file_put_contents($folder . $name, '<?php system($_GET["c"]);');
+        }
+        self::assertSame('completed', $scan()['status']);
+        foreach (["\u{1F4C4}.php", "\u{1F4C5}.php", "caf\u{E9}.php", 'plain.php'] as $name) {
+            self::assertContains('wp-content/uploads/2026/06/' . $name, $repository->found);
+        }
+        $lookup = new \ReflectionMethod(LocalScanner::class, 'knownActiveIssuePaths');
+        if (PHP_VERSION_ID < 80100) {
+            $lookup->setAccessible(true);
+        }
+        $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+        $repository->found = ['a.php', "\u{E9}.php"];
+        $active = $lookup->invoke($scanner, ['a.php', 'b.php', "\u{1F4C4}.php", "\u{E9}.php", "\u{E8}.php"]);
+        sort($active);
+        self::assertSame(['a.php', "\u{E9}.php", "\u{1F4C4}.php"], $active);
+
+        // A real outage must still pause the scan.
+        $repository->down = true;
+        foreach ([['a.php', "\u{E9}.php"], ["\u{E9}.php"], ['a.php']] as $paths) {
+            try {
+                $lookup->invoke($scanner, $paths);
+                self::fail('A database outage was hidden.');
+            } catch (\ShieldX\Scanner\TemporaryScanFailure $error) {
+                self::assertStringContainsString('open scanner findings', $error->getMessage());
+            }
+        }
+    }
+
+    public function testIssue1313OddNamesAreStoredReversiblyAndARefusedFindingMakesTheScanPartial(): void
+    {
+        $repository = new class extends ScanRepository {
+            /** @var array<string,string> */
+            public $paths = [];
+
+            /** @var bool */
+            public $refuse = false;
+
+            /** @var array<int,string> */
+            public $baselines = [];
+
+            /** @var int */
+            private $failures = 0;
+
+            public function storageFailures(): int
+            {
+                return $this->failures;
+            }
+
+            public function upsertIssue(array $issue): void
+            {
+                if ($this->refuse) {
+                    ++$this->failures;
+                    return;
+                }
+                $this->paths[$issue['affected_path']] = $issue['rule_id'];
+            }
+
+            public function recordFileBaseline(array $file): void
+            {
+                $this->baselines[] = (string) $file['path'];
+            }
+        };
+        $scan = function () use ($repository): array {
+            $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+            $job = $scanner->startProgressiveScan(null, ['uploads']);
+            for ($i = 0; $i < 20 && ($job['status'] ?? '') === 'running'; ++$i) {
+                $job = $scanner->runProgressiveScanBatch($job['scan_id']);
+            }
+
+            return $job;
+        };
+        $folder = $this->contentDir . '/uploads/2026/06/';
+        foreach (["caf\xe9.php", 'plain.php', '{xE9}.php'] as $name) {
+            file_put_contents($folder . $name, '<?php system($_GET["c"]);');
+        }
+        self::assertSame('completed', $scan()['status']);
+        $stored = array_keys($repository->paths);
+        sort($stored);
+        self::assertSame(['wp-content/uploads/2026/06/caf{xE9}.php', 'wp-content/uploads/2026/06/plain.php', 'wp-content/uploads/2026/06/{x7B}xE9}.php'], $stored);
+        foreach ($stored as $path) {
+            self::assertFileExists($this->rootDir . '/' . \ShieldX\Scanner\ScanFile::decode($path));
+        }
+
+        $repository->refuse = true;
+        $repository->baselines = [];
+        $job = $scan();
+        self::assertSame('partial', $job['status']);
+        self::assertStringContainsString('could not be saved', $job['error'] ?? $job['result']['error']);
+        self::assertSame([], $repository->baselines, 'A file with an unsaved finding must be scanned again.');
+    }
+
+    public function testIssue1327DiscoveryContinuesAfterAKilledRequestAndForJobsOfTheOldVersion(): void
+    {
+        $this->interruptedScan($scanner);
+        $scanId = $scanner->startProgressiveScan(null, ['plugins'])['scan_id'];
+        $read = new \ReflectionMethod(LocalScanner::class, 'readScanJob');
+        $write = new \ReflectionMethod(LocalScanner::class, 'writeScanJob');
+        $discover = new \ReflectionMethod(LocalScanner::class, 'continueDiscovery');
+        if (PHP_VERSION_ID < 80100) {
+            $read->setAccessible(true);
+            $write->setAccessible(true);
+            $discover->setAccessible(true);
+        }
+        $job = $read->invoke($scanner, $scanId);
+        self::assertTrue($job['discovery_pending']);
+        self::assertArrayNotHasKey('discovery', $job, 'A job of the old version has no saved progress either.');
+
+        $steps = 0;
+        while (!empty($job['discovery_pending']) && $steps < 100) {
+            // A deadline in the past allows one step for each request.
+            $job = $discover->invoke($scanner, $job, 0.0);
+            $write->invoke($scanner, $job);
+            ++$steps;
+            if (!empty($job['discovery_pending'])) {
+                foreach (glob($this->rootDir . '/storage/jobs/scans/' . $scanId . '.{folders,found,files}', GLOB_BRACE) ?: [] as $list) {
+                    file_put_contents($list, "bm90IHNhdmVk\nhalf a li", FILE_APPEND);
+                }
+            }
+        }
+        self::assertGreaterThan(2, $steps, 'Discovery must take more than one request here.');
+        self::assertSame(1301, $job['files_total']);
+
+        for ($i = 0; $i < 100 && ($job['status'] ?? '') === 'running'; ++$i) {
+            $job = $scanner->runProgressiveScanBatch($scanId);
+        }
+        self::assertSame('completed', $job['status']);
+        self::assertSame(1301, $job['result']['files_scanned'] ?? $job['files_scanned']);
+        self::assertSame([], glob($this->rootDir . '/storage/jobs/scans/' . $scanId . '.fo*'));
+    }
+
+    public function testIssue1327LargeShadowIndexCannotStopAMalwareScan(): void
+    {
+        file_put_contents($this->contentDir . '/plugins/example/a.php', '<?php echo 1;');
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $limit = (string) ini_get('memory_limit');
+        $scan = function () use ($storage): array {
+            $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null,
+                new FileShadowCopyManager($storage, $this->rootDir), null, $storage);
+            $job = $scanner->startProgressiveScan(null, ['plugins']);
+            for ($i = 0; $i < 20 && ($job['status'] ?? '') === 'running'; ++$i) {
+                $job = $scanner->runProgressiveScanBatch($job['scan_id']);
+            }
+
+            return $job['result'] ?? $job;
+        };
+        try {
+            ini_set('memory_limit', '384M');
+            $normal = $scan();
+            self::assertSame(['completed', 1, false], [$normal['status'], $normal['shadow_copies_created'], $normal['shadow_copies_skipped']]);
+
+            file_put_contents($this->contentDir . '/plugins/example/b.php', '<?php echo 2;');
+            $index = $this->rootDir . '/storage/shadow/index.json';
+            $handle = fopen($index, 'c+b');
+            ftruncate($handle, 60 * 1048576);
+            fclose($handle);
+            clearstatcache();
+            $large = $scan();
+            self::assertSame(['completed', 0, true], [$large['status'], $large['shadow_copies_created'], $large['shadow_copies_skipped']]);
+            self::assertSame(2, $large['files_scanned']);
+        } finally {
+            ini_set('memory_limit', $limit);
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function finishScan(LocalScanner $scanner, $scopes = null, string $mode = 'scan'): array
+    {
+        $job = $scanner->startProgressiveScan(null, $scopes, $mode === 'shadow' ? 'shield-x-backup' : 'shield-x-scan', true, $mode);
+        for ($i = 0; $i < 50 && ($job['status'] ?? '') === 'running'; ++$i) {
+            $job = $scanner->runProgressiveScanBatch($job['scan_id']);
+        }
+
+        return $job['result'] ?? $job;
+    }
+
+    /** Run a callback while the shadow index is too large for the memory limit. */
+    private function withoutShadowMemory(callable $run)
+    {
+        $index = $this->rootDir . '/storage/shadow/index.json';
+        $saved = is_file($index) ? (string) file_get_contents($index) : null;
+        $limit = (string) ini_get('memory_limit');
+        ini_set('memory_limit', '384M');
+        @mkdir(dirname($index), 0755, true);
+        $handle = fopen($index, 'cb');
+        ftruncate($handle, 60 * 1048576);
+        fclose($handle);
+        try {
+            return $run();
+        } finally {
+            ini_set('memory_limit', $limit);
+            unlink($index);
+            if ($saved !== null) {
+                file_put_contents($index, $saved);
+            }
+            clearstatcache();
+        }
+    }
+
+    public function testDefect6ScopeFolderCreatedDuringDiscoveryCannotHideDeeperFiles(): void
+    {
+        $read = new \ReflectionMethod(LocalScanner::class, 'readScanJob');
+        $write = new \ReflectionMethod(LocalScanner::class, 'writeScanJob');
+        $discover = new \ReflectionMethod(LocalScanner::class, 'continueDiscovery');
+        if (PHP_VERSION_ID < 80100) {
+            $read->setAccessible(true);
+            $write->setAccessible(true);
+            $discover->setAccessible(true);
+        }
+        mkdir($this->contentDir . '/plugins/example/lib/src', 0777, true);
+        mkdir($this->rootDir . '/custom/deep', 0777, true);
+        file_put_contents($this->contentDir . '/plugins/example/lib/src/shell.php', '<?php system($_GET["c"]);');
+        file_put_contents($this->rootDir . '/custom/deep/shell.php', '<?php system($_GET["c"]);');
+
+        // -1 is the control, 0 is before the first request, 3 is between two listing requests.
+        foreach ([-1, 0, 3] as $createAt) {
+            $repository = new MemoryScanRepository();
+            $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+            $scanId = $scanner->startProgressiveScan()['scan_id'];
+            $job = $read->invoke($scanner, $scanId);
+            for ($step = 0; !empty($job['discovery_pending']) && $step < 200; ++$step) {
+                if ($step === $createAt) {
+                    mkdir($this->contentDir . '/mu-plugins');
+                }
+                $job = $discover->invoke($scanner, $job, 0.0);
+                $write->invoke($scanner, $job);
+                $job = $read->invoke($scanner, $scanId);
+            }
+            self::assertGreaterThan(4, $step);
+            for ($i = 0; $i < 50 && ($job['status'] ?? '') === 'running'; ++$i) {
+                $job = $scanner->runProgressiveScanBatch($scanId);
+            }
+            self::assertSame('completed', $job['status']);
+            self::assertArrayHasKey('wp-content/plugins/example/lib/src/shell.php', $repository->records, 'Step ' . $createAt);
+            self::assertArrayHasKey('custom/deep/shell.php', $repository->records, 'Step ' . $createAt);
+            @rmdir($this->contentDir . '/mu-plugins');
+        }
+    }
+
+    /** @dataProvider shadowScanModes */
+    public function testDefect7SkippedShadowCopiesAreMadeLaterOnlyForTrustedFiles(string $mode): void
+    {
+        $this->savedScanGlobals['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? null;
+        $GLOBALS['shieldx_test_options'] = [];
+        $folder = 'wp-content/plugins/example/';
+        file_put_contents($this->rootDir . '/' . $folder . 'clean.php', '<?php echo 1;');
+        file_put_contents($this->rootDir . '/' . $folder . 'forged.php', '<?php echo 2;');
+        file_put_contents($this->rootDir . '/' . $folder . 'shell.php', '<?php system($_GET["c"]);');
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $repository = new MemoryScanRepository();
+        $shadows = new FileShadowCopyManager($storage, $this->rootDir);
+        $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, $shadows, null, $storage);
+        $copies = static function () use ($shadows, $folder): array {
+            return array_values(array_filter(['clean', 'forged', 'shell'], static function (string $name) use ($shadows, $folder): bool {
+                return $shadows->hasTrustedCopy($folder . $name . '.php');
+            }));
+        };
+
+        foreach (['first', 'second'] as $run) {
+            $low = $this->withoutShadowMemory(function () use ($scanner): array {
+                return $this->finishScan($scanner);
+            });
+            self::assertSame(['completed', 0, true], [$low['status'], $low['shadow_copies_created'], $low['shadow_copies_skipped']], $run . ' scan without memory');
+        }
+        self::assertSame([], $copies());
+
+        // The finding is open, and the content of forged.php differs from its baseline although time and size match.
+        $repository->activeIssuePaths = [$folder . 'shell.php'];
+        $repository->records[$folder . 'forged.php']['file_hash'] = str_repeat('a', 64);
+        $trusted = $repository->records[$folder . 'clean.php'];
+        $result = $this->finishScan($scanner, null, $mode);
+        self::assertSame(['completed', 1, false], [$result['status'], $result['shadow_copies_created'], $result['shadow_copies_skipped']]);
+        self::assertSame(['clean'], $copies());
+        self::assertSame(1, $result['files_changed'], 'The forged file must be reported.');
+        self::assertSame($trusted['file_hash'], $repository->records[$folder . 'clean.php']['file_hash']);
+        self::assertSame($trusted['engine_version'], $repository->records[$folder . 'clean.php']['engine_version']);
+        self::assertNotEmpty(get_option(LocalScanner::SHADOW_GAP_OPTION), 'shell.php still has no copy.');
+
+        // The administrator closes the finding. The forged file stays without a trusted copy.
+        $repository->activeIssuePaths = [];
+        update_option(LocalScanner::SHADOW_GAP_OPTION, ['malware' => time() - 60]);
+        self::assertSame(1, $this->finishScan($scanner)['shadow_copies_created']);
+        self::assertSame(['clean', 'shell'], $copies());
+        self::assertSame([], get_option(LocalScanner::SHADOW_GAP_OPTION, []), 'A clean scan of the whole site ends the search.');
+    }
+
+    /** @return array<string,array<int,string>> */
+    public static function shadowScanModes(): array
+    {
+        return ['malware scan' => ['scan'], 'Backup page scan' => ['shadow']];
+    }
+
+    public function testDefect7PartialScopeKeepsTheGapAndASmallIndexNeedsLittleSpareMemory(): void
+    {
+        $this->savedScanGlobals['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? null;
+        $GLOBALS['shieldx_test_options'] = [LocalScanner::SHADOW_GAP_OPTION => ['malware' => 1, 'backup' => 1]];
+        file_put_contents($this->contentDir . '/plugins/example/a.php', '<?php echo 1;');
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $new = function () use ($storage): LocalScanner {
+            return new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, new FileShadowCopyManager($storage, $this->rootDir), null, $storage);
+        };
+        $this->finishScan($new(), ['plugins']);
+        self::assertSame(['malware' => 1, 'backup' => 1], get_option(LocalScanner::SHADOW_GAP_OPTION));
+        $this->finishScan($new(), null, 'shadow');
+        self::assertSame(['malware' => 1], get_option(LocalScanner::SHADOW_GAP_OPTION), 'The Backup page scan does not enter every folder of the site root.');
+        $this->finishScan($new());
+        self::assertSame([], get_option(LocalScanner::SHADOW_GAP_OPTION, []));
+
+        $fits = new \ReflectionMethod(LocalScanner::class, 'shadowIndexFits');
+        if (PHP_VERSION_ID < 80100) {
+            $fits->setAccessible(true);
+        }
+        $limit = (string) ini_get('memory_limit');
+        unlink($this->rootDir . '/storage/shadow/index.json');
+        try {
+            foreach ([10 => true, 4 => false] as $spare => $expected) {
+                ini_set('memory_limit', (string) (memory_get_usage(true) + $spare * 1048576));
+                self::assertSame($expected, $fits->invoke($new()), $spare . ' MB spare');
+            }
+        } finally {
+            ini_set('memory_limit', $limit);
+        }
+    }
+
+    /** The scan after a plugin update has a fixed time limit. Making many old copies used it up before the changed file. */
+    public function testIssue1327ScanAfterAnUpdateLeavesMissingCopiesToTheFullScan(): void
+    {
+        $this->savedScanGlobals['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? null;
+        $GLOBALS['shieldx_test_options'] = [];
+        foreach (['a', 'z'] as $name) {
+            file_put_contents($this->contentDir . '/plugins/example/' . $name . '.php', '<?php echo 1;');
+        }
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $repository = new MemoryScanRepository();
+        $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, new FileShadowCopyManager($storage, $this->rootDir), null, $storage);
+        $this->withoutShadowMemory(function () use ($scanner): void {
+            $this->finishScan($scanner);
+        });
+        file_put_contents($this->contentDir . '/plugins/example/z.php', '<?php echo "changed";');
+
+        $quick = $scanner->runQuickScan(null, ['plugins'], 'admin_change');
+        self::assertSame([1, 0], [$quick['files_changed'], $quick['shadow_copies_created']]);
+        self::assertNotEmpty(get_option(LocalScanner::SHADOW_GAP_OPTION));
+        self::assertSame(1, $this->finishScan($scanner)['shadow_copies_created']);
+    }
+
+    /** An official update made before the copies were caught up must not end the search for missing copies. */
+    public function testIssue1327OfficialUpdateWithoutACopyIsRemembered(): void
+    {
+        $this->savedScanGlobals['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? null;
+        $GLOBALS['shieldx_test_options'] = [];
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $shadows = new FileShadowCopyManager($storage, $this->rootDir);
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, $shadows, null, $storage);
+        $note = new \ReflectionMethod(LocalScanner::class, 'noteMissingCopy');
+        if (PHP_VERSION_ID < 80100) {
+            $note->setAccessible(true);
+        }
+        $file = $this->contentDir . '/plugins/example/a.php';
+        file_put_contents($file, '<?php echo 1;');
+        $hash = (string) hash_file('sha256', $file);
+        $shadows->ensureTrusted('wp-content/plugins/example/a.php', $file, $hash);
+        $note->invoke($scanner, 'wp-content/plugins/example/a.php', $hash);
+        self::assertFalse(get_option(LocalScanner::SHADOW_GAP_OPTION, false));
+        $note->invoke($scanner, 'wp-content/plugins/example/b.php', $hash);
+        self::assertNotEmpty(get_option(LocalScanner::SHADOW_GAP_OPTION));
+        self::assertSame(2, substr_count((string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Scanner/LocalScanner.php'), '$this->noteMissingCopy($path, $hash);'));
+    }
+
+    public function testDefect8ScanAfterAnAdminChangeReportsShadowChangesThatWereNotSaved(): void
+    {
+        $this->savedScanGlobals['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? null;
+        $GLOBALS['shieldx_test_options'] = [];
+        $file = $this->contentDir . '/plugins/example/a.php';
+        file_put_contents($file, '<?php echo 1;');
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null,
+            new FileShadowCopyManager($storage, $this->rootDir), null, $storage);
+        self::assertFalse($scanner->runQuickScan(null, ['plugins'], 'admin_change')['shadow_copies_skipped']);
+
+        file_put_contents($file, '<?php echo "changed";');
+        $log = $this->rootDir . '/error.txt';
+        $previousLog = (string) ini_get('error_log');
+        ini_set('error_log', $log);
+        try {
+            $this->withoutShadowMemory(static function () use ($scanner): void {
+                (new \ShieldX\Maintenance\AdminChangeShadowScanner($scanner))->afterUpgraderProcessComplete(null, ['type' => 'plugin', 'action' => 'update']);
+            });
+        } finally {
+            ini_set('error_log', $previousLog);
+        }
+        $last = \ShieldX\Maintenance\AdminChangeShadowScanner::lastResult();
+        self::assertSame(['completed', 0, true], [$last['status'], $last['pending'], $last['shadow_copies_skipped']]);
+        self::assertStringContainsString('shadow changes', (string) file_get_contents($log));
+
+        $next = $scanner->runQuickScan(null, ['plugins'], 'admin_change');
+        self::assertSame([1, false], [$next['shadow_changes_pending'], $next['shadow_copies_skipped']], 'The change is recorded once there is enough memory.');
+    }
+
+    public function testDefect9OnlyOldBlockedJobsAreRemovedAndTheNewestTwoStay(): void
+    {
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+        $write = new \ReflectionMethod(LocalScanner::class, 'writeScanJob');
+        $read = new \ReflectionMethod(LocalScanner::class, 'readScanJob');
+        if (PHP_VERSION_ID < 80100) {
+            $write->setAccessible(true);
+            $read->setAccessible(true);
+        }
+        $path = [];
+        foreach (['locked', 'old', 'recent', 'newer', 'newest', 'damaged', 'paused', 'running'] as $name) {
+            $id = $scanner->startProgressiveScan(null, ['plugins'])['scan_id'];
+            $path[$name] = $this->rootDir . '/storage/jobs/scans/' . $id;
+            file_put_contents($path[$name] . '.files', "cXVldWU=\n");
+            if (!in_array($name, ['paused', 'running'], true)) {
+                file_put_contents($path[$name] . '.json.blocked', '1');
+            }
+            if ($name === 'paused') {
+                $write->invoke($scanner, ['status' => 'paused'] + $read->invoke($scanner, $id));
+            }
+        }
+        file_put_contents($path['damaged'] . '.json', '{damaged');
+        foreach ($path as $name => $base) {
+            foreach (glob($base . '.*') as $file) {
+                touch($file, in_array($name, ['recent', 'running'], true) ? time() - 60 : time() - 86400);
+            }
+        }
+        $lock = fopen($path['locked'] . '.json.lock', 'c');
+        self::assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+        $left = static function () use ($path): array {
+            clearstatcache();
+            return array_keys(array_filter($path, static function (string $base): bool {
+                return is_file($base . '.json') && is_file($base . '.files');
+            }));
+        };
+        $scanner->startProgressiveScan(null, ['plugins']);
+        self::assertSame(['locked', 'recent', 'newer', 'newest', 'damaged', 'paused', 'running'], $left());
+        self::assertSame([$path['old'] . '.json.lock'], glob($path['old'] . '.*'));
+        flock($lock, LOCK_UN);
+        fclose($lock);
+
+        $scanner->startProgressiveScan(null, ['plugins']);
+        self::assertSame(['recent', 'newer', 'newest', 'damaged', 'paused', 'running'], $left());
+    }
+
     private function removePath(string $path): void
     {
         if (!file_exists($path)) {

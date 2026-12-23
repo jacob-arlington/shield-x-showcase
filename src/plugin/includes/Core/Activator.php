@@ -44,6 +44,7 @@ final class Activator
         }
         $storage = FileStorage::fromWordPress();
         $storage->ensure();
+        Uninstaller::rememberStorageSite();
 
         $installer = SchemaInstaller::fromWordPress();
         $installer->install();

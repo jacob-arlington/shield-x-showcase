@@ -51,6 +51,25 @@ namespace ShieldX\Tests {
             self::assertCount(2, $wpdb->prepared[2]['args'][0]);
         }
 
+        /** The columns ignore letter case, so shell.php and Shell.PHP were treated as one file. */
+        public function testFindingsOfFilesWithSimilarNamesStaySeparate(): void
+        {
+            $wpdb = new ScanRepositorySqlFakeWpdb();
+            $repository = new ScanRepository($wpdb);
+            $repository->activeScannerIssuePaths(['shell.php', 'Shell.PHP']);
+            $repository->resolveScannerIssuesForInspectedPaths([], ['shell.php']);
+            $repository->resolveVerifiedCoreFileIssues('index.php');
+            self::assertTrue($repository->markScannerIssuesForPath('index.php', 'ignored'));
+
+            $sql = array_column($wpdb->prepared, 'sql');
+            self::assertStringNotContainsString('DISTINCT', $sql[0]);
+            self::assertCount(5, $sql);
+            foreach (array_slice($sql, 1) as $query) {
+                self::assertStringContainsString('BINARY CONVERT(affected_path USING utf8mb4)', $query);
+                self::assertStringContainsString('BINARY CONVERT(%s USING utf8mb4)', $query, 'A latin1 connection needs the same conversion of the value.');
+            }
+        }
+
         public function testDiskBackedResolutionKeepsActiveAndUninspectedFindings(): void
         {
             $storage = new \ShieldX\Storage\FileStorage(sys_get_temp_dir() . '/shieldx-resolution-' . bin2hex(random_bytes(6)));
@@ -77,6 +96,25 @@ namespace ShieldX\Tests {
                 $storage->remove();
             }
         }
+
+        public function testIssue1311OnlyCertainlyAbsentFilesAreClosed(): void
+        {
+            $wpdb = new ScanRepositorySqlFakeWpdb();
+            $wpdb->resultRows = [
+                ['id' => 7, 'threat_id' => 'sx-' . str_repeat('a', 29), 'affected_path' => 'gone.php'],
+                ['id' => 6, 'threat_id' => 'unknown format', 'affected_path' => 'gone.php'],
+                ['id' => 8, 'threat_id' => 'sx-' . str_repeat('b', 29), 'affected_path' => 'unsure.php'],
+            ];
+            $result = (new ScanRepository($wpdb))->resolveAbsentFileIssues(static function (string $path): bool {
+                return $path === 'gone.php';
+            }, 0, '2026-10-19T03:00:00+00:00');
+            self::assertSame(['cursor' => 8, 'done' => true], $result);
+            $select = $wpdb->prepared[0]['sql'];
+            foreach (["status = 'active'", 'rule_id LIKE %s', 'last_detected < %s', 'LIMIT 250'] as $limit) {
+                self::assertStringContainsString($limit, $select);
+            }
+            self::assertSame([['status' => 'resolved', 'threat_id' => 'sx-' . str_repeat('a', 29)]], $wpdb->updates);
+        }
     }
 
     final class ScanRepositorySqlFakeWpdb
@@ -95,6 +133,20 @@ namespace ShieldX\Tests {
 
         /** @var array<int,array<string,mixed>> */
         public $resultRows = [];
+
+        /** @var array<int,array<string,mixed>> */
+        public $updates = [];
+
+        /**
+         * @param array<string,mixed> $data
+         * @param array<string,mixed> $where
+         */
+        public function update(string $table, array $data, array $where): int
+        {
+            $this->updates[] = ['status' => $data['status']] + $where;
+
+            return 1;
+        }
 
         public function has_cap(string $capability): bool
         {

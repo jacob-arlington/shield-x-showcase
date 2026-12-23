@@ -206,6 +206,50 @@ final class AddonRegistry
     }
 
     /**
+     * The plugin files are about to be deleted. Load every installed add-on, also a disabled or unlicensed one,
+     * so that it can stop what it left running. Its data stays.
+     */
+    public function stopForDeletion(): void
+    {
+        foreach ($this->uninstallManifests() as $manifest) {
+            $this->doAction('shieldx_addon_deactivated', $manifest);
+        }
+    }
+
+    /** Load the add-ons without telling them anything, for a deletion that keeps Core. */
+    public function loadForDeletion(): void
+    {
+        $this->uninstallManifests();
+    }
+
+    /**
+     * WordPress still runs deleted_plugin and shutdown callbacks after it deleted the files. An add-on class
+     * that was not loaded before is gone by then and would end the request with a fatal error.
+     */
+    public static function detachAddonCallbacks(): void
+    {
+        global $wp_filter;
+
+        foreach ((array) $wp_filter as $hook => $registered) {
+            foreach ((array) ($registered->callbacks ?? []) as $priority => $callbacks) {
+                foreach ((array) $callbacks as $callback) {
+                    $function = $callback['function'] ?? null;
+                    $owner = is_array($function) ? ($function[0] ?? '') : $function;
+                    if ($owner instanceof \Closure) {
+                        $scope = (new \ReflectionFunction($owner))->getClosureScopeClass();
+                        $owner = $scope !== null ? $scope->getName() : '';
+                    }
+                    $owner = is_object($owner) ? get_class($owner) : (string) $owner;
+                    // Core classes live in ShieldX\, add-on classes in ShieldXPulse\ and similar.
+                    if (preg_match('/^\\\\?ShieldX[A-Za-z]+\\\\/', $owner) === 1) {
+                        remove_filter((string) $hook, $function, (int) $priority);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * @return array<string,array<string,mixed>>
      */
     private function uninstallManifests(): array

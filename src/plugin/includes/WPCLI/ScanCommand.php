@@ -201,5 +201,8 @@ final class ScanCommand
             (int) ($result['database_items_scanned'] ?? 0),
             (int) ($result['duration_ms'] ?? 0)
         ));
+        if (!empty($result['shadow_copies_skipped'])) {
+            \WP_CLI::line(LocalScanner::shadowMemoryWarning());
+        }
     }
 }

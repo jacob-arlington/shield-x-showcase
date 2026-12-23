@@ -997,4 +997,134 @@ final class WafSettingsTest extends TestCase
 
         self::assertSame(['127.0.0.1', '::1/128'], $settings->trustedProxyCidrs());
     }
+
+    /** @return array<string,mixed> */
+    private function syncAutomaticBlock(string $ip): array
+    {
+        $plugin = (new \ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor();
+        $method = new \ReflectionMethod($plugin, 'syncWafRuleTemporaryBlock');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        return $method->invoke($plugin, ['ip' => $ip], ['blocking_rules' => ['SX-WAF-CRS-001']]);
+    }
+
+    /** Issue 1324: an automatic block adds itself to the newest settings and changes nothing else. */
+    public function testIssue1324AutomaticBlockKeepsSettingsSavedDuringTheRequest(): void
+    {
+        require_once __DIR__ . '/support/ReputationFeedDatabase.php';
+        $oldDb = $GLOBALS['wpdb'] ?? null;
+        $admin = ['id' => 'abcdef1234567890', 'type' => 'country', 'value' => 'FR', 'expires_at' => time() + 60];
+        try {
+            foreach (['beforeSecondRead', 'beforeWrite'] as $stage) {
+                update_option(WafSettings::OPTION_NAME, ['mode' => 'temporary']);
+                WafSettings::fromWordPress();
+                $GLOBALS['wpdb'] = $db = new ReputationFeedDatabase();
+                $save = static function () use ($db, $stage, $admin): void {
+                    $db->$stage = null;
+                    update_option(WafSettings::OPTION_NAME, ['mode' => 'temporary', 'ip_blocklist' => ['203.0.113.9'], 'future_setting' => 'kept', 'temporary_blocks' => [$admin]]);
+                };
+                $db->$stage = $save;
+                if ($stage === 'beforeSecondRead') {
+                    // The administrator saved after this request loaded its settings.
+                    $save();
+                }
+                $result = $this->syncAutomaticBlock('198.51.100.7');
+                $saved = get_option(WafSettings::OPTION_NAME);
+                self::assertSame(['203.0.113.9'], $saved['ip_blocklist'] ?? null, $stage);
+                self::assertSame('kept', $saved['future_setting'] ?? null);
+                self::assertSame(WafSettings::automaticBlockId('198.51.100.7'), $result['temporary_id']);
+                self::assertEqualsCanonicalizing(['FR', '198.51.100.7'], array_column($saved['temporary_blocks'], 'value'));
+            }
+
+            // Another block saved at the same moment stays too, and a repeated attack keeps its first expiry.
+            $GLOBALS['wpdb'] = new ReputationFeedDatabase();
+            $first = $this->syncAutomaticBlock('198.51.100.8');
+            self::assertSame($first, $this->syncAutomaticBlock('198.51.100.8'));
+            self::assertCount(3, get_option(WafSettings::OPTION_NAME)['temporary_blocks']);
+
+            // The administrator just turned automatic blocks off.
+            update_option(WafSettings::OPTION_NAME, ['mode' => 'log_only']);
+            self::assertSame([], $this->syncAutomaticBlock('198.51.100.9'));
+            self::assertSame(['mode' => 'log_only'], get_option(WafSettings::OPTION_NAME));
+
+            // Constant conflicts or a broken database store nothing and never stop the block page.
+            update_option(WafSettings::OPTION_NAME, ['mode' => 'temporary']);
+            $GLOBALS['wpdb'] = $db = new ReputationFeedDatabase();
+            $changes = 0;
+            $db->beforeWrite = static function () use (&$changes): void {
+                update_option(WafSettings::OPTION_NAME, ['mode' => 'temporary', 'change' => ++$changes]);
+            };
+            self::assertSame([], $this->syncAutomaticBlock('198.51.100.9'));
+            self::assertSame(['mode' => 'temporary', 'change' => $changes], get_option(WafSettings::OPTION_NAME));
+            $GLOBALS['wpdb'] = null;
+            self::assertSame([], $this->syncAutomaticBlock('198.51.100.9'));
+        } finally {
+            $GLOBALS['wpdb'] = $oldDb;
+            unset($GLOBALS['shieldx_test_options'][WafSettings::OPTION_NAME]);
+        }
+    }
+
+    /** Issue 1324: new automatic blocks do not make an administrator's save fail. Another edit still does. */
+    public function testIssue1324FormSaveRetriesOnlyForAutomaticBlocks(): void
+    {
+        require_once __DIR__ . '/support/ReputationFeedDatabase.php';
+        $oldDb = $GLOBALS['wpdb'] ?? null;
+        try {
+            foreach (['temporary_blocks' => [['id' => 'x']], 'ip_allowlist' => ['203.0.113.9']] as $key => $change) {
+                update_option(WafSettings::OPTION_NAME, ['mode' => 'temporary']);
+                $GLOBALS['wpdb'] = $db = new ReputationFeedDatabase();
+                $db->beforeWrite = static function () use ($db, $key, $change): void {
+                    $db->beforeWrite = null;
+                    update_option(WafSettings::OPTION_NAME, ['mode' => 'temporary', $key => $change]);
+                };
+                $failed = false;
+                try {
+                    (new WafSettings())->save([], [], ['mode' => 'enforce'], true);
+                } catch (\RuntimeException $error) {
+                    $failed = true;
+                }
+                self::assertSame($key === 'ip_allowlist', $failed);
+                self::assertSame($failed ? 'temporary' : 'enforce', get_option(WafSettings::OPTION_NAME)['mode']);
+            }
+        } finally {
+            $GLOBALS['wpdb'] = $oldDb;
+            unset($GLOBALS['shieldx_test_options'][WafSettings::OPTION_NAME]);
+        }
+    }
+
+    /** Issue 1335: automatic blocks are limited, soonest expiry first. Administrator entries always stay. */
+    public function testIssue1335AutomaticBlocksAreLimitedWithoutDroppingAdministratorEntries(): void
+    {
+        $id = static function (string $ip): string {
+            return substr(sha1('waf-rule|' . $ip), 0, 16);
+        };
+        $now = time();
+        $blocks = [];
+        for ($i = 0; $i < 1500; $i++) {
+            $ip = $i % 2 ? long2ip(ip2long('11.0.0.0') + $i) : '2400:cb00::' . dechex($i + 1);
+            $blocks[] = ['id' => $id($ip), 'type' => 'ip', 'value' => $ip, 'expires_at' => $now + 1000 + $i];
+        }
+        for ($i = 0; $i < 1200; $i++) {
+            $blocks[] = ['id' => sprintf('%016x', $i + 1), 'type' => 'ip', 'value' => long2ip(ip2long('12.0.0.0') + $i), 'expires_at' => $now + 600];
+        }
+
+        $saved = (new WafSettings(['mode' => 'temporary', 'temporary_blocks' => $blocks]))->all()['temporary_blocks'];
+        $automatic = array_filter($saved, static function (array $block) use ($id): bool {
+            return $block['id'] === $id($block['value']);
+        });
+        self::assertCount(1000, $automatic);
+        self::assertSame($now + 1500, min(array_column($automatic, 'expires_at')));
+        self::assertCount(1200, array_diff(array_column($saved, 'id'), array_column($automatic, 'id')));
+
+        // The newest attacker is stored even when its block is the shortest.
+        $update = WafSettings::addAutomaticBlock($saved, '198.51.100.7', $now + 300, 'Test');
+        self::assertCount(2200, $update['blocks']);
+        self::assertSame('block', (new WafSettings(['temporary_blocks' => $update['blocks']]))->assessRequest(['ip' => '198.51.100.7'])['action']);
+        self::assertNotContains($now + 1500, array_column($update['blocks'], 'expires_at'));
+
+        // Control: a list below the limit is unchanged.
+        self::assertCount(900, (new WafSettings(['temporary_blocks' => array_slice($blocks, 0, 900)]))->all()['temporary_blocks']);
+    }
 }

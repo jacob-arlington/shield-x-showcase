@@ -46,8 +46,7 @@ final class TargetedFileSnapshot
         $this->key = $key;
         $this->siteIdentity = self::siteIdentity($this->root, $key, $siteIdentity);
         $this->catalog = $catalog;
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Preserve the host filesystem path for the realpath check below.
-        $documentRoot = $documentRoot ?? (isset($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '');
+        $documentRoot = $documentRoot ?? PrivateStoragePath::documentRoot();
         $resolvedDocumentRoot = $documentRoot !== '' ? realpath($documentRoot) : false;
         $this->documentRoot = is_string($resolvedDocumentRoot) && is_dir($resolvedDocumentRoot)
             ? rtrim(str_replace('\\', '/', $resolvedDocumentRoot), '/') : '';

@@ -1057,5 +1057,50 @@ namespace ShieldX\Tests {
                 }
             };
         }
+
+        /** Issue 1305: only the first step, with no code or token, has its own result. */
+        public function testIssue1305FirstPromptDiffersFromAWrongCode(): void
+        {
+            $security = new LoginSecurity(new LoginSecuritySettings(['recovery_email' => 'owner@example.test']));
+            $admin = (object) ['ID' => 7, 'allcaps' => ['manage_options' => true]];
+            foreach ([
+                'shieldx_2fa_prompt' => [],
+                'shieldx_2fa_required' => ['shieldx_totp_code' => 'letters-only'],
+            ] as $code => $post) {
+                $_POST = $post;
+                $result = $security->enforceTwoFactor($admin, 'admin', 'password');
+                self::assertInstanceOf(\WP_Error::class, $result);
+                self::assertSame($code, $result->get_error_code());
+                $_POST = ['log' => 'admin'];
+                $GLOBALS['errors'] = $this->loginErrors([$code]);
+                self::assertStringContainsString('shieldx_totp_code', $this->renderLoginField($security));
+            }
+            $_POST = ['shieldx_recovery_token' => 'wrong-token'];
+            self::assertSame('shieldx_2fa_required', $security->enforceTwoFactor($admin, 'admin', 'password')->get_error_code());
+        }
+
+        /** Issue 1334: an address that is someone else's username is not cleared by this sign-in. */
+        public function testIssue1334EmailThatIsAnotherUsernameIsNotCleared(): void
+        {
+            $settings = new \ShieldX\Security\RateLimitSettings(['login_protection_enabled' => true]);
+            $limiter = new \ShieldX\Security\RateLimiter(new \ShieldX\Storage\FileStorage(sys_get_temp_dir() . '/shieldx-1334-' . bin2hex(random_bytes(6))), $settings);
+            $plugin = (new \ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor();
+            foreach (['rateLimitSettings' => $settings, 'rateLimiter' => $limiter] as $name => $value) {
+                $property = new \ReflectionProperty($plugin, $name);
+                if (PHP_VERSION_ID < 80100) {
+                    $property->setAccessible(true);
+                }
+                $property->setValue($plugin, $value);
+            }
+            $_SERVER['REMOTE_ADDR'] = '192.0.2.10';
+            $limiter->recordLoginFailure('192.0.2.10', 'admin');
+            foreach ([1 => 0, 7 => 1] as $id => $known) {
+                $plugin->clearLoginFailures('member', (object) ['ID' => $id, 'user_login' => 'member', 'user_email' => 'admin']);
+                $peers = count(array_filter(array_keys($GLOBALS['shieldx_test_transients'] ?? []), static function ($key): bool {
+                    return strpos((string) $key, 'shieldx_login_peer_') === 0;
+                }));
+                self::assertSame(1 + $known, $peers);
+            }
+        }
     }
 }

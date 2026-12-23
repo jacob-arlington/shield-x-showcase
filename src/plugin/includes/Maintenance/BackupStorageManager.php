@@ -1127,6 +1127,34 @@ final class BackupStorageManager
         }
     }
 
+    /** Remove an ordinary backup that a restore downloaded. Keep it unless Drive still holds the recorded copy. */
+    public function retireDownloadedDatabaseBackup(string $path): void
+    {
+        $id = pathinfo(FileStorage::logicalFilename($path), PATHINFO_FILENAME);
+        $entry = $this->readCatalog()['database_backups'][$id] ?? [];
+        if ($this->catalogReadFailed || !is_array($entry) || $entry === []) {
+            return;
+        }
+        if (!empty($entry['pre_change_restore'])) {
+            $this->retirePreparedDatabaseRestoreBackup($path);
+            return;
+        }
+        if (empty($entry['destination']) || $entry['destination'] !== $this->driveDestination()
+            || $this->settings->keepsLocal($entry['destination']) || is_link($path)
+            || empty($this->verifyDatabaseBackupGoogleFile($entry)['ok'])) {
+            return;
+        }
+        $database = new DatabaseBackupManager(null, $this->storage);
+        if (!empty($entry['sha256_checksum']) || (!empty($entry['md5_checksum']) && empty($entry['files_count']))) {
+            $database->retireUploadedArchive($path, (string) ($entry['sha256_checksum'] ?? ''), (string) ($entry['md5_checksum'] ?? ''));
+            return;
+        }
+        // A copy built from verified Drive parts is a new ZIP file, so its own digest is not in the catalog.
+        if (!empty($entry['files_count']) && $database->verifyDownloadedArchive($path, $id, $this->databaseBackupArchiveFormat($path))) {
+            $database->retireUploadedArchive($path, (string) hash_file('sha256', $path));
+        }
+    }
+
     /** @param array<string,mixed> $result @return array<string,mixed> */
     private function uploadCreatedDatabaseBackup(array $result): array
     {
@@ -1182,7 +1210,7 @@ final class BackupStorageManager
         $entry = [
             'backup_id' => $backupId,
             'destination' => $destination,
-            'created_at' => (string) ($result['created_at'] ?? $this->createdAtFromBackupFile($path)),
+            'created_at' => (string) ($result['created_at'] ?? '') ?: DatabaseBackupManager::createdAtFromId($backupId),
             'table_count' => (int) ($result['tables'] ?? $result['table_count'] ?? 0),
             'rows_exported' => (int) ($result['rows_exported'] ?? 0),
             'warning_count' => max(0, (int) ($result['warning_count'] ?? 0)),
@@ -2058,7 +2086,8 @@ final class BackupStorageManager
 
             $byId[$id] = [
                 'backup_id' => $id,
-                'created_at' => (string) ($entry['created_at'] ?? ''),
+                // Drive-only backups of 2.7.12 and older were stored without a date.
+                'created_at' => (string) ($entry['created_at'] ?? '') ?: DatabaseBackupManager::createdAtFromId((string) $id),
                 'table_count' => (int) ($entry['table_count'] ?? 0),
                 'rows_exported' => (int) ($entry['rows_exported'] ?? 0),
                 'warning_count' => max(0, (int) ($entry['warning_count'] ?? 0)),
@@ -4775,13 +4804,6 @@ final class BackupStorageManager
         $name = preg_replace('/[^A-Za-z0-9._-]+/', '-', strtolower($name)) ?: 'wordpress-site';
 
         return substr(trim($name, '-'), 0, 120) ?: 'wordpress-site';
-    }
-
-    private function createdAtFromBackupFile(string $path): string
-    {
-        $decoded = $this->readJson($path);
-
-        return (string) ($decoded['created_at'] ?? '');
     }
 
     private static function readMetadataBytes(string $path, int $limit = PHP_INT_MAX): ?string

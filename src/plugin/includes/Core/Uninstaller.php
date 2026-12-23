@@ -8,7 +8,7 @@ defined('ABSPATH') || exit;
 
 use ShieldX\Database\SetupLock;
 
-// phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.WP.AlternativeFunctions.file_system_operations_scandir,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.AlternativeFunctions.file_system_operations_rmdir,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall cleanup removes plugin-owned files and plugin-owned option prefixes only.
+// phpcs:disable WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents,WordPress.WP.AlternativeFunctions.file_system_operations_scandir,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.AlternativeFunctions.file_system_operations_rmdir,WordPress.WP.AlternativeFunctions.file_system_operations_touch,WordPress.WP.AlternativeFunctions.file_system_operations_chmod,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall cleanup removes plugin-owned files and plugin-owned option prefixes only, and marks which site uses a plugin-owned private folder.
 
 use ShieldX\Database\SchemaInstaller;
 use ShieldX\Licensing\LicenseSettings;
@@ -41,6 +41,10 @@ use ShieldX\Storage\FileStorage;
 final class Uninstaller
 {
     public const PURGE_DATA_OPTION = 'shieldx_purge_data_on_uninstall';
+
+    /** Names the site whose add-on removed its code and secrets from the Recovery vault. Only its data is left. */
+    public const RECOVERY_LEFT_FILE = '.left-by';
+    private const RECOVERY_SITE_PREFIX = '.site-';
     private const NETWORK_PAGE_SIZE = 100;
 
     /** @var array<int,string> */
@@ -56,6 +60,9 @@ final class Uninstaller
         'shieldx_maintenance_last_result',
         'shieldx_update_coordination',
         UpdateCoordinator::PLUGIN_BACKUP_OPTION,
+        'shieldx_updates_recovery_retry_pending',
+        'shieldx_threat_intelligence_lock',
+        'shieldx_threat_intelligence_progress',
         'shieldx_waf_rules_refreshed_at',
         'shieldx_waf_access_dismissed_events',
         'shieldx_hardening_htaccess_preflight',
@@ -117,6 +124,7 @@ final class Uninstaller
         HardeningSettings::OPTION_NAME,
         HardeningEvidence::OPTION,
         FileStorage::EXPOSURE_OPTION,
+        \ShieldX\Support\PrivateStoragePath::SERVED_ROOT_OPTION,
         FileStorage::FALLBACK_NAMES_OPTION,
         FileStorage::FALLBACK_ID_OPTION,
         LockdownSettings::OPTION_NAME,
@@ -152,6 +160,7 @@ final class Uninstaller
         AdminChangeShadowScanner::LAST_OPTION,
         AdminChangeShadowScanner::RECENT_OPTION,
         \ShieldX\Maintenance\ShadowReviewHistory::OPTION,
+        \ShieldX\Scanner\LocalScanner::SHADOW_GAP_OPTION,
         // Keep last: deleting other options can recreate this through the database-table cache invalidation hook.
         'shieldx_audit_database_tables_cache_version',
     ];
@@ -171,7 +180,51 @@ final class Uninstaller
     /** @var array<string,bool> Storage folders of the sites that keep their data. */
     private static $keptStorage = [];
 
+    /** @var array<string,bool> Recovery vaults that the options of this site or network name. */
+    private static $recoveryVaults = [];
+
+    /** @var array<string,bool> Folders already reported as kept. */
+    private static $reported = [];
+
     public static function uninstall(): void
+    {
+        self::refuseDuringTargetedRecovery();
+        try {
+            self::uninstallSites();
+        } finally {
+            AddonRegistry::detachAddonCallbacks();
+        }
+    }
+
+    /**
+     * The extensions plugin is being deleted and Core stays. Remove what only the add-ons can remove.
+     */
+    public static function uninstallExtensions(): void
+    {
+        self::refuseDuringTargetedRecovery();
+        if (\ShieldX\Maintenance\RestorePointManager::isolatedRestoreActive()) {
+            wp_die(esc_html__('Finish or roll back the active Recovery job before uninstalling SHIELD-X.', 'xerotact-shield-x-security'));
+            return;
+        }
+        try {
+            self::$recoveryVaults = [];
+            if (self::isNetworkUninstall() && self::canIterateNetworkSites()) {
+                self::forEachNetworkSite([self::class, 'rememberRecoveryVault']);
+            } else {
+                self::rememberRecoveryVault();
+            }
+            AddonRegistry::fromWordPress()->loadForDeletion();
+            self::restoreVisitorCron();
+            // Loading the Scheduler can plan its own timer again.
+            wp_clear_scheduled_hook(SchedulerBridge::SELF_HEAL_ACTION);
+            // Core and its data stay, so snapshots stay too. Deleting Core removes them when the owner chose to delete all data.
+            self::teardownRecoveryLayers();
+        } finally {
+            AddonRegistry::detachAddonCallbacks();
+        }
+    }
+
+    private static function refuseDuringTargetedRecovery(): void
     {
         if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
             // Uninstall removes the Recovery vault and its lock. Until an
@@ -187,11 +240,19 @@ final class Uninstaller
             // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The same message is already escaped or literal for the non-WordPress fallback.
             throw new \RuntimeException($message);
         }
+    }
+
+    private static function uninstallSites(): void
+    {
+        self::$recoveryVaults = [];
         if (self::isNetworkUninstall() && self::canIterateNetworkSites()) {
             self::$networkKeepsData = false;
             self::$keptStorage = [];
             // Storage and account data can be shared. Learn first which sites want to keep theirs.
-            self::forEachNetworkSite([self::class, 'rememberKeptData']);
+            self::forEachNetworkSite(static function (): void {
+                self::rememberKeptData();
+                self::rememberRecoveryVault();
+            });
             self::forEachNetworkSite(static function (): void {
                 if (self::siteHasData()) {
                     self::uninstallCurrentSite();
@@ -200,7 +261,267 @@ final class Uninstaller
             return;
         }
 
+        self::rememberRecoveryVault();
         self::uninstallCurrentSite();
+    }
+
+    private static function rememberRecoveryVault(): void
+    {
+        $registered = function_exists('get_option') ? get_option('shieldx_recovery_settings', []) : [];
+        $vault = is_array($registered) ? ($registered['vault_dir'] ?? '') : '';
+        if (is_string($vault) && preg_match('~^(?:/|[a-z]:[/\\\\])~i', $vault) === 1 && strpos($vault, "\0") === false) {
+            self::$recoveryVaults[$vault] = true;
+        }
+    }
+
+    /**
+     * Tell this site from a copy of it. A copy has the same options and can have the same address or, after folders
+     * were renamed, the same path. It cannot also have the same folder on the disk and the same database tables.
+     * An empty string means that this is not certain.
+     */
+    public static function siteIdentity(): string
+    {
+        global $wpdb;
+        $root = realpath((string) ABSPATH);
+        $folder = is_string($root) ? @fileinode($root) : false;
+        if (!is_string($root) || !is_int($folder) || $folder === 0) {
+            return '';
+        }
+
+        return hash('sha256', implode("\0", [
+            $root,
+            (string) $folder,
+            defined('DB_HOST') ? (string) constant('DB_HOST') : '',
+            defined('DB_NAME') ? (string) constant('DB_NAME') : '',
+            (string) ($wpdb->base_prefix ?? $wpdb->prefix ?? ''),
+        ]));
+    }
+
+    /** The add-on proved that only this site uses the vault, removed its code and secrets, and nobody used it since. */
+    public static function leftRecoveryVaultIsOwn(string $vault, string $site, string $root = ABSPATH): bool
+    {
+        $marker = $vault . '/' . self::RECOVERY_LEFT_FILE;
+        $state = $vault . '/state.json';
+        if ($site === '' || is_link($vault) || is_link($marker) || is_link($state) || !is_file($marker) || !is_file($state)
+            || !hash_equals($site, (string) @file_get_contents($marker))) {
+            return false;
+        }
+        foreach (['config.json', 'secret.key', 'jobs/.active'] as $used) {
+            if (file_exists($vault . '/' . $used) || is_link($vault . '/' . $used)) {
+                return false;
+            }
+        }
+        $state = \ShieldX\Support\Json::decodeArray((string) @file_get_contents($state));
+
+        return is_array($state['sites'] ?? null) && array_keys($state['sites']) === [$site]
+            && !self::otherSiteNearRecoveryVault($root, $vault, $site);
+    }
+
+    /**
+     * The add-on keeps the record of sites, but it does not run without an active license, while the gateway and the
+     * early firewall of a copied site still use the vault. Core therefore leaves a small file for every site, also
+     * from the hourly event, because nobody may open the admin area of a copy.
+     */
+    public static function rememberRecoverySite(): void
+    {
+        self::rememberStorageSite();
+        $registered = get_option('shieldx_recovery_settings', []);
+        $vault = is_array($registered) && is_string($registered['vault_dir'] ?? null) ? rtrim($registered['vault_dir'], '/\\') : '';
+        $site = $vault !== '' && strpos($vault, "\0") === false && @is_file($vault . '/state.json') && !is_link($vault) ? self::siteIdentity() : '';
+        if ($site === '') {
+            return;
+        }
+        self::recordSite($vault, $site);
+    }
+
+    /** A copied wp-config.php names the storage folder of the original. The records tell whether more sites use it. */
+    public static function rememberStorageSite(): void
+    {
+        if (!defined('SHIELDX_STORAGE_DIR')) {
+            return;
+        }
+        $storage = FileStorage::fromWordPress();
+        $site = $storage->isManagedStorageRoot() && !is_link($storage->baseDir()) ? self::siteIdentity() : '';
+        if ($site !== '') {
+            self::recordSite($storage->baseDir(), $site);
+        }
+    }
+
+    private static function recordSite(string $folder, string $site): void
+    {
+        $file = $folder . '/' . self::RECOVERY_SITE_PREFIX . $site;
+        // A few names already prove that the folder is shared.
+        if (!file_exists($file) && !is_link($file) && count((array) glob($folder . '/' . self::RECOVERY_SITE_PREFIX . '*')) < 10) {
+            @touch($file);
+            @chmod($file, 0600);
+        }
+    }
+
+    /** True when another site can use this vault, or when that cannot be ruled out. */
+    public static function otherSiteNearRecoveryVault(string $root, string $vault, string $site): bool
+    {
+        $files = @scandir($vault);
+        foreach (is_array($files) ? $files : [self::RECOVERY_SITE_PREFIX] as $file) {
+            if (strpos($file, self::RECOVERY_SITE_PREFIX) === 0 && $file !== self::RECOVERY_SITE_PREFIX . $site) {
+                return true;
+            }
+        }
+        $root = realpath($root);
+        $home = realpath(dirname($vault));
+        if (!is_string($root) || !is_string($home)) {
+            return true;
+        }
+        // Look in the WordPress folder and in every folder above it, up to the one that holds the vault.
+        $folders = [$root, dirname($root), $home];
+        if (strpos($root . DIRECTORY_SEPARATOR, rtrim($home, '/\\') . DIRECTORY_SEPARATOR) === 0) {
+            for ($folder = $root; $folder !== $home && dirname($folder) !== $folder; $folder = dirname($folder)) {
+                $folders[] = dirname($folder);
+            }
+        }
+        foreach (array_unique($folders) as $folder) {
+            if (self::hasOtherWordPress($folder, $root)) {
+                return true;
+            }
+        }
+
+        return self::hasDeeperWordPress([$home, $root], $root);
+    }
+
+    /**
+     * Look three levels deep, for example at domains/example.com/public_html. True when there is too much to look at.
+     *
+     * @param array<int,string> $folders
+     */
+    private static function hasDeeperWordPress(array $folders, string $root): bool
+    {
+        $seen = [];
+        $looked = 0;
+        for ($level = 1; $level <= 3; ++$level) {
+            $next = [];
+            foreach ($folders as $folder) {
+                $real = realpath($folder);
+                if (!is_string($real) || isset($seen[$real])) {
+                    continue;
+                }
+                $seen[$real] = true;
+                // A folder that this account cannot read belongs to somebody else.
+                foreach (array_diff((array) @scandir($real), ['.', '..', false]) as $entry) {
+                    if (++$looked > 50000) {
+                        return true;
+                    }
+                    $path = $real . DIRECTORY_SEPARATOR . $entry;
+                    if (($real === $root && strpos($entry, 'wp-') === 0) || !@is_dir($path)) {
+                        continue;
+                    }
+                    if ((@is_file($path . '/wp-includes/version.php') || @is_file($path . '/wp-settings.php')) && realpath($path) !== $root) {
+                        return true;
+                    }
+                    $next[] = $path;
+                }
+            }
+            $folders = $next;
+        }
+
+        return false;
+    }
+
+    /** Whether this folder is, or directly holds, a WordPress other than the given one. True when it cannot be read. */
+    private static function hasOtherWordPress(string $folder, string $root): bool
+    {
+        $entries = @scandir($folder);
+        if (!is_array($entries)) {
+            return true;
+        }
+        foreach (array_diff($entries, ['..']) as $entry) {
+            $path = $entry === '.' ? $folder : $folder . DIRECTORY_SEPARATOR . $entry;
+            if ((@is_file($path . '/wp-includes/version.php') || @is_file($path . '/wp-settings.php')) && realpath($path) !== $root) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** The owner chose to delete all data. The placeholder stays, because PHP can still be told to load it. */
+    private static function deleteLeftRecoveryVaults(): void
+    {
+        foreach (array_keys(self::$recoveryVaults) as $registered) {
+            $real = realpath($registered);
+            $vault = is_string($real) ? rtrim(str_replace('\\', '/', $real), '/') : '';
+            $items = $vault !== '' && is_dir($vault) ? array_diff((array) scandir($vault), ['.', '..', 'early-waf.php']) : [];
+            if ($items === []) {
+                continue;
+            }
+            if (!self::leftRecoveryVaultIsOwn($vault, self::siteIdentity())) {
+                self::reportKeptRecoveryVault($vault);
+                continue;
+            }
+            foreach ($items as $item) {
+                self::removePath($vault . '/' . $item);
+            }
+            if (!file_exists($vault . '/early-waf.php')) {
+                @rmdir($vault);
+            }
+        }
+    }
+
+    private static function reportKeptRecoveryVault(string $vault): void
+    {
+        self::reportKept($vault, 'the Recovery folder %s completely, because it is not proven that only this site uses it. It can hold an active early firewall file, a secret key and snapshots. Delete it yourself only when no other site uses it and no PHP setting loads its early-waf.php.');
+    }
+
+    private static function reportKept(string $path, string $text): void
+    {
+        if (isset(self::$reported[$path])) {
+            return;
+        }
+        self::$reported[$path] = true;
+        $message = '[SHIELD-X] Deletion kept ' . sprintf($text, $path);
+        \ShieldX\Support\ErrorLog::write($message);
+        if (defined('WP_CLI') && constant('WP_CLI') && is_callable(['WP_CLI', 'warning'])) {
+            \call_user_func(['WP_CLI', 'warning'], $message);
+        }
+    }
+
+    /**
+     * The default private folder lies beside the WordPress folder, so another WordPress there uses the same one, and
+     * a copied wp-config.php can name the folder of the original. A folder with another name counts as this site's own
+     * only when this site is the only one recorded in it and no other WordPress is near.
+     */
+    private static function storageMayBeShared(string $path): bool
+    {
+        $storage = realpath($path);
+        $root = realpath((string) ABSPATH);
+        if (!is_string($storage)) {
+            return false;
+        }
+        if (!is_string($root)) {
+            return true;
+        }
+        $inside = static function ($folder) use ($storage): bool {
+            return is_string($folder) && strpos($storage . DIRECTORY_SEPARATOR, rtrim($folder, '/\\') . DIRECTORY_SEPARATOR) === 0;
+        };
+        if ($inside($root)) {
+            return false;
+        }
+        if ($inside(defined('WP_CONTENT_DIR') ? realpath((string) WP_CONTENT_DIR) : false)) {
+            // A separate content folder is this site's own, unless it is a link into another WordPress folder.
+            for ($folder = $storage; dirname($folder) !== $folder; $folder = dirname($folder)) {
+                if (@is_file($folder . '/wp-includes/version.php')) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        $parent = dirname($root);
+
+        if ($storage === rtrim($parent, '/\\') . DIRECTORY_SEPARATOR . 'shield-x-storage') {
+            return self::hasOtherWordPress($parent, $root);
+        }
+        $site = self::siteIdentity();
+        $record = $storage . '/' . self::RECOVERY_SITE_PREFIX . $site;
+
+        return $site === '' || is_link($record) || !is_file($record) || self::otherSiteNearRecoveryVault($root, $storage, $site);
     }
 
     public static function purgeDataOnUninstall(): bool
@@ -258,7 +579,8 @@ final class Uninstaller
         } catch (\Throwable $error) {
             wp_die(esc_html__('SHIELD-X could not safely stop an active setup backup. Review its progress before uninstalling.', 'xerotact-shield-x-security'));
         }
-        AddonRegistry::fromWordPress()->dispatchLifecycle('shieldx_addon_uninstalled');
+        AddonRegistry::fromWordPress()->stopForDeletion();
+        self::restoreVisitorCron();
         if (!Hardening::removeOwnedMarkers()) {
             wp_die(esc_html__('SHIELD-X could not remove its managed hardening rules. Check file permissions and retry uninstall.', 'xerotact-shield-x-security'));
         }
@@ -311,6 +633,11 @@ final class Uninstaller
                 return;
             }
 
+            if (!self::$networkKeepsData) {
+                // One Recovery vault serves the whole network.
+                self::deleteLeftRecoveryVaults();
+            }
+
             try {
                 SchemaInstaller::fromWordPress()->uninstall();
             } catch (\Throwable $error) {
@@ -342,8 +669,10 @@ final class Uninstaller
             self::resetLoginSecurityState();
             self::deleteKnownTransients();
 
-            if (!isset(self::$keptStorage[$storage->baseDir()])) {
+            if (!isset(self::$keptStorage[$storage->baseDir()]) && !self::storageMayBeShared($storage->baseDir())) {
                 $storage->remove();
+            } elseif (!isset(self::$keptStorage[$storage->baseDir()])) {
+                self::reportKept($storage->baseDir(), 'the private storage folder %s, because it is not proven that only this site uses it. It can hold backups and logs. Delete it yourself only when no other site uses it.');
             }
             self::deleteKnownOptionPrefixes([FileStorage::FALLBACK_MARKER_PREFIX]);
         } finally {
@@ -444,23 +773,45 @@ final class Uninstaller
         } while (count($siteIds) === self::NETWORK_PAGE_SIZE);
     }
 
+    /** Without the Scheduler add-on nobody could undo the DISABLE_WP_CRON block that SHIELD-X wrote. */
+    private static function restoreVisitorCron(): void
+    {
+        if (!method_exists('\\ShieldXScheduler\\SchedulerPlugin', 'restoreVisitorCron')) {
+            return;
+        }
+        try {
+            \ShieldXScheduler\SchedulerPlugin::instance()->restoreVisitorCron();
+        } catch (\Throwable $error) {
+            \ShieldX\Support\ErrorLog::write('[SHIELD-X] The Scheduler could not restore visitor cron during uninstall: ' . $error->getMessage());
+        }
+    }
+
+    /** Remove the Recovery code and secrets that only this site uses. Snapshots and restore records stay here. */
     private static function teardownRecoveryLayers(): void
     {
         // Addon lifecycle discovery normally loads Recovery before this point.
         // Keep a guarded direct teardown as a last-resort safety net: a missing
         // addon class must never make core uninstall fatal, but a loaded one
         // must not leave its MU bridge or auto_prepend_file configuration live.
-        if (!class_exists('\\ShieldXRecovery\\RecoveryInstaller')) {
+        // An older add-on has no uninstallForDeletion(). It would delete the early firewall file that PHP may still load.
+        if (!class_exists('\\ShieldXRecovery\\RecoveryInstaller') || !method_exists('\\ShieldXRecovery\\RecoveryInstaller', 'uninstallForDeletion')) {
             return;
         }
 
         try {
-            $result = \ShieldXRecovery\RecoveryInstaller::fromWordPress()->uninstall(true, true);
+            $result = \ShieldXRecovery\RecoveryInstaller::fromWordPress()->uninstallForDeletion(array_keys(self::$recoveryVaults));
         } catch (\Throwable $error) {
-            unset($error);
             // The lifecycle path has already been attempted; continue core
             // uninstall cleanup rather than turning one Recovery filesystem
             // failure into an incomplete WordPress uninstall.
+            \ShieldX\Support\ErrorLog::write('[SHIELD-X] Recovery layers could not be removed during uninstall: ' . $error->getMessage());
+            $result = [];
+        }
+        foreach ((array) ($result['kept'] ?? []) as $vault) {
+            self::reportKeptRecoveryVault((string) $vault);
+        }
+        foreach ((array) ($result['kept_files'] ?? []) as $file) {
+            self::reportKept((string) $file, 'the Recovery file %s, because its folder is a link that another site can use too. Delete it yourself only when no other site uses it.');
         }
         if (!empty($result['busy']) || \ShieldX\Maintenance\RestorePointManager::isolatedRestoreActive()) {
             wp_die(esc_html__('Restore storage is in use. Finish or roll back the active Recovery job before retrying uninstall.', 'xerotact-shield-x-security'));
@@ -486,7 +837,7 @@ final class Uninstaller
         }
 
         $signedLockdownKillswitch = $storage->baseDir() . '/lockdown/disable.json';
-        if (is_file($signedLockdownKillswitch)) {
+        if (is_file($signedLockdownKillswitch) && !self::storageMayBeShared($storage->baseDir())) {
             self::deleteFile($signedLockdownKillswitch);
         }
 
@@ -512,7 +863,12 @@ final class Uninstaller
             delete_transient('shieldx_ai_openrouter_usage');
         }
 
-        self::removePath(rtrim($storage->baseDir(), '/\\') . '/addons/shieldx-ai');
+        $directory = rtrim($storage->baseDir(), '/\\') . '/addons/shieldx-ai';
+        if (is_dir($directory) && !self::storageMayBeShared($storage->baseDir())) {
+            self::removePath($directory);
+        } elseif (is_dir($directory)) {
+            self::reportKept($directory, 'the AI Gateway folder %s, because another WordPress site can use the same private storage. Delete it yourself only when no other site uses it.');
+        }
     }
 
     private static function shouldPurgeData(): bool

@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.7.12
+Stable tag: 2.7.13
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,14 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.7.13 =
+
+* Removing Early WAF no longer takes the site down when the server still loads its file.
+* Recheck and scans keep reporting malware hidden in images and text files. Findings close when the file is gone, and large sites scan faster and within low memory limits.
+* Correct two-factor sign-ins no longer count as failed logins. Author pages, new-user emails, protected pages and reset links work with login protection on.
+* Fix false firewall blocks, unclear restore progress, scheduled jobs after a restore, the Google Drive backup list, command-line updates and licences on their last day.
+* Settings imports keep the current login address, and exports no longer include recovery or cron tokens.
+
 = 2.7.12 =
 
 * Restore full databases on busy sites and without primary keys, behind a short maintenance page. Improve multisite, large table and interrupted job safety.
@@ -303,23 +311,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 * Review individual Cleanup health checks, database and savings charts, large Elementor layouts and long revision histories. Large selections show a warning. Filter recovery archives by readiness and expiry.
 
-= 2.0.253 =
-
-* Scan all Cleanup tabs, choose individual records, review storage and recovery results, and export history to CSV.
-
-= 2.0.252 =
-
-* Preview database cleanup, protect recent WordPress and Elementor history, and recover selected revisions and comments for 30 days. Schedule read-only storage reports.
-
-= 2.0.251 =
-
-* Review shadow changes by plugin and checksum, rescan outdated files, and retry failed checks without granting trust. Keep filters after approval and show unavailable restore points in review history.
-
-= 2.0.250 =
-
-* Keep disabled extensions off when Core updates first. Require a Scheduler update before disabling older versions to protect backups and restores in progress.
-
 == Upgrade Notice ==
+
+= 2.7.13 =
+
+Fixes site outages after removing Early WAF, and malware that Recheck could hide. Run a new file scan after updating. The first scan takes longer.
 
 = 2.7.12 =
 

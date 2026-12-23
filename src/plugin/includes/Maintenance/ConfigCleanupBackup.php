@@ -264,8 +264,9 @@ final class ConfigCleanupBackup
     private static function stagingDirectory(): string
     {
         $storage = FileStorage::fromWordPress();
-        PrivateStoragePath::assertOutsideServedRoot($storage->baseDir());
+        // A missing folder is created empty first. The check still runs before any data is written.
         $storage->ensure();
+        PrivateStoragePath::assertOutsideServedRoot($storage->baseDir());
         $directory = $storage->baseDir() . '/config-cleanup-stage';
         if (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory)) {
             throw new \RuntimeException('The private configuration staging directory could not be created.');

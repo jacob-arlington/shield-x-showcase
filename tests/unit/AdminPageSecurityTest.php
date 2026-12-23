@@ -10,6 +10,13 @@ namespace {
         }
     }
 
+    if (!function_exists('add_query_arg')) {
+        function add_query_arg($args, $url): string
+        {
+            return $url . (strpos($url, '?') === false ? '?' : '&') . http_build_query($args);
+        }
+    }
+
     if (!function_exists('get_userdata')) {
         function get_userdata($userId)
         {
@@ -54,6 +61,44 @@ namespace ShieldX\Tests {
                 $GLOBALS['shieldx_test_session_token'],
                 $GLOBALS['shieldx_test_transients']
             );
+        }
+
+        public function testDefect8PagesWarnWhenShadowCopiesWereNotSaved(): void
+        {
+            $page = new AdminPage((new \ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor());
+            $call = static function (string $method, ...$args) use ($page) {
+                $reflection = new \ReflectionMethod(AdminPage::class, $method);
+                if (PHP_VERSION_ID < 80100) {
+                    $reflection->setAccessible(true);
+                }
+
+                return $reflection->invoke($page, ...$args);
+            };
+            $repository = new class extends \ShieldX\Scanner\ScanRepository {
+                public function scanById(string $scanId): ?array
+                {
+                    return ['results' => ['shadow_copies_skipped' => $scanId === 'low', 'whole_site' => $scanId !== 'update']];
+                }
+            };
+            foreach (['low' => true, 'normal' => false] as $id => $skipped) {
+                ob_start();
+                $call('renderScanDetail', ['status' => 'completed', 'results' => ['shadow_copies_skipped' => $skipped]]);
+                self::assertSame($skipped, strpos((string) ob_get_clean(), 'PHP memory limit is too low') !== false);
+
+                $url = $call('progressiveScanCompletionUrl', ['redirect_page' => 'shield-x-scan', 'result' => ['status' => 'completed', 'shadow_copies_skipped' => $skipped]], $id);
+                self::assertSame($skipped, strpos($url, 'shieldx_shadow_skipped=1') !== false);
+
+                $runs = [
+                    ['scan_id' => 'database', 'status' => 'completed', 'files_total' => 0],
+                    ['scan_id' => 'update', 'status' => 'completed', 'files_total' => 3],
+                    ['scan_id' => $id, 'status' => 'completed', 'files_total' => 5],
+                    ['scan_id' => $skipped ? 'normal' : 'low', 'status' => 'completed', 'files_total' => 5],
+                ];
+                self::assertSame($skipped, $call('lastFileScanSkippedShadows', ['scan_runs' => $runs], $repository));
+            }
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/AdminPage.php');
+            self::assertStringContainsString('renderShadowMemoryWarning($this->lastFileScanSkippedShadows($scanner, $scanRepository))', $source);
+            self::assertStringContainsString("renderShadowMemoryWarning(\$this->queryFlag('shieldx_shadow_skipped'))", $source);
         }
 
         public function testDisableTwoFactorPasswordCheckRequiresCurrentPassword(): void

@@ -296,6 +296,7 @@ final class AdminChangeShadowScanner
             'scope_label' => (string) ($result['scope_label'] ?? ''),
             'changes' => count($changedItems),
             'pending' => (int) ($result['shadow_changes_pending'] ?? count($changedItems)),
+            'shadow_copies_skipped' => !empty($result['shadow_copies_skipped']),
             'issues' => (int) ($result['issues_found'] ?? 0),
             'completed_at' => gmdate('c'),
         ]);

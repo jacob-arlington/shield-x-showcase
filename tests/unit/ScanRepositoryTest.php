@@ -243,8 +243,14 @@ final class ScanRepositoryFakeWpdb
     /**
      * @param mixed $query
      */
-    public function query($query): bool
+    public function query($query)
     {
+        if (is_string($query) && strpos($query, 'SET status = %s, resolved_at = %s, resolved_by = %d') !== false) {
+            [$status, $time, $user, $path] = $this->argsFromSql($query);
+
+            return $this->update('', ['status' => $status, 'resolved_at' => $time, 'resolved_by' => $user], ['source' => 'scanner', 'affected_path' => $path, 'status' => 'active']);
+        }
+
         return true;
     }
 

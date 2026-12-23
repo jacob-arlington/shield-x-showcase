@@ -192,6 +192,14 @@ if (!function_exists('get_option')) {
     }
 }
 
+if (!function_exists('wp_load_alloptions')) {
+    /** The stored rows. Set shieldx_test_stored_options when wp-config.php or a filter changes what get_option() returns. */
+    function wp_load_alloptions(): array
+    {
+        return (array) ($GLOBALS['shieldx_test_stored_options'] ?? $GLOBALS['shieldx_test_options'] ?? []);
+    }
+}
+
 if (!function_exists('update_option')) {
     function update_option($name, $value, $autoload = null): bool
     {

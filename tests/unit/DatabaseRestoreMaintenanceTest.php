@@ -146,4 +146,84 @@ final class DatabaseRestoreMaintenanceTest extends TestCase
     {
         return rtrim((string) ABSPATH, '/\\') . '/.maintenance';
     }
+
+    /**
+     * Issue 1328: on a network a restore never closed the site, so a busy site refused every restore.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testNetworkMarkerClosesOnlyThePublicPagesOfTheRestoredSite(): void
+    {
+        eval('namespace {
+            function is_multisite() { return true; }
+            function get_current_blog_id() { return $GLOBALS["sx_site"]; }
+            function wp_load_translations_early() {}
+            function wp_die($message = "", $title = "", $status = 0) { throw new \RuntimeException("closed " . $status); }
+        }');
+        $GLOBALS['sx_site'] = 2;
+        self::assertTrue(DatabaseRestoreMaintenance::begin(self::ID));
+        self::assertTrue(DatabaseRestoreMaintenance::active(self::ID));
+        self::assertTrue(DatabaseRestoreMaintenance::renew(self::ID));
+        self::assertFalse(DatabaseRestoreMaintenance::begin(self::OTHER));
+
+        self::assertTrue($this->networkClosed(2, '/two/'));
+        self::assertTrue($this->networkClosed(2, '/two/?shieldx_recovery=1'));
+        self::assertTrue($this->networkClosed(2, '/two/index.php?shieldx_recovery=1&x=1'));
+        self::assertTrue($this->networkClosed(2, '/two/x/shieldx-recovery'));
+        self::assertFalse($this->networkClosed(1, '/'));
+        self::assertFalse($this->networkClosed(3, '/three/'));
+        self::assertFalse($this->networkClosed(2, '/two/wp-login.php', '/wp-login.php'));
+        self::assertFalse($this->networkClosed(2, '/two/shieldx-recovery'));
+        self::assertFalse($this->networkClosed(2, '/two/index.php?shieldx_recovery=1'));
+
+        // The marker opens the site by itself after a crash.
+        file_put_contents(self::path(), preg_replace_callback('/(\$upgrading = |time\(\) - )(\d{9,})/', static function (array $match): string {
+            return $match[1] . ($match[2] - 121);
+        }, (string) file_get_contents(self::path())));
+        self::assertFalse($this->networkClosed(2, '/two/'));
+        self::assertFalse(DatabaseRestoreMaintenance::active(self::ID));
+        DatabaseRestoreMaintenance::removeExpired();
+        self::assertFileDoesNotExist(self::path());
+
+        self::assertTrue(DatabaseRestoreMaintenance::begin(self::ID));
+        define('WP_ADMIN', true);
+        self::assertFalse($this->networkClosed(2, '/two/wp-admin/admin-ajax.php'));
+        DatabaseRestoreMaintenance::end(self::ID);
+    }
+
+    public function testSingleSiteMarkerIsUnchanged(): void
+    {
+        self::assertTrue(DatabaseRestoreMaintenance::begin(self::ID));
+        $key = hash('sha256', self::ID);
+        self::assertMatchesRegularExpression('/^<\?php\n\/\/ SHIELD-X database restore ' . $key . '\n\/\/ Started \d+\n\$upgrading = \d+;\n'
+            . preg_quote("if ((defined('WP_CLI') && WP_CLI)\n"
+                . "    || (basename((string) (\$_SERVER['SCRIPT_NAME'] ?? '')) === 'admin-post.php'\n"
+                . "        && in_array(\$_GET['action'] ?? '', ['shieldx_continue_backup', 'shieldx_resume_backup'], true)\n"
+                . "        && is_string(\$_GET['backup_id'] ?? null)\n"
+                . "        && hash('sha256', \$_GET['backup_id']) === '" . $key . "')) {\n    \$upgrading = 0;\n}\n", '/') . '$/D',
+            (string) file_get_contents(self::path()));
+    }
+
+    /** WordPress reads the marker first, and fires ms_loaded once it knows the site. */
+    private function networkClosed(int $site, string $uri, string $script = '/index.php'): bool
+    {
+        $GLOBALS['sx_site'] = $site;
+        $GLOBALS['current_blog'] = (object) ['path' => [1 => '/', 2 => '/two/', 3 => '/three/'][$site]];
+        $GLOBALS['upgrading'] = 1;
+        $_SERVER['SCRIPT_NAME'] = $script;
+        $_SERVER['REQUEST_URI'] = $uri;
+        $rule = null;
+        $source = str_replace("add_action('ms_loaded', ", '$rule = (', substr((string) file_get_contents(self::path()), 5));
+        eval($source);
+        self::assertGreaterThanOrEqual(600, time() - $upgrading, 'Core must let every site of the network continue.');
+        try {
+            $rule();
+        } catch (\RuntimeException $error) {
+            self::assertSame('closed 503', $error->getMessage());
+            return true;
+        }
+        self::assertFalse(isset($GLOBALS['upgrading']));
+        return false;
+    }
 }

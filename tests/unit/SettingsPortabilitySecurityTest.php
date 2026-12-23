@@ -599,7 +599,105 @@ namespace ShieldX\Tests {
             $export = SettingsPortability::export(false);
 
             self::assertArrayNotHasKey('admin_gate_key', $export['settings']['hardening']);
-            self::assertFalse($export['settings']['hardening']['admin_gate_enabled']);
+            self::assertArrayNotHasKey('admin_gate_enabled', $export['settings']['hardening']);
+            self::assertStringNotContainsString('private-entry', (string) json_encode($export));
+        }
+
+        /** @return array{0:array<string,mixed>,1:array<string,mixed>} */
+        private function importHardening(array $local, array $hardening, string $mode): array
+        {
+            $GLOBALS['shieldx_test_options'][RestorePointSettings::OPTION_NAME] = ['enabled' => false];
+            update_option(HardeningSettings::OPTION_NAME, $local);
+            \ShieldX\Core\RequestCache::clear();
+            $export = SettingsPortability::export();
+            $export['settings'] = ['hardening' => $hardening];
+            $export['signature'] = $this->signatureFor($export);
+            $oldDb = $GLOBALS['wpdb'] ?? null;
+            $GLOBALS['wpdb'] = $this->optionDatabase();
+            try {
+                $result = $this->importSettings($export, $mode);
+            } finally {
+                $GLOBALS['wpdb'] = $oldDb;
+            }
+            \ShieldX\Core\RequestCache::clear();
+
+            return [$result, HardeningSettings::fromWordPress()->all()];
+        }
+
+        public function testIssue1318ImportKeepsTheLocalLoginGate(): void
+        {
+            $on = array_replace((new HardeningSettings())->all(), ['admin_gate_enabled' => true, 'admin_gate_key' => 'my-door']);
+            $off = array_replace($on, ['admin_gate_enabled' => false]);
+            update_option(HardeningSettings::OPTION_NAME, $on);
+            \ShieldX\Core\RequestCache::clear();
+            $current = SettingsPortability::export()['settings']['hardening'];
+            foreach (['merge', 'replace'] as $mode) {
+                // 2.7.12 and older wrote a false state without the address; a true state without an address is no better.
+                foreach ([$current, $current + ['admin_gate_enabled' => false], $current + ['admin_gate_enabled' => true]] as $file) {
+                    foreach ([$on, $off] as $local) {
+                        $file['generic_login_errors'] = true;
+                        [$result, $saved] = $this->importHardening($local, $file, $mode);
+                        self::assertTrue($result['ok']);
+                        self::assertTrue($saved['generic_login_errors'], 'Other Hardening settings must still be imported.');
+                        self::assertSame($local['admin_gate_enabled'], $saved['admin_gate_enabled'], $mode);
+                        self::assertSame('my-door', $saved['admin_gate_key'], $mode);
+                        self::assertStringContainsString('Login Entry Gate', $result['notice']);
+                        self::assertStringContainsString($result['notice'], $result['message']);
+                        self::assertStringNotContainsString('my-door', $result['message']);
+                    }
+                }
+            }
+
+            // A site without a stored gate must not get one from a file that has no address.
+            [, $saved] = $this->importHardening(['generic_login_errors' => false], ['admin_gate_enabled' => true, 'generic_login_errors' => true], 'replace');
+            self::assertFalse($saved['admin_gate_enabled']);
+        }
+
+        public function testIssue1318FileWithAnAddressStillControlsTheGate(): void
+        {
+            $local = array_replace((new HardeningSettings())->all(), ['admin_gate_enabled' => true, 'admin_gate_key' => 'my-door']);
+            foreach (['merge', 'replace'] as $mode) {
+                [$result, $saved] = $this->importHardening($local, ['admin_gate_enabled' => false, 'admin_gate_key' => 'other-door'], $mode);
+                self::assertTrue($result['ok']);
+                self::assertFalse($saved['admin_gate_enabled']);
+                self::assertSame('other-door', $saved['admin_gate_key']);
+                self::assertArrayNotHasKey('notice', $result);
+            }
+        }
+
+        public function testIssue1337ExportsNeverContainTokensAndOldFilesSaySo(): void
+        {
+            $token = str_repeat('a1b2c3d4', 6);
+            $hash = \ShieldX\Support\ExternalRunnerToken::hash($token);
+            $stored = ['external_token' => \ShieldX\Support\ExternalRunnerToken::protect($token), 'external_token_hash' => $hash];
+            update_option(ScheduledRestorePointSettings::OPTION_NAME, $stored);
+            update_option(\ShieldX\Maintenance\ScheduledBackupSettings::OPTION_NAME, $stored);
+            update_option(\ShieldX\Scanner\ScheduledScanSettings::OPTION_NAME, ['sections' => ['file' => $stored, 'database' => $stored]]);
+            update_option(LoginSecuritySettings::OPTION_NAME, ['emergency_recovery_token' => 'x', 'emergency_recovery_token_hash' => str_repeat('b', 64)]);
+            \ShieldX\Core\RequestCache::clear();
+            // The argument is what 2.7.12 used to include the tokens.
+            $export = SettingsPortability::export(true);
+            $json = (string) json_encode($export);
+            foreach (['external_token', 'emergency_recovery_token', $hash, str_repeat('b', 64)] as $secret) {
+                self::assertStringNotContainsString($secret, $json);
+            }
+
+            foreach ([
+                ['login_security' => ['recovery_email' => 'owner@example.test', 'emergency_recovery_token_hash' => str_repeat('c', 64)]],
+                ['scheduled_backups' => ['recurrence' => 'weekly', 'external_token_hash' => str_repeat('c', 64)]],
+                ['scheduled_scans' => ['sections' => ['database' => ['recurrence' => 'weekly', 'external_token' => 'old']]]],
+            ] as $settings) {
+                $export['settings'] = $settings;
+                $export['signature'] = $this->signatureFor($export);
+                $result = $this->importSettings($export);
+                self::assertTrue($result['ok'], $result['message']);
+                self::assertStringContainsString('tokens in this file were ignored', $result['notice']);
+            }
+            self::assertSame(str_repeat('b', 64), get_option(LoginSecuritySettings::OPTION_NAME)['emergency_recovery_token_hash']);
+
+            $export['settings'] = ['scheduled_backups' => ['recurrence' => 'daily', 'external_token_hash' => '']];
+            $export['signature'] = $this->signatureFor($export);
+            self::assertArrayNotHasKey('notice', $this->importSettings($export), 'A file without tokens needs no notice.');
         }
 
         public function testResponseHeaderSelectionsExportAndImport(): void

@@ -39,6 +39,9 @@ final class FileShadowCopyManager
     /** @var resource|null */
     private $indexMutationLock;
 
+    /** @var array{hash:string,items:array<string,array<string,mixed>>}|null The last committed index and its content hash. */
+    private $committedIndex;
+
     /** @var array<string,string> Previous copies held until the matching index is published. */
     private $shadowRollback = [];
 
@@ -70,6 +73,18 @@ final class FileShadowCopyManager
         $item = $this->item($path);
 
         return is_array($item) && !empty($item['shadow_available']) && is_file($this->shadowPath($path));
+    }
+
+    /** False also when the index trusts other content for this file: such a change needs a review first. */
+    public function needsTrustedCopy(string $relativePath, string $hash): bool
+    {
+        $path = $this->normalizeRelativePath($relativePath);
+        if ($path === '' || $this->isIgnoredRuntimePath($path)) {
+            return false;
+        }
+        $trusted = (string) ($this->item($path)['trusted_hash'] ?? '');
+
+        return ($trusted === '' || $trusted === $this->sanitizeHash($hash)) && !$this->hasTrustedCopy($path);
     }
 
     /**
@@ -247,6 +262,10 @@ final class FileShadowCopyManager
         }
         $work = function () use ($path, $operation, $createShadowDirectory): array {
             PrivateStoragePath::assertOutsideServedRoot($this->shadowDirectory());
+            if ($this->indexCache === null) {
+                // These entries are not normalized, so a later step must not reuse them.
+                $this->committedIndex = null;
+            }
             $items = $this->indexCache ?? $this->readIndexItems(true);
             $this->indexCache = $items;
             $item = $items[$path] ?? null;
@@ -823,7 +842,18 @@ final class FileShadowCopyManager
             return $this->indexCache;
         }
         $experimental = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true;
-        $items = $this->readIndexItems($experimental || is_resource($this->indexMutationLock));
+        $locked = is_resource($this->indexMutationLock);
+        // Another worker can change the index at any time, so only identical bytes may use the decoded copy.
+        if (!$experimental && $this->committedIndex !== null) {
+            $path = $this->indexPath();
+            if (!is_link($path) && is_file($path) && @hash_file('sha256', $path) === $this->committedIndex['hash']) {
+                return $this->indexCache = $this->committedIndex['items'];
+            }
+            // Free the old copy before another one is decoded.
+            $this->committedIndex = null;
+        }
+        $hash = '';
+        $items = $this->readIndexItems($experimental || $locked, $hash);
         $normalized = [];
         foreach ($items as $path => $item) {
             if (!is_array($item)) {
@@ -855,11 +885,14 @@ final class FileShadowCopyManager
 
         // Scans can ask about thousands of files; keep this decoded index hot for the request.
         $this->indexCache = $normalized;
+        if ($locked && !$experimental && $hash !== '') {
+            $this->committedIndex = ['hash' => $hash, 'items' => $normalized];
+        }
 
         return $this->indexCache;
     }
 
-    private function readIndexItems(bool $strict): array
+    private function readIndexItems(bool $strict, string &$hash = ''): array
     {
         $path = $this->indexPath();
         clearstatcache(true, $path);
@@ -881,6 +914,7 @@ final class FileShadowCopyManager
             }
             return [];
         }
+        $hash = hash('sha256', $contents);
         return $decoded['items'];
     }
 
@@ -944,6 +978,9 @@ final class FileShadowCopyManager
             throw new \RuntimeException('The shadow index could not be committed.');
         }
         $this->finishShadowWrites(true);
+        if ($this->committedIndex !== null) {
+            $this->committedIndex = ['hash' => hash('sha256', $data), 'items' => $items];
+        }
         if (function_exists('fsync') && DIRECTORY_SEPARATOR === '/') {
             $dir = @fopen($directory, 'r');
             if (!is_resource($dir)) {

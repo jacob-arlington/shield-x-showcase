@@ -146,14 +146,49 @@ final class Hardening
             return;
         }
 
-        foreach (self::responseHeaderValues($this->settings, $_SERVER) as $name => $value) {
-            header($name . ': ' . $value, true);
+        $current = headers_list();
+        foreach (self::withoutSitePolicies(self::responseHeaderValues($this->settings, $_SERVER), $current) as $name => $value) {
+            // A second security policy is added to the first. Browsers apply both.
+            header($name . ': ' . $value, $name !== 'Content-Security-Policy');
         }
 
         if ($this->settings->responseHeaderEnabled(HardeningSettings::RESPONSE_HEADER_HIDE_POWERED_BY)
             && function_exists('header_remove')) {
             header_remove('X-Powered-By');
         }
+    }
+
+    /**
+     * Leave out each header for which the theme or another plugin already sent its own policy.
+     *
+     * @param array<string,string> $headers
+     * @param array<int,string> $current
+     * @return array<string,string>
+     */
+    private static function withoutSitePolicies(array $headers, array $current): array
+    {
+        $site = [];
+        foreach ($current as $line) {
+            [$name, $value] = array_pad(explode(':', (string) $line, 2), 2, '');
+            if (trim($value) !== '') {
+                $site[strtolower(trim($name))][] = trim($value);
+            }
+        }
+
+        foreach (['Referrer-Policy', 'Permissions-Policy', 'Strict-Transport-Security'] as $name) {
+            if (isset($site[strtolower($name)])) {
+                unset($headers[$name]);
+            }
+        }
+
+        // Browsers ignore X-Frame-Options when a policy names frame-ancestors, so send neither
+        // when the site has its own list, and do not relax a site's DENY.
+        if (preg_grep('~(?:^|[;,])\s*frame-ancestors(?=[\s;,]|$)~i', $site['content-security-policy'] ?? [])
+            || preg_grep('~(?:^|,)\s*DENY\s*(?:,|$)~i', $site['x-frame-options'] ?? [])) {
+            unset($headers['X-Frame-Options'], $headers['Content-Security-Policy']);
+        }
+
+        return $headers;
     }
 
     /**
@@ -1475,7 +1510,14 @@ final class Hardening
 
     public function enforceAuthorQuery($wp): void
     {
-        if (self::isAuthorScan('', (array) $wp->query_vars) && !self::hasAuthenticatedWordPressSession()) {
+        $query = (array) $wp->query_vars;
+        // A public author page or feed gets this name from its own address. A name sent as a parameter is still a probe.
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.NonceVerification.Recommended -- Only checks whether an anonymous probe sent the name.
+        if (!isset($_GET['author_name']) && !isset($_POST['author_name'])) {
+            unset($query['author_name']);
+        }
+
+        if (self::isAuthorScan('', $query) && !self::hasAuthenticatedWordPressSession()) {
             self::denyAs403();
         }
     }
@@ -1585,7 +1627,56 @@ final class Hardening
             return;
         }
 
+        if (self::isPublicLoginAction($path)) {
+            return;
+        }
+
         self::denyAs404();
+    }
+
+    /**
+     * Three parts of wp-login.php belong to visitors: the form of a password-protected page, and the
+     * reset and privacy-confirmation links that WordPress emailed. None of them shows the login form.
+     */
+    private static function isPublicLoginAction(string $path): bool
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- Compare the exact values that wp-login.php uses. Nothing is stored or shown.
+        if (preg_match('~^(?!.*(?:/wp-admin/|\.php/)).*/wp-login\.php$~s', self::normalizedSecurityPath($path)) !== 1 || isset($_GET['checkemail'])) {
+            return false;
+        }
+
+        $action = isset($_REQUEST['action']) && is_string($_REQUEST['action']) ? $_REQUEST['action'] : '';
+        if ($action === 'postpass') {
+            return ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !isset($_GET['key'])
+                && isset($_POST['post_password']) && is_string($_POST['post_password']);
+        }
+
+        // A key in the address makes wp-login.php treat the request as a password reset instead.
+        if ($action === 'confirmaction') {
+            return !isset($_GET['key']) && function_exists('wp_validate_user_request_key')
+                && isset($_GET['request_id'], $_GET['confirm_key']) && is_string($_GET['request_id']) && is_string($_GET['confirm_key'])
+                && wp_validate_user_request_key((int) $_GET['request_id'], sanitize_text_field(wp_unslash($_GET['confirm_key']))) === true;
+        }
+
+        if (!in_array($action, ['rp', 'resetpass'], true) || !function_exists('check_password_reset_key')) {
+            return false;
+        }
+
+        // WordPress moves the key from the link to this cookie, then shows the new password form.
+        if (isset($_GET['key'], $_GET['login'])) {
+            $login = $_GET['login'];
+            $key = $_GET['key'];
+        } else {
+            $cookie = defined('COOKIEHASH') ? ($_COOKIE['wp-resetpass-' . COOKIEHASH] ?? '') : '';
+            if (!is_string($cookie) || strpos($cookie, ':') === false) {
+                return false;
+            }
+            [$login, $key] = explode(':', $cookie, 2);
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+
+        return is_string($login) && is_string($key) && $login !== '' && $key !== ''
+            && check_password_reset_key(wp_unslash($key), wp_unslash($login)) instanceof \WP_User;
     }
 
     public static function requestPath(string $uri): string

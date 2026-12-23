@@ -247,7 +247,7 @@ final class DatabaseCommand
         }
 
         \WP_CLI::confirm('Restore this SHIELD-X database backup into the live WordPress database?', $assocArgs);
-        $result = DatabaseBackupManager::fromWordPress()->restore($backupId);
+        $result = DatabaseBackupManager::fromWordPress()->restoreWithoutLocalCopy($backupId);
         if (empty($result['ok'])) {
             \WP_CLI::error((string) ($result['message'] ?? 'Database restore failed.'));
         }

@@ -221,6 +221,12 @@ final class ScheduledBackupRunner
                 throw new \RuntimeException(__('Scheduled database progress could not be verified. Check local backup storage.', 'xerotact-shield-x-security'));
             }
             $stored = get_option(self::PROGRESS_OPTION, []);
+            if ($checkpoint === [] && is_array($stored) && !empty($stored['backup_id']) && empty($stored['upload'])
+                && !$this->backupManager->hasUnfinishedBackup((string) $stored['backup_id'])) {
+                // A restored database can bring back the progress of a backup that already finished.
+                delete_option(self::PROGRESS_OPTION);
+                $stored = [];
+            }
             $progress = $checkpoint ?: (is_array($stored) ? $stored : []);
             $id = (string) ($progress['backup_id'] ?? '');
             if ($continuation && ($id === '' || (!$this->settings->enabled() && empty($progress['forced'])))) {
@@ -497,6 +503,13 @@ final class ScheduledBackupRunner
         $this->lockOwnerToken = $token;
 
         return true;
+    }
+
+    /** The database was replaced by an older copy. The local checkpoint still protects a backup that is running now. */
+    public static function forgetRestoredRun(): void
+    {
+        delete_option(self::PROGRESS_OPTION);
+        self::releaseLock();
     }
 
     private static function releaseLock(): void

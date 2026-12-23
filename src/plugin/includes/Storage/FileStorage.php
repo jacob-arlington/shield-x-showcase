@@ -9,6 +9,7 @@ defined('ABSPATH') || exit;
 // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_is_writable,WordPress.WP.AlternativeFunctions.file_system_operations_mkdir,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- SHIELD-X manages its own local storage tree under uploads for logs, cache, quarantine, and restore data.
 
 use ShieldX\Support\Json;
+use ShieldX\Support\PrivateStoragePath;
 use ShieldX\Support\WordPressPaths;
 
 final class FileStorage
@@ -150,8 +151,7 @@ final class FileStorage
     {
         $baseReal = realpath($this->baseDir);
         $base = is_string($baseReal) ? $baseReal : $this->baseDir;
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Canonicalize the host's served root before comparing it to storage.
-        $documentRoot = WordPressPaths::canonicalPath((string) ($_SERVER['DOCUMENT_ROOT'] ?? ''));
+        $documentRoot = WordPressPaths::canonicalPath(PrivateStoragePath::documentRoot());
         $wordpressRoot = WordPressPaths::canonicalPath(WordPressPaths::root());
         $base = WordPressPaths::normalizeDirectory($base);
         return WordPressPaths::contains($documentRoot, $base) || WordPressPaths::contains($wordpressRoot, $base);
@@ -404,6 +404,34 @@ final class FileStorage
             throw new \RuntimeException('The private storage path is unsafe or unavailable.');
         }
         return $resolved;
+    }
+
+    /**
+     * True when a folder needs no search for protected names. Storage that is not exposed never creates them, so one
+     * listing stays valid for the caller's whole request.
+     */
+    public function hasOnlyPlainNames(string $directory): bool
+    {
+        if ($this->exposed || is_link($directory)) {
+            return false;
+        }
+        if (!get_option(self::FALLBACK_NAMES_OPTION, false) || !is_dir($directory)) {
+            return true;
+        }
+        $handle = @opendir($directory);
+        if ($handle === false) {
+            return false;
+        }
+        while (($name = readdir($handle)) !== false) {
+            // An unfinished staging file is never a record.
+            if (substr($name, -4) !== '.tmp' && self::logicalFilename($name) !== $name) {
+                closedir($handle);
+                return false;
+            }
+        }
+        closedir($handle);
+
+        return true;
     }
 
     /** Resolve a storage-owned logical path. Existing archives can predate the filename index. */
@@ -820,8 +848,7 @@ final class FileStorage
             return false;
         }
         $target = $canonical . ($missing ? '/' . implode('/', $missing) : '');
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Canonical host path used for a directory boundary check.
-        $documentRoot = (string) ($_SERVER['DOCUMENT_ROOT'] ?? '');
+        $documentRoot = PrivateStoragePath::documentRoot();
         foreach (array_filter([$documentRoot, WordPressPaths::root()]) as $root) {
             $realRoot = realpath($root);
             if ($realRoot === false || self::pathStartsWith($target, $realRoot)) {

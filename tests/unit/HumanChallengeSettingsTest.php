@@ -258,5 +258,31 @@ namespace ShieldX\Tests {
         self::assertFalse($challenge->verifyToken('invalid-token', 'comment'));
         self::assertTrue($challenge->verifyToken('invalid-token', 'generic'));
     }
+
+    /** Issue 1309: the first email of a new account passes. Every reset request still needs the challenge. */
+    public function testIssue1309NewAccountsReceiveTheirPasswordEmail(): void
+    {
+        $challenge = new HumanChallenge(new HumanChallengeSettings([
+            'provider' => 'cap', 'site_key' => 'site123', 'secret_key' => 'secret1234567890',
+            'endpoint_url' => 'https://cap.example.com/site123/', 'password_reset_enabled' => true,
+        ]));
+        $challenge->boot();
+        do_action('user_register', 42);
+        try {
+            foreach (['wp-login register' => ['user_login' => 'new'], 'add user' => ['action' => 'createuser', 'user_login' => 'new']] as $form => $post) {
+                $_POST = $post;
+                self::assertTrue($challenge->enforcePasswordResetChallenge(true, 42), $form);
+            }
+            // Core sends its action in the address; WooCommerce sends its own field.
+            foreach ([['user_login' => 'old'], ['action' => 'lostpassword', 'user_login' => 'old'], ['wc_reset_password' => 'true', 'user_login' => 'old']] as $post) {
+                $_POST = $post;
+                self::assertInstanceOf(\WP_Error::class, $challenge->enforcePasswordResetChallenge(true, 7));
+            }
+            $_POST = ['user_login' => 'new'];
+            self::assertFalse($challenge->enforcePasswordResetChallenge(false, 42));
+        } finally {
+            $_POST = [];
+        }
+    }
     }
 }

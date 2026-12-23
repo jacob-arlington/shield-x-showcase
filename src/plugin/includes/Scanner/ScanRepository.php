@@ -12,6 +12,11 @@ defined('ABSPATH') || exit;
 
 class ScanRepository
 {
+    // The column ignores letter case and accents, but such files can exist side by side. Compare the exact bytes.
+    private const EXACT_PATH = 'BINARY CONVERT(affected_path USING utf8mb4)';
+    // An old connection can use another character set, so the value needs the same conversion.
+    private const EXACT_VALUE = 'BINARY CONVERT(%s USING utf8mb4)';
+
     private const IGNORED_PATHS_OPTION = 'shieldx_scanner_ignored_paths';
     private const IGNORED_PATH_HASHES_OPTION = 'shieldx_scanner_ignored_path_hashes';
     private const IGNORED_RULES_OPTION = 'shieldx_scanner_ignored_rules';
@@ -19,6 +24,9 @@ class ScanRepository
 
     /** @var object|null */
     private $wpdb;
+
+    /** @var int */
+    private $storageFailures = 0;
 
     public function __construct($wpdb = null)
     {
@@ -35,6 +43,12 @@ class ScanRepository
     public function available(): bool
     {
         return is_object($this->wpdb) && isset($this->wpdb->prefix);
+    }
+
+    /** Number of scanner lookups and finding writes that the database refused in this object's lifetime. */
+    public function storageFailures(): int
+    {
+        return $this->storageFailures;
     }
 
     public function startScan(string $scanId, string $type): void
@@ -179,7 +193,8 @@ class ScanRepository
             $rows = $this->rows($this->wpdb->prepare(
                 $query,
                 ...$digests
-            ));
+            ), $available);
+            $this->storageFailures += $available ? 0 : 1;
 
             foreach ($rows as $row) {
                 $path = (string) ($row['file_path'] ?? '');
@@ -213,12 +228,14 @@ class ScanRepository
         $active = [];
         foreach (array_chunk($paths, 500) as $chunk) {
             $placeholders = implode(',', array_fill(0, count($chunk), '%s'));
-            $query = 'SELECT DISTINCT affected_path FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND affected_path IN ({$placeholders})";
+            // DISTINCT would drop one of two files whose names differ only in letter case or accents.
+            $query = 'SELECT affected_path FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND affected_path IN ({$placeholders})";
             // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Placeholder list is generated from sanitized path count; every value is passed to prepare.
             $rows = $this->rows($this->wpdb->prepare(
                 $query,
                 ...$chunk
-            ));
+            ), $available);
+            $this->storageFailures += $available ? 0 : 1;
 
             foreach ($rows as $row) {
                 $path = (string) ($row['affected_path'] ?? '');
@@ -249,6 +266,18 @@ class ScanRepository
             hash('sha256', $file['path']),
             $file['hash'],
             ScanRuleEngine::ENGINE_VERSION
+        ));
+    }
+
+    /** Make the next scan inspect the content again, also when the file has the same hash. The hash itself stays trusted. */
+    public function requireRescan(string $path): void
+    {
+        if (!$this->available() || get_option('shieldx_schema_version') !== SchemaInstaller::SCHEMA_VERSION) {
+            return;
+        }
+        $this->wpdb->query($this->wpdb->prepare(
+            'UPDATE ' . $this->table('files') . " SET engine_version = '' WHERE path_digest = %s",
+            hash('sha256', $path)
         ));
     }
 
@@ -345,7 +374,7 @@ class ScanRepository
             'severity' => (string) ($issue['severity'] ?? 'medium'),
             'status' => 'active',
             'source' => 'scanner',
-            'description' => $description,
+            'description' => ScanFile::text($description),
             'affected_path' => (string) ($issue['affected_path'] ?? ''),
             'content_hash' => $this->issueContentHash($issue) ?: null,
             'last_detected' => $now,
@@ -354,13 +383,13 @@ class ScanRepository
         ];
 
         if ($existingId) {
-            $this->wpdb->update($this->table('threats'), $data, ['threat_id' => $threatId]);
-            return;
+            $written = $this->wpdb->update($this->table('threats'), $data, ['threat_id' => $threatId]);
+        } else {
+            $data['threat_id'] = $threatId;
+            $data['first_detected'] = $now;
+            $written = $this->wpdb->insert($this->table('threats'), $data);
         }
-
-        $data['threat_id'] = $threatId;
-        $data['first_detected'] = $now;
-        $this->wpdb->insert($this->table('threats'), $data);
+        $this->storageFailures += $written === false ? 1 : 0;
     }
 
     /**
@@ -613,8 +642,8 @@ class ScanRepository
         $now = current_time('mysql', true);
 
         foreach (array_chunk($inspectedPaths, 1000) as $pathChunk) {
-            $pathPlaceholders = implode(',', array_fill(0, count($pathChunk), '%s'));
-            $sql = 'UPDATE ' . $this->table('threats') . " SET status = 'resolved', resolved_at = %s WHERE source = 'scanner' AND status = 'active' AND affected_path IN ({$pathPlaceholders})";
+            $pathPlaceholders = implode(',', array_fill(0, count($pathChunk), self::EXACT_VALUE));
+            $sql = 'UPDATE ' . $this->table('threats') . " SET status = 'resolved', resolved_at = %s WHERE source = 'scanner' AND status = 'active' AND " . self::EXACT_PATH . " IN ({$pathPlaceholders})";
             if ($keepAdvisories) {
                 $sql .= " AND type NOT IN ('vulnerability_advisory', 'vulnerability_virtual_patch')";
             }
@@ -648,7 +677,7 @@ class ScanRepository
             $startedMysql
         ));
         if (!empty($this->wpdb->last_error)) {
-            throw new \RuntimeException('Scan result reconciliation query failed.');
+            throw new TemporaryScanFailure('Scan result reconciliation query failed.');
         }
         foreach ($rows as $row) {
             $cursor = max($cursor, (int) ($row['id'] ?? 0));
@@ -667,12 +696,81 @@ class ScanRepository
                     $threatId,
                     $startedMysql
                 )) === false) {
-                    throw new \RuntimeException('Scan result reconciliation update failed.');
+                    throw new TemporaryScanFailure('Scan result reconciliation update failed.');
                 }
             }
         }
 
         return ['cursor' => $cursor, 'done' => count($rows) < 250];
+    }
+
+    /**
+     * Resolve one page of file findings whose file is gone.
+     *
+     * @param callable(string):bool $isAbsent
+     * @return array{cursor:int,done:bool}
+     */
+    public function resolveAbsentFileIssues(callable $isAbsent, int $cursor, string $scanStartedAt): array
+    {
+        $started = strtotime($scanStartedAt);
+        if (!$this->available() || $started === false) {
+            return ['cursor' => $cursor, 'done' => true];
+        }
+        $rows = $this->rows($this->wpdb->prepare(
+            'SELECT id, threat_id, affected_path FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND rule_id LIKE %s AND id > %d AND last_detected < %s ORDER BY id ASC LIMIT 250",
+            'SX-SCAN-%',
+            max(0, $cursor),
+            gmdate('Y-m-d H:i:s', $started)
+        ), $available);
+        if (!$available) {
+            throw new TemporaryScanFailure('Findings for deleted files could not be read from the database.');
+        }
+        foreach ($rows as $row) {
+            $cursor = max($cursor, (int) ($row['id'] ?? 0));
+            $path = (string) ($row['affected_path'] ?? '');
+            $threatId = (string) ($row['threat_id'] ?? '');
+            if ($this->validThreatId($threatId) && $isAbsent($path) && !$this->resolveAbsentFile($path, $threatId)) {
+                throw new TemporaryScanFailure('A finding for a deleted file could not be updated.');
+            }
+        }
+
+        return ['cursor' => $cursor, 'done' => count($rows) < 250];
+    }
+
+    /** Close a finding of a deleted file. The same malware must be found again if the file comes back. */
+    public function resolveAbsentFile(string $path, string $threatId, int $userId = 0): bool
+    {
+        $this->requireRescan($path);
+
+        return $this->markIssueStatus($threatId, 'resolved', $userId);
+    }
+
+    /**
+     * Quarantine the other open findings of a file that was just moved away.
+     *
+     * @return array<int,string> Their threat IDs.
+     */
+    public function quarantineOtherFileIssues(string $path, string $threatId, int $userId = 0): array
+    {
+        $this->requireRescan($path);
+        if (!$this->available() || $path === '') {
+            return [];
+        }
+        $rows = $this->rows($this->wpdb->prepare(
+            'SELECT threat_id, affected_path FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND rule_id LIKE %s AND affected_path = %s ORDER BY id ASC",
+            'SX-SCAN-%',
+            $path
+        ));
+        $moved = [];
+        foreach ($rows as $row) {
+            $id = (string) ($row['threat_id'] ?? '');
+            // The column ignores letter case, but two such files can exist.
+            if ($id !== $threatId && ($row['affected_path'] ?? '') === $path && $this->markIssueStatus($id, 'quarantined', $userId)) {
+                $moved[] = $id;
+            }
+        }
+
+        return $moved;
     }
 
     /**
@@ -739,17 +837,20 @@ class ScanRepository
             return false;
         }
 
-        $data = [
-            'status' => $status,
-            'resolved_at' => current_time('mysql', true),
-            'resolved_by' => max(0, $userId),
-        ];
+        return $this->closePathIssues($path, $status, $userId) !== false;
+    }
 
-        return $this->wpdb->update($this->table('threats'), $data, [
-            'source' => 'scanner',
-            'affected_path' => $path,
-            'status' => 'active',
-        ]) !== false;
+    /** @return int|bool Rows changed, or false on a database error. */
+    private function closePathIssues(string $path, string $status, int $userId)
+    {
+        return $this->wpdb->query($this->wpdb->prepare(
+            'UPDATE ' . $this->table('threats') . " SET status = %s, resolved_at = %s, resolved_by = %d WHERE source = 'scanner' AND status = 'active' AND affected_path = %s AND " . self::EXACT_PATH . ' = BINARY CONVERT(%s USING utf8mb4)',
+            $status,
+            current_time('mysql', true),
+            max(0, $userId),
+            $path,
+            $path
+        ));
     }
 
     public function markScannerIssuesForRule(string $ruleId, string $status, int $userId = 0): bool
@@ -778,7 +879,8 @@ class ScanRepository
         }
 
         $count = (int) $this->wpdb->get_var($this->wpdb->prepare(
-            'SELECT COUNT(*) FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND affected_path = %s",
+            'SELECT COUNT(*) FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND affected_path = %s AND " . self::EXACT_PATH . ' = BINARY CONVERT(%s USING utf8mb4)',
+            $path,
             $path
         ));
 
@@ -786,19 +888,7 @@ class ScanRepository
             return 0;
         }
 
-        $this->wpdb->update(
-            $this->table('threats'),
-            [
-                'status' => 'resolved',
-                'resolved_at' => current_time('mysql', true),
-                'resolved_by' => max(0, $userId),
-            ],
-            [
-                'source' => 'scanner',
-                'affected_path' => $path,
-                'status' => 'active',
-            ]
-        );
+        $this->closePathIssues($path, 'resolved', $userId);
 
         return $count;
     }
@@ -1295,7 +1385,7 @@ class ScanRepository
             return '';
         }
         $root = rtrim(str_replace('\\', '/', $root), '/');
-        $absolute = $root . '/' . ltrim($path, '/');
+        $absolute = ScanFile::absolute($path, $root);
         $absoluteReal = realpath($absolute);
         if (!is_string($absoluteReal) || !is_file($absolute) || is_link($absolute) || is_link($absoluteReal)) {
             return '';

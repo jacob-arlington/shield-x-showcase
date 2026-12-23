@@ -61,6 +61,7 @@ use ShieldX\Scanner\CoreFileVerifier;
 use ShieldX\Scanner\DatabaseRemediation;
 use ShieldX\Scanner\LocalScanner;
 use ShieldX\Scanner\PluginFileVerifier;
+use ShieldX\Scanner\ScanFile;
 use ShieldX\Scanner\ScanRuleEngine;
 use ShieldX\Scanner\ScanRepository;
 use ShieldX\Scanner\ScannerRemediation;
@@ -172,6 +173,7 @@ final class AdminPage
         'shieldx_2fa_invites_failed',
         'shieldx_2fa_invites_total',
         'shieldx_scanned',
+        'shieldx_shadow_skipped',
         'shieldx_shadow_scanned',
         'shieldx_shadow_changes',
         'shieldx_schedule_error',
@@ -240,6 +242,7 @@ final class AdminPage
         'shieldx_imported',
         'shieldx_import_modules',
         'shieldx_import_error',
+        'shieldx_import_notice',
         'shieldx_file_types_saved',
         'shieldx_file_types_failed',
         'shieldx_notifications_saved',
@@ -344,6 +347,7 @@ final class AdminPage
         'shieldx_hardening_error',
         'shieldx_import_modules',
         'shieldx_import_error',
+        'shieldx_import_notice',
         'shieldx_license_error',
         'shieldx_restore_error',
         'shieldx_backup_error',
@@ -2246,6 +2250,7 @@ final class AdminPage
                     </div>
                     <?php $this->renderShadowCopyActions($fileScanScopes); ?>
                 </div>
+                <?php $this->renderShadowMemoryWarning($this->lastFileScanSkippedShadows($scanner, $scanRepository)); ?>
                 <?php if ($shadowReviewJob !== '') : ?>
                     <?php $shadowReviewRunning = self::renderRemoteChangeJob('shield-x-backup', $shadowReviewJob, [
                         'shieldx_shadow_scan' => $shadowScanId, 'shieldx_shadow_scanned' => '1', 'shieldx_review_page' => $this->queryInt('shieldx_review_page', 1),
@@ -2442,7 +2447,7 @@ final class AdminPage
                     <div class="shieldx-remediation-box">
                         <h3><?php echo esc_html__('Create Database Backup', 'xerotact-shield-x-security'); ?></h3>
                         <p class="shieldx-muted"><?php echo esc_html__('Exports WordPress tables to SHIELD-X private storage before maintenance or risky remediation.', 'xerotact-shield-x-security'); ?></p>
-                        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions" data-shieldx-backup-progress-form data-shieldx-progress-refresh-selector="#shieldx-database-backups" data-shieldx-progress-refresh-url="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup')); ?>" data-shieldx-progress-running-title="<?php echo esc_attr__('Backup in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is exporting database rows in small batches so large sites stay below timeout limits.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-title="<?php echo esc_attr__('Backup complete', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-intro="<?php echo esc_attr__('The database backup finished. Open Backup to review it.', 'xerotact-shield-x-security'); ?>">
+                        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions" data-shieldx-backup-progress-form data-shieldx-progress-refresh-selector="#shieldx-database-backups" data-shieldx-progress-refresh-url="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup')); ?>" data-shieldx-progress-running-title="<?php echo esc_attr__('Backup in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is exporting database rows in small batches so large sites stay below timeout limits.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-title="<?php echo esc_attr__('Backup complete', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-intro="<?php echo esc_attr__('The database backup finished. Open Backup to review it.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-failed-title="<?php echo esc_attr__('Database backup stopped', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-failed-intro="<?php echo esc_attr__('The database backup did not finish. Backups that already exist were not changed.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-continue-label="<?php echo esc_attr__('Continue backup now', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-back-label="<?php echo esc_attr__('Back to backups', 'xerotact-shield-x-security'); ?>">
                             <input type="hidden" name="action" value="shieldx_create_database_backup">
                             <?php wp_nonce_field('shieldx_create_database_backup'); ?>
                             <button type="submit" class="button button-primary" data-shieldx-backup-progress-button data-running-label="<?php echo esc_attr__('Creating backup...', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Create database backup', 'xerotact-shield-x-security'); ?></button>
@@ -2640,7 +2645,7 @@ final class AdminPage
                             </label>
                             <button type="submit" class="button button-secondary"><?php echo esc_html__('Apply to selected', 'xerotact-shield-x-security'); ?></button>
                             <span><?php echo esc_html__('Bulk action marks selected files as validated & trusted.', 'xerotact-shield-x-security'); ?></span>
-                            <span data-shieldx-bulk-missing-selection hidden><?php echo esc_html__('Missing files can only be ignored.', 'xerotact-shield-x-security'); ?></span>
+                            <span data-shieldx-bulk-missing-selection hidden><?php echo esc_html__('Missing files can only be rechecked or ignored.', 'xerotact-shield-x-security'); ?></span>
                         </form>
                     <?php endif; ?>
                     <div class="shieldx-compat-table-wrap">
@@ -4611,7 +4616,7 @@ final class AdminPage
                             <input type="checkbox" name="admin_gate_enabled" value="1" <?php checked(!empty($hardening['admin_gate_enabled'])); ?>>
                             <span>
                                 <strong><?php echo esc_html__('Gate wp-admin and wp-login.php', 'xerotact-shield-x-security'); ?></strong>
-                                <small><?php echo esc_html__('Requests without the keyword cookie receive a 404 response. REST, WordPress AJAX/post handlers, cron, recovery, and already authenticated WordPress sessions stay reachable.', 'xerotact-shield-x-security'); ?></small>
+                                <small><?php echo esc_html__('Requests without the keyword cookie receive a 404 response. REST, WordPress AJAX/post handlers, cron, recovery, password-protected page forms, valid password-reset and privacy-confirmation links, and already authenticated WordPress sessions stay reachable.', 'xerotact-shield-x-security'); ?></small>
                             </span>
                         </label>
                         <div class="shieldx-admin-gate-controls">
@@ -4734,7 +4739,7 @@ final class AdminPage
                         <label class="shieldx-hardening-option">
                             <input type="checkbox" name="magic_login_enabled" value="1" <?php checked(!empty($loginSecurity['magic_login_enabled'])); ?>>
                             <span>
-                                <strong><?php echo esc_html__('Magic Login Ã¢Ëœâ€¦', 'xerotact-shield-x-security'); ?></strong>
+                                <strong><?php echo esc_html__('Magic Login ★', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Passwordless admin login via one-time email links, QR scan, or 6-digit codes that expire after 15 minutes.', 'xerotact-shield-x-security'); ?></small>
                             </span>
                         </label>
@@ -6498,9 +6503,8 @@ final class AdminPage
     {
         $this->assertCanSave('shieldx_export_settings');
 
-        $includeSiteSecrets = $this->postFlag('include_site_secrets');
         try {
-            $export = SettingsPortability::export($includeSiteSecrets);
+            $export = SettingsPortability::export();
         } catch (\InvalidArgumentException $error) {
             wp_die(esc_html($error->getMessage()));
         }
@@ -6517,7 +6521,6 @@ final class AdminPage
 
         NotificationManager::fromWordPress()->notify('system.settings_changed', [
             'operation' => 'settings_exported',
-            'include_site_secrets' => $includeSiteSecrets ? 'yes' : 'no',
         ], 'info');
 
         if (function_exists('nocache_headers')) {
@@ -6566,15 +6569,18 @@ final class AdminPage
             ]);
         }
 
+        $notice = !empty($result['notice'])
+            ? ['shieldx_import_notice' => AdminFlashNotice::flag('shieldx_import_notice', (string) $result['notice'])]
+            : [];
         if (!empty($result['remote_restore_id'])) {
             wp_safe_redirect(add_query_arg(['page' => 'shield-x-hardening', 'shieldx_remote_rate_job' => $result['remote_restore_id']], admin_url('admin.php')));
             exit;
         }
         if (!empty($result['rate_save_id'])) {
-            $this->redirectSystemImport(['shieldx_rate_save' => $result['rate_save_id']]);
+            $this->redirectSystemImport(['shieldx_rate_save' => $result['rate_save_id']] + $notice);
         }
 
-        $query = [
+        $query = $notice + [
             'shieldx_imported' => '1',
             'shieldx_import_modules' => AdminFlashNotice::flag('shieldx_import_modules', implode(', ', (array) ($result['modules'] ?? []))),
         ];
@@ -9298,6 +9304,9 @@ final class AdminPage
         } else {
             $query['shieldx_scanned'] = '1';
         }
+        if ($redirectPage === 'shield-x-scan' && !empty($scanResult['shadow_copies_skipped'])) {
+            $query['shieldx_shadow_skipped'] = '1';
+        }
 
         return add_query_arg($query, admin_url('admin.php?page=' . $redirectPage)) . ($redirectPage === 'shield-x-backup' ? '#shieldx-file-shadow-copies' : '');
     }
@@ -9526,6 +9535,39 @@ final class AdminPage
     private function progressiveBackupPayload(array $progress): array
     {
         $payload = $this->progressiveScanPayload($progress);
+        $paused = $payload['status'] === 'paused';
+        $databaseRestore = (string) ($progress['type'] ?? '') !== 'restore_point'
+            && (!empty($progress['prepare_restore_apply']) || !empty($progress['pre_change_restore']) || !empty($progress['restore_busy']));
+        if ((string) ($progress['type'] ?? '') === 'restore_point') {
+            $labels = $paused
+                ? [__('Restore point paused', 'xerotact-shield-x-security'), __('The finished part of the restore point is saved. Resume it after the reported problem is fixed.', 'xerotact-shield-x-security')]
+                : [__('Restore point in progress', 'xerotact-shield-x-security'), __('SHIELD-X is building this restore point in small batches so large sites stay below timeout limits.', 'xerotact-shield-x-security')];
+            $continue = __('Continue restore point now', 'xerotact-shield-x-security');
+            $resume = __('Resume restore point', 'xerotact-shield-x-security');
+        } elseif ($databaseRestore) {
+            $labels = $paused
+                ? [__('Database restore paused', 'xerotact-shield-x-security'), __('The live tables were not changed. Resume the restore after the reported problem is fixed.', 'xerotact-shield-x-security')]
+                : [__('Database restore in progress', 'xerotact-shield-x-security'), __('SHIELD-X first saves the current tables, then restores the selected backup. Keep this page open.', 'xerotact-shield-x-security')];
+            $continue = __('Continue restore now', 'xerotact-shield-x-security');
+            $resume = __('Resume restore', 'xerotact-shield-x-security');
+        } else {
+            $labels = $paused
+                ? [__('Database backup paused', 'xerotact-shield-x-security'), __('The finished part of the database backup is saved. Resume it after the reported problem is fixed.', 'xerotact-shield-x-security')]
+                : [__('Database backup in progress', 'xerotact-shield-x-security'), __('SHIELD-X is exporting database rows in small batches so large sites stay below timeout limits.', 'xerotact-shield-x-security')];
+            $continue = __('Continue backup now', 'xerotact-shield-x-security');
+            $resume = __('Resume backup', 'xerotact-shield-x-security');
+        }
+        // In the progress window, the form that started the task already names it.
+        if (($payload['status'] === 'running' || $paused) && !$this->isProgressiveScanAjax()) {
+            $payload['title_label'] = $payload['title_label'] !== '' ? $payload['title_label'] : $labels[0];
+            $payload['intro_label'] = $payload['intro_label'] !== '' ? $payload['intro_label'] : $labels[1];
+        }
+        $payload['continue_label'] = $continue;
+        $payload['resume_label'] = $resume;
+        $payload['progress_label'] = $databaseRestore ? __('Restore progress', 'xerotact-shield-x-security') : __('Backup progress', 'xerotact-shield-x-security');
+        if ($databaseRestore && $payload['status'] === 'running') {
+            return $this->databaseRestoreProgress($progress, $payload);
+        }
         if ((string) ($progress['type'] ?? '') !== 'restore_point' || !$this->restorePointNeedsGoogleUpload($progress)) {
             return $payload;
         }
@@ -9534,6 +9576,58 @@ final class AdminPage
         $payload['title_label'] = __('Creating local restore point', 'xerotact-shield-x-security');
         $payload['intro_label'] = __('First SHIELD-X builds the local restore point. Google Drive upload starts after the local snapshot is complete.', 'xerotact-shield-x-security');
         $payload['percent_label'] = __('Build', 'xerotact-shield-x-security');
+
+        return $payload;
+    }
+
+    /**
+     * Name the current step of a database restore. The last step is one long request, so its page must show activity by itself.
+     *
+     * @param array<string,mixed> $progress
+     * @param array<string,mixed> $payload
+     * @return array<string,mixed>
+     */
+    private function databaseRestoreProgress(array $progress, array $payload): array
+    {
+        $phase = (string) ($progress['backup_phase'] ?? '');
+        $steps = !empty($progress['drive_backup_required']) ? 3 : 2;
+        $stepLabel = __('Step', 'xerotact-shield-x-security');
+        if (!empty($progress['restore_busy'])) {
+            $payload['indeterminate'] = true;
+            $payload['refresh_seconds'] = 5;
+            $payload['metrics'] = [];
+            $payload['scope_label'] = __('The restore is still running. This page updates when it finishes.', 'xerotact-shield-x-security');
+
+            return $payload;
+        }
+        if ($phase === 'apply_ready') {
+            $tables = max(0, (int) ($progress['table_count'] ?? 0));
+            $payload['indeterminate'] = true;
+            $payload['long_step'] = true;
+            /* translators: 1: current step number, 2: total number of steps. */
+            $payload['metrics'] = [[$stepLabel, sprintf(__('%1$d of %2$d', 'xerotact-shield-x-security'), $steps, $steps)]];
+            if ($tables > 0) {
+                $payload['metrics'][] = [__('Tables', 'xerotact-shield-x-security'), (string) $tables];
+            }
+            $payload['scope_label'] = __('Restoring the selected backup. This can take a few minutes.', 'xerotact-shield-x-security');
+            if (DatabaseRestoreMaintenance::active((string) ($progress['backup_id'] ?? ''))) {
+                $payload['scope_label'] .= ' ' . __('Visitors see a maintenance page until it finishes.', 'xerotact-shield-x-security');
+            }
+
+            return $payload;
+        }
+        /* translators: 1: current step number, 2: total number of steps. */
+        $payload['metrics'] = [[$stepLabel, sprintf(__('%1$d of %2$d', 'xerotact-shield-x-security'), $phase === '' ? 1 : 2, $steps)]];
+        if ($phase !== '') {
+            $payload['metrics'][] = [__('Progress', 'xerotact-shield-x-security'), min(99, $payload['percent']) . '%'];
+
+            return $payload;
+        }
+        foreach ([[$payload['files_metric_label'], $payload['files_label']], [$payload['percent_label'], $payload['percent_value_label']]] as $metric) {
+            if ($metric[0] !== '' && $metric[1] !== '') {
+                $payload['metrics'][] = $metric;
+            }
+        }
 
         return $payload;
     }
@@ -9849,6 +9943,10 @@ final class AdminPage
         status_header(200);
         nocache_headers();
 
+        // An empty label is a missing label.
+        $progress = array_filter($progress, static function ($value): bool {
+            return $value !== '';
+        });
         $status = (string) ($progress['status'] ?? 'running');
         $paused = $status === 'paused';
         $percent = max(0, min(99, (int) ($progress['percent'] ?? 0)));
@@ -9863,6 +9961,10 @@ final class AdminPage
         $batchesMetricLabel = (string) ($progress['batches_metric_label'] ?? __('Batches', 'xerotact-shield-x-security'));
         $filesLabel = (string) ($progress['files_label'] ?? ((string) $processed . ' / ' . (string) $total));
         $batchesLabel = (string) ($progress['batches_label'] ?? (string) $batches);
+        $metrics = $progress['metrics'] ?? [[$percentLabel, $percent . '%'], [$filesMetricLabel, $filesLabel], [$batchesMetricLabel, $batchesLabel]];
+        $indeterminate = !$paused && !empty($progress['indeterminate']);
+        // The next request answers only when all its work is done. Until then this page stays open.
+        $longStep = !$paused && !empty($progress['long_step']) && function_exists('wp_print_inline_script_tag');
         $pausedReason = (string) ($progress['paused_reason'] ?? '');
         $actionUrl = $nextUrl !== '' ? $nextUrl : (string) ($progress['resume_url'] ?? '');
         $actionLabel = $paused
@@ -9875,7 +9977,7 @@ final class AdminPage
             <meta charset="<?php bloginfo('charset'); ?>">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <?php if (!$paused && $nextUrl !== '') : ?>
-                <meta http-equiv="refresh" content="1;url=<?php echo esc_url($nextUrl); ?>">
+                <meta http-equiv="refresh" content="<?php echo esc_attr((string) max(1, (int) ($progress['refresh_seconds'] ?? 1))); ?>;url=<?php echo esc_url($nextUrl); ?>">
             <?php endif; ?>
             <title><?php echo esc_html($title); ?></title>
             <?php $this->printProgressiveScanPageStyles(); ?>
@@ -9884,19 +9986,32 @@ final class AdminPage
             <main class="shieldx-scan-progress" role="main" aria-live="polite">
                 <h1><?php echo esc_html($title); ?></h1>
                 <p><?php echo esc_html($intro); ?></p>
-                <div class="shieldx-progress-track" aria-label="<?php echo esc_attr__('Scan progress', 'xerotact-shield-x-security'); ?>" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="<?php echo esc_attr((string) $percent); ?>">
-                    <div class="shieldx-progress-fill" style="width: <?php echo esc_attr((string) $percent); ?>%;"></div>
+                <div class="shieldx-progress-track<?php echo $indeterminate ? ' is-indeterminate' : ''; ?>" aria-label="<?php echo esc_attr((string) ($progress['progress_label'] ?? __('Scan progress', 'xerotact-shield-x-security'))); ?>" role="progressbar" aria-valuemin="0" aria-valuemax="100"<?php if (!$indeterminate) : ?> aria-valuenow="<?php echo esc_attr((string) $percent); ?>"<?php endif; ?>>
+                    <div class="shieldx-progress-fill"<?php if (!$indeterminate) : ?> style="width: <?php echo esc_attr((string) $percent); ?>%;"<?php endif; ?>></div>
                 </div>
                 <div class="shieldx-progress-meta">
-                    <span><?php echo esc_html($percentLabel); ?><strong><?php echo esc_html((string) $percent); ?>%</strong></span>
-                    <span><?php echo esc_html($filesMetricLabel); ?><strong><?php echo esc_html($filesLabel); ?></strong></span>
-                    <span><?php echo esc_html($batchesMetricLabel); ?><strong><?php echo esc_html($batchesLabel); ?></strong></span>
+                    <?php foreach ($metrics as $metric) : ?>
+                        <span><?php echo esc_html((string) $metric[0]); ?><strong><?php echo esc_html((string) $metric[1]); ?></strong></span>
+                    <?php endforeach; ?>
+                    <?php if ($longStep) : ?>
+                        <span hidden role="timer" aria-live="off" data-shieldx-elapsed><?php echo esc_html__('Time on this step', 'xerotact-shield-x-security'); ?><strong>0:00</strong></span>
+                    <?php endif; ?>
                 </div>
                 <p><?php echo esc_html($scopeLabel); ?></p>
                 <?php if ($pausedReason !== '') : ?>
                     <p class="notice notice-warning"><strong><?php echo esc_html__('Paused:', 'xerotact-shield-x-security'); ?></strong> <?php echo esc_html($pausedReason); ?></p>
                 <?php endif; ?>
-                <?php if ($actionUrl !== '') : ?>
+                <?php if ($actionUrl !== '' && $longStep) : ?>
+                    <div hidden data-shieldx-late>
+                        <p><?php echo esc_html__('This is taking longer than expected. You can check the restore now.', 'xerotact-shield-x-security'); ?></p>
+                        <a class="button" href="<?php echo esc_url($actionUrl); ?>"><?php echo esc_html($actionLabel); ?></a>
+                    </div>
+                    <noscript><a class="button" href="<?php echo esc_url($actionUrl); ?>"><?php echo esc_html($actionLabel); ?></a></noscript>
+                    <?php
+                    // One request may run for 300 seconds. Offer the button only after that.
+                    wp_print_inline_script_tag('(function(){var timer=document.querySelector("[data-shieldx-elapsed]"),late=document.querySelector("[data-shieldx-late]"),start=Date.now();function tick(){var s=Math.floor((Date.now()-start)/1000);timer.querySelector("strong").textContent=Math.floor(s/60)+":"+("0"+s%60).slice(-2);if(s>=330){late.hidden=false;}}timer.hidden=false;tick();setInterval(tick,1000);})();');
+                    ?>
+                <?php elseif ($actionUrl !== '') : ?>
                     <a class="button" href="<?php echo esc_url($actionUrl); ?>"><?php echo esc_html($actionLabel); ?></a>
                 <?php endif; ?>
             </main>
@@ -9912,7 +10027,7 @@ final class AdminPage
         }
 
         wp_register_style('shieldx-progress-page', false, [], defined('SHIELDX_VERSION') ? (string) SHIELDX_VERSION : '1.0.0');
-        wp_add_inline_style('shieldx-progress-page', 'body{margin:0;background:#f3f5f9;color:#101936;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.shieldx-scan-progress{max-width:720px;margin:8vh auto;padding:32px;background:#fff;border:1px solid #dfe7f4;border-radius:10px;box-shadow:0 18px 48px rgba(15,23,42,.08)}.shieldx-scan-progress h1{font-size:28px;font-weight:600;margin:0 0 8px}.shieldx-scan-progress p{color:#53627e;font-size:15px;line-height:1.6;margin:0 0 20px}.shieldx-progress-track{height:14px;background:#e9eef7;border-radius:999px;overflow:hidden}.shieldx-progress-fill{height:100%;background:#2f6df6;border-radius:999px;transition:width .25s ease}.shieldx-progress-meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:22px 0}.shieldx-progress-meta span{display:block;padding:14px;border:1px solid #dfe7f4;border-radius:8px;background:#f8fbff;color:#53627e}.shieldx-progress-meta strong{display:block;color:#101936;font-size:20px;margin-top:4px}.button{display:inline-block;padding:12px 18px;border:1px solid #bcd1f4;border-radius:8px;background:#fff;color:#0b57e3;text-decoration:none;font-weight:600}');
+        wp_add_inline_style('shieldx-progress-page', 'body{margin:0;background:#f3f5f9;color:#101936;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}.shieldx-scan-progress{max-width:720px;margin:8vh auto;padding:32px;background:#fff;border:1px solid #dfe7f4;border-radius:10px;box-shadow:0 18px 48px rgba(15,23,42,.08)}.shieldx-scan-progress h1{font-size:28px;font-weight:600;margin:0 0 8px}.shieldx-scan-progress p{color:#53627e;font-size:15px;line-height:1.6;margin:0 0 20px}.shieldx-progress-track{height:14px;background:#e9eef7;border-radius:999px;overflow:hidden}.shieldx-progress-fill{height:100%;background:#2f6df6;border-radius:999px;transition:width .25s ease}.shieldx-progress-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:22px 0}.shieldx-progress-meta span{display:block;padding:14px;border:1px solid #dfe7f4;border-radius:8px;background:#f8fbff;color:#53627e}.shieldx-progress-meta strong{display:block;color:#101936;font-size:20px;margin-top:4px}.button{display:inline-block;padding:12px 18px;border:1px solid #bcd1f4;border-radius:8px;background:#fff;color:#0b57e3;text-decoration:none;font-weight:600}.shieldx-scan-progress [hidden]{display:none}.shieldx-progress-track.is-indeterminate{direction:ltr}.is-indeterminate .shieldx-progress-fill{width:35%;animation:shieldx-progress-move 1.6s ease-in-out infinite}@keyframes shieldx-progress-move{from{transform:translateX(-100%)}to{transform:translateX(286%)}}@media (prefers-reduced-motion:reduce){.is-indeterminate .shieldx-progress-fill{width:100%;opacity:.45;animation:none}}');
         wp_print_styles(['shieldx-progress-page']);
     }
 
@@ -10806,7 +10921,7 @@ final class AdminPage
                 'ok' => true,
                 'status' => (string) ($result['status'] ?? 'running'),
                 'scan_id' => $backupId,
-                'progress' => $this->progressiveScanPayload($result),
+                'progress' => $this->progressiveBackupPayload($result),
                 'next_url' => $this->progressiveBackupUrl($backupId, true),
             ]);
         }
@@ -10958,6 +11073,8 @@ final class AdminPage
         }
         if (!empty($result['prepare_restore_apply']) && ($result['status'] ?? '') === 'completed') {
             $result['status'] = 'running';
+            $result['percent'] = 0;
+            $result['backup_phase'] = !empty($result['drive_backup_required']) ? 'digest' : 'apply_ready';
             $result['scope_label'] = !empty($result['drive_backup_required'])
                 ? __('Database table backup complete. Preparing Google Drive upload.', 'xerotact-shield-x-security')
                 : __('Database table backup complete. Checking the live tables before applying the restore.', 'xerotact-shield-x-security');
@@ -11081,7 +11198,7 @@ final class AdminPage
             ]);
         }
 
-        $this->renderProgressiveScanPage($result, $nextUrl);
+        $this->renderProgressiveScanPage($this->progressiveBackupPayload($result), $nextUrl);
         exit;
     }
 
@@ -12191,7 +12308,7 @@ final class AdminPage
             exit;
         }
 
-        if ($missingFiles > 0 && in_array($action, ['recheck', 'trust_current', 'quarantine'], true)) {
+        if ($missingFiles > 0 && in_array($action, ['trust_current', 'quarantine'], true)) {
             wp_safe_redirect(add_query_arg([
                 'shieldx_scan_action_error' => AdminFlashNotice::flag(
                     'shieldx_scan_action_error',
@@ -12244,13 +12361,26 @@ final class AdminPage
             exit;
         }
 
+        $protectedIssues = [];
         if ($action === 'quarantine' && RestorePointSettings::fromWordPress()->enabled()) {
+            // Quarantine moves a file with all its findings. Restore points cannot hold names with encoded bytes.
+            foreach ($issues as $issue) {
+                $path = (string) $issue['affected_path'];
+                if (ScanFile::decode($path) === $path) {
+                    $protectedIssues += [$path => $issue];
+                }
+            }
+        }
+        if ($protectedIssues !== []) {
+            $encodedNames = count(array_filter(array_unique($paths), static function (string $path): bool {
+                return ScanFile::decode($path) !== $path;
+            }));
             try {
                 // One protected quarantine job holds 50 files.
-                $id = \ShieldX\Maintenance\RemoteSettingsSave::queueQuarantineBatch(array_slice($issues, 0, 50), $userId);
+                $id = \ShieldX\Maintenance\RemoteSettingsSave::queueQuarantineBatch(array_slice(array_values($protectedIssues), 0, 50), $userId);
                 $query = [
                     'shieldx_rate_save' => $id,
-                    'shieldx_bulk_left' => (string) max(0, count($threatIds) - 50),
+                    'shieldx_bulk_left' => (string) (max(0, count($protectedIssues) - 50) + $encodedNames),
                     'shieldx_bulk_cut' => $cut,
                 ];
             } catch (\RuntimeException $error) {
@@ -12276,7 +12406,7 @@ final class AdminPage
 
             if ($action === 'recheck') {
                 $recheck = $remediation->recheckFile($path, 'shieldx_bulk_scan_action');
-                $result['ok'] = (string) ($recheck['status'] ?? '') !== 'missing';
+                $result['ok'] = !empty($recheck['ok']);
             } elseif ($action === 'quarantine') {
                 $result = $remediation->quarantine($threatId, $userId, 'shieldx_bulk_scan_action');
                 $quarantineBackupDisabled = $quarantineBackupDisabled || !empty($result['automatic_backup_disabled']);
@@ -12390,16 +12520,11 @@ final class AdminPage
 
         $path = $this->postedFileRoutePath('file_path');
         $remediation = ScannerRemediation::fromWordPress();
-        if (!$remediation->hasExistingFile($path)) {
-            $this->redirectFileRemediation($this->missingScannerFileResult($path), 'shieldx_file_rechecked');
-        }
-
         $recheck = $remediation->recheckFile($path);
-        $ok = (string) ($recheck['status'] ?? '') !== 'missing';
 
         $result = [
-            'ok' => $ok,
-            'message' => $ok ? __('File was rechecked.', 'xerotact-shield-x-security') : __('The selected file could not be found for recheck.', 'xerotact-shield-x-security'),
+            'ok' => !empty($recheck['ok']),
+            'message' => (string) ($recheck['message'] ?? __('File was rechecked.', 'xerotact-shield-x-security')),
             'path' => (string) ($recheck['path'] ?? $path),
             'recheck' => $recheck,
         ];
@@ -13079,6 +13204,7 @@ final class AdminPage
         $settingsImported = $this->queryFlag('shieldx_imported');
         $settingsImportModules = $this->queryText('shieldx_import_modules');
         $settingsImportError = $this->queryText('shieldx_import_error');
+        $settingsImportNotice = $this->queryText('shieldx_import_notice');
         $notificationsSaved = $this->queryFlag('shieldx_notifications_saved');
         $notificationsError = $this->queryKey('shieldx_notifications_error');
         $licenseActivated = $this->queryFlag('shieldx_license_activated');
@@ -13348,6 +13474,7 @@ final class AdminPage
                         <p><?php echo esc_html__('SHIELD-X quick scan completed.', 'xerotact-shield-x-security'); ?></p>
                     </div>
                 <?php endif; ?>
+                <?php $this->renderShadowMemoryWarning($this->queryFlag('shieldx_shadow_skipped')); ?>
                 <?php if ($shadowScanCompleted && !$shadowSessionConfirmed && $this->queryText('shieldx_rate_save') === '') : ?>
                     <div class="notice notice-success is-dismissible">
                         <p>
@@ -13550,10 +13677,12 @@ final class AdminPage
                     <div class="<?php echo esc_attr($databaseRecheckStatus === 'remaining' ? 'notice notice-warning is-dismissible' : 'notice notice-success is-dismissible'); ?>">
                         <p>
                             <?php
-                            echo esc_html($databaseRecheckStatus === 'remaining'
+                            echo esc_html($databaseRecheckStatus === 'missing'
+                                ? __('The file no longer exists. Its open scanner findings were closed.', 'xerotact-shield-x-security')
+                                : ($databaseRecheckStatus === 'remaining'
                                 /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */
                                 ? sprintf(_n('File recheck completed. %d scanner finding still matches this file.', 'File recheck completed. %d scanner findings still match this file.', $databaseRecheckCount, 'xerotact-shield-x-security'), $databaseRecheckCount)
-                                : __('File recheck completed. No remaining scanner findings matched this file.', 'xerotact-shield-x-security'));
+                                : __('File recheck completed. No remaining scanner findings matched this file.', 'xerotact-shield-x-security')));
                             ?>
                         </p>
                     </div>
@@ -13758,6 +13887,9 @@ final class AdminPage
                     <?php if ($scheduleWarning !== '') : ?>
                         <div class="notice notice-warning is-dismissible"><p><?php echo esc_html(trim($scheduleWarning)); ?></p></div>
                     <?php endif; ?>
+                <?php endif; ?>
+                <?php if ($settingsImportNotice !== '') : ?>
+                    <div class="notice notice-info is-dismissible"><p><?php echo esc_html($settingsImportNotice); ?></p></div>
                 <?php endif; ?>
                 <?php if ($settingsImportError !== '') : ?>
                     <div class="notice notice-error is-dismissible">
@@ -17693,11 +17825,7 @@ final class AdminPage
                     <?php wp_nonce_field('shieldx_export_settings'); ?>
                     <h3><?php echo esc_html__('Export settings', 'xerotact-shield-x-security'); ?></h3>
                     <p><?php echo esc_html__('Downloads WAF, hardening, lockdown policy, rate limit, scan schedule, file type policy, and login-security policy settings as JSON.', 'xerotact-shield-x-security'); ?></p>
-                    <label class="shieldx-inline-check">
-                        <input type="checkbox" name="include_site_secrets" value="1">
-                        <span><?php echo esc_html__('Include site-specific recovery and external cron tokens', 'xerotact-shield-x-security'); ?></span>
-                    </label>
-                    <p class="shieldx-muted"><?php echo esc_html__('Per-user authenticator secrets, recovery codes, logs, scan history, and WAF events are never exported. Export signatures are site-bound and cannot be verified on another WordPress install.', 'xerotact-shield-x-security'); ?></p>
+                    <p class="shieldx-muted"><?php echo esc_html__('Per-user authenticator secrets, recovery codes, recovery and external cron tokens, the Login Entry Gate address, logs, scan history, and WAF events are never exported. Export signatures are site-bound and cannot be verified on another WordPress install.', 'xerotact-shield-x-security'); ?></p>
                     <button type="submit" class="button button-primary"><?php echo esc_html__('Download settings JSON', 'xerotact-shield-x-security'); ?></button>
                 </form>
 
@@ -18227,7 +18355,7 @@ final class AdminPage
                 ? sprintf(__('Last %s shown', 'xerotact-shield-x-security'), $this->formatBytes((int) ($read['read_bytes'] ?? 0)))
                 : __('Full log shown', 'xerotact-shield-x-security');
             if ($redacted) {
-                $summary .= ' Ã‚Â· ' . __('sensitive values redacted', 'xerotact-shield-x-security');
+                $summary .= ' · ' . __('sensitive values redacted', 'xerotact-shield-x-security');
             }
 
             return [
@@ -20307,8 +20435,8 @@ final class AdminPage
         }
 
         $root = rtrim($this->normalizeFilesystemPath($wordpressRoot), '/') . '/';
-        $candidate = $root . ltrim($path, '/');
-        $real = realpath($candidate);
+        $candidate = ScanFile::absolute(ltrim($path, '/'), rtrim($root, '/'));
+        $real = $candidate !== '' ? realpath($candidate) : false;
 
         if (!is_string($real) || $real === '') {
             $result['error'] = __('The file could not be found on disk.', 'xerotact-shield-x-security');
@@ -21185,6 +21313,12 @@ final class AdminPage
                 <?php elseif ($isLocalFileIssue) : ?>
                     <div class="shieldx-row-actions">
                         <span class="shieldx-muted"><?php echo esc_html__('File no longer exists', 'xerotact-shield-x-security'); ?></span>
+                        <form class="shieldx-row-action-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                            <input type="hidden" name="action" value="shieldx_recheck_scanner_file">
+                            <input type="hidden" name="shieldx_file_route_token" value="<?php echo esc_attr($this->fileRouteToken($path)); ?>">
+                            <?php wp_nonce_field('shieldx_recheck_scanner_file'); ?>
+                            <button type="submit" class="button button-small shieldx-row-action-button"><?php echo esc_html__('Recheck', 'xerotact-shield-x-security'); ?></button>
+                        </form>
                         <?php $this->renderIssueIgnoreActions($threatId, $path, $ruleId); ?>
                     </div>
                 <?php elseif ($isDatabaseIssue) : ?>
@@ -22058,7 +22192,7 @@ final class AdminPage
                     <span><?php echo esc_html(implode(', ', $scopeFields)); ?></span>
                     <span><?php echo esc_html(($backup['scope_status'] ?? '') === 'prepared'
                         ? __('Awaiting verification against the current rows', 'xerotact-shield-x-security')
-                        : __('Encrypted with this siteÃ¢â‚¬â„¢s security salts. Changing the salts or rebuilding the site can make this backup unreadable.', 'xerotact-shield-x-security')); ?></span>
+                        : __('Encrypted with this site\'s security salts. Changing the salts or rebuilding the site can make this backup unreadable.', 'xerotact-shield-x-security')); ?></span>
                 <?php endif; ?>
                 <?php if ($restoredAt !== '') : ?>
                     <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
@@ -22095,13 +22229,13 @@ final class AdminPage
                 <h3><?php echo esc_html__('Create Restore Point', 'xerotact-shield-x-security'); ?></h3>
                 <p class="shieldx-muted"><?php echo esc_html__('Creates a full baseline first. Later restore points are incremental, storing only changed, new, or deleted files while keeping a SHA-256 index for comparison.', 'xerotact-shield-x-security'); ?></p>
                 <div class="shieldx-restore-point-create-actions">
-                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions" data-shieldx-backup-progress-form data-shieldx-progress-poll-delay="150" data-shieldx-progress-refresh-selector="#shieldx-restore-points-list" data-shieldx-progress-refresh-url="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup')); ?>" data-shieldx-progress-running-title="<?php echo esc_attr__('Restore point in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is building this restore point in small batches so large sites stay below timeout limits.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-title="<?php echo esc_attr__('Restore point complete', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-intro="<?php echo esc_attr__('The restore point finished. Open Backup to review it.', 'xerotact-shield-x-security'); ?>">
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions" data-shieldx-backup-progress-form data-shieldx-progress-poll-delay="150" data-shieldx-progress-refresh-selector="#shieldx-restore-points-list" data-shieldx-progress-refresh-url="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup')); ?>" data-shieldx-progress-running-title="<?php echo esc_attr__('Restore point in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is building this restore point in small batches so large sites stay below timeout limits.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-title="<?php echo esc_attr__('Restore point complete', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-intro="<?php echo esc_attr__('The restore point finished. Open Backup to review it.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-failed-title="<?php echo esc_attr__('Restore point stopped', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-failed-intro="<?php echo esc_attr__('The restore point did not finish. Restore points that already exist were not changed.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-continue-label="<?php echo esc_attr__('Continue restore point now', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-back-label="<?php echo esc_attr__('Back to backups', 'xerotact-shield-x-security'); ?>">
                         <input type="hidden" name="action" value="shieldx_create_restore_point">
                         <?php wp_nonce_field('shieldx_create_restore_point'); ?>
                         <input type="hidden" name="restore_reason" value="manual">
                         <button type="submit" class="button button-primary" data-shieldx-backup-progress-button data-running-label="<?php echo esc_attr__('Creating restore point...', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Create restore point', 'xerotact-shield-x-security'); ?></button>
                     </form>
-                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions" data-shieldx-backup-progress-form data-shieldx-progress-poll-delay="150" data-shieldx-progress-refresh-selector="#shieldx-restore-points-list" data-shieldx-progress-refresh-url="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup')); ?>" data-shieldx-progress-running-title="<?php echo esc_attr__('Full backup in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is capturing every file type selected in Backup policy across the WordPress root and exporting every database row.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-title="<?php echo esc_attr__('Full backup complete', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-intro="<?php echo esc_attr__('The full-root file and complete database backup finished. Open Backup to review it.', 'xerotact-shield-x-security'); ?>">
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions" data-shieldx-backup-progress-form data-shieldx-progress-poll-delay="150" data-shieldx-progress-refresh-selector="#shieldx-restore-points-list" data-shieldx-progress-refresh-url="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup')); ?>" data-shieldx-progress-running-title="<?php echo esc_attr__('Full backup in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is capturing every file type selected in Backup policy across the WordPress root and exporting every database row.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-title="<?php echo esc_attr__('Full backup complete', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-complete-intro="<?php echo esc_attr__('The full-root file and complete database backup finished. Open Backup to review it.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-failed-title="<?php echo esc_attr__('Full backup stopped', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-failed-intro="<?php echo esc_attr__('The full backup did not finish. Backups that already exist were not changed.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-continue-label="<?php echo esc_attr__('Continue backup now', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-back-label="<?php echo esc_attr__('Back to backups', 'xerotact-shield-x-security'); ?>">
                         <input type="hidden" name="action" value="shieldx_create_restore_point">
                         <?php wp_nonce_field('shieldx_create_restore_point'); ?>
                         <input type="hidden" name="restore_reason" value="manual_full">
@@ -23554,6 +23688,29 @@ final class AdminPage
         <?php
     }
 
+    private function renderShadowMemoryWarning(bool $show): void
+    {
+        if ($show) {
+            echo '<div class="notice notice-warning inline"><p>' . esc_html(LocalScanner::shadowMemoryWarning()) . '</p></div>';
+        }
+    }
+
+    /** @param array<string,mixed> $scanner */
+    private function lastFileScanSkippedShadows(array $scanner, ScanRepository $repository): bool
+    {
+        foreach ((array) ($scanner['scan_runs'] ?? []) as $run) {
+            if ((int) ($run['files_total'] ?? 0) > 0 && in_array($run['status'] ?? '', ['completed', 'partial'], true)) {
+                $results = $repository->scanById((string) ($run['scan_id'] ?? ''))['results'] ?? [];
+                // A scan of some folders cannot show that the rest of the site has its copies.
+                if (!empty($results['shadow_copies_skipped']) || !empty($results['whole_site'])) {
+                    return !empty($results['shadow_copies_skipped']);
+                }
+            }
+        }
+
+        return false;
+    }
+
     /**
      * @param array<string,mixed> $scan
      */
@@ -23577,6 +23734,7 @@ final class AdminPage
         <?php if (!empty($scan['error'])) : ?>
             <p class="shieldx-empty"><?php echo esc_html((string) $scan['error']); ?></p>
         <?php endif; ?>
+        <?php $this->renderShadowMemoryWarning(!empty($scan['results']['shadow_copies_skipped'])); ?>
         <?php if (empty($issues)) : ?>
             <p class="shieldx-empty"><?php echo esc_html__('No issues were recorded in this scan run.', 'xerotact-shield-x-security'); ?></p>
         <?php else : ?>
@@ -27226,7 +27384,8 @@ final class AdminPage
         }
         $path = self::sanitizeRelativeFilePath($path);
         $root = realpath(WordPressPaths::root());
-        $file = is_string($root) && $root !== '' && $path !== '' ? realpath(rtrim($root, '/\\') . '/' . $path) : false;
+        $target = is_string($root) && $path !== '' ? ScanFile::absolute($path, $root) : '';
+        $file = $target !== '' ? realpath($target) : false;
         $normalizedRoot = is_string($root) ? rtrim(str_replace('\\', '/', $root), '/') . '/' : '';
         $normalizedFile = is_string($file) ? str_replace('\\', '/', $file) : '';
         if (!is_string($file) || $normalizedRoot === '' || strpos($normalizedFile, $normalizedRoot) !== 0 || !is_file($file) || !is_readable($file)) {

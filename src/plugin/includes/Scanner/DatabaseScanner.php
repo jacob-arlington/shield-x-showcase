@@ -31,7 +31,7 @@ final class DatabaseScanner
     private const BASELINE_PREFIX = 'shieldx_db_signal_';
     private const MAX_JSON_BYTES = 1048576;
     private const MAX_JSON_DEPTH = 128;
-    private const BASELINE_RULES = ['SX-DB-PLUGIN-001', 'SX-DB-REDIRECT-002', 'SX-DB-USER-003', 'SX-DB-BASELINE-001'];
+    private const BASELINE_RULES = ['SX-DB-PLUGIN-001', 'SX-DB-REDIRECT-002', 'SX-DB-USER-001', 'SX-DB-USER-003', 'SX-DB-BASELINE-001'];
 
     /** @var object|null */
     private $wpdb;
@@ -856,8 +856,11 @@ final class DatabaseScanner
         }
         $record = self::baselineRecord($item[1]);
         update_option(self::BASELINE_PREFIX . $item[0], $record, false);
+        if (get_option(self::BASELINE_PREFIX . $item[0], null) !== $record) {
+            return false;
+        }
 
-        return get_option(self::BASELINE_PREFIX . $item[0], null) === $record;
+        return $phase !== self::DEEP_PHASE_ADMINISTRATORS || $this->addToAdminBaseline((int) $rows[0]['ID']);
     }
 
     /**
@@ -933,12 +936,13 @@ final class DatabaseScanner
         $email = (string) ($row['user_email'] ?? '');
         $baseline = $this->adminBaseline();
 
-        $item = !is_array($baseline) || in_array($id, $baseline, true) ? $this->baselineItem(self::DEEP_PHASE_ADMINISTRATORS, $row) : null;
-        if ($item !== null) {
+        $item = $this->baselineItem(self::DEEP_PHASE_ADMINISTRATORS, $row);
+        if ($item !== null && (!is_array($baseline) || in_array($id, $baseline, true))) {
             $issues = $this->baselineIssues($item, 'SX-DB-USER-003', 'database_admin_credentials', 'high', 'Privileged account credentials changed since the baseline.', $path, 'credential digest changed');
         }
         if (is_array($baseline) && !in_array($id, $baseline, true)) {
-            $issues[] = $this->issue('SX-DB-USER-001', 'database_unknown_admin', 'high', 'Administrator account is not part of the SHIELD-X admin baseline.', $path, $this->adminEvidence($login, $email));
+            $issues[] = $this->issue('SX-DB-USER-001', 'database_unknown_admin', 'high', 'Administrator account is not part of the SHIELD-X admin baseline.', $path,
+                $this->adminEvidence($login, $email) . ($item !== null ? '; ' . self::stateTag($item[1]) : ''));
         }
         if (!$this->isValidEmail($email) || $this->isSuspiciousAdminLogin($login)) {
             $issues[] = $this->issue('SX-DB-USER-002', 'database_suspicious_admin', 'medium', 'Administrator account has a suspicious username pattern or invalid email address.', $path, $this->adminEvidence($login, $email));
@@ -1301,6 +1305,22 @@ final class DatabaseScanner
         $baseline = get_option(self::ADMIN_BASELINE_OPTION, null);
 
         return is_array($baseline) ? array_values(array_unique(array_map('intval', $baseline))) : null;
+    }
+
+    /** Accept one reviewed administrator. Without a stored list the first full scan still records every account. */
+    private function addToAdminBaseline(int $id): bool
+    {
+        $baseline = $this->adminBaseline();
+        if ($baseline === null || in_array($id, $baseline, true)) {
+            return true;
+        }
+        $baseline[] = $id;
+        $this->storeAdminBaseline($baseline);
+        if ($this->adminBaseline !== null) {
+            $this->adminBaseline = $baseline;
+        }
+
+        return in_array($id, (array) get_option(self::ADMIN_BASELINE_OPTION, []), true);
     }
 
     /**

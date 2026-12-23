@@ -1171,7 +1171,7 @@ final class LoginSecurity
             return false;
         }
 
-        return in_array('shieldx_2fa_required', array_map('strval', $codes), true);
+        return array_intersect(['shieldx_2fa_prompt', 'shieldx_2fa_required'], array_map('strval', $codes)) !== [];
     }
 
     /**
@@ -1237,8 +1237,9 @@ final class LoginSecurity
         }
 
         if (class_exists('\WP_Error')) {
+            // The password was right and nothing was entered in the code box yet. This is a normal step, not a failed sign-in.
             return new \WP_Error(
-                'shieldx_2fa_required',
+                $code === '' && $recoveryToken === '' ? 'shieldx_2fa_prompt' : 'shieldx_2fa_required',
                 __('Enter a valid SHIELD-X authenticator code or recovery code.', 'xerotact-shield-x-security')
             );
         }

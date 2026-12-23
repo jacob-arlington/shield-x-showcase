@@ -234,6 +234,7 @@ final class DatabaseBackupManager
                 || !function_exists('wp_salt') || wp_salt('auth') === '') {
                 throw new \RuntimeException('Encrypted storage for the exact database restore scope is unavailable.');
             }
+            $this->storage->ensure();
             PrivateStoragePath::assertOutsideServedRoot($this->storage->baseDir());
         }
         $this->storage->ensure();
@@ -633,6 +634,9 @@ final class DatabaseBackupManager
             }
             $state = $this->runProgressiveBackupBatchFromState($backupId, $job, $rowBatch, $maxSeconds);
             $finished = ($state['status'] ?? '') === 'completed';
+            if (($state['status'] ?? '') === 'failed') {
+                $this->retireSourceOfFailedCapture($job);
+            }
             return $state;
         } finally {
             $this->closeCaptureLock($lock, $backupId, $finished);
@@ -2251,7 +2255,7 @@ final class DatabaseBackupManager
     public function startRestoreFromBackupPage(string $backupId, int $userId): array
     {
         if (!RestorePointSettings::fromWordPress()->enabled()) {
-            return $this->restore($backupId) + ['automatic_backup_disabled' => true];
+            return $this->restoreWithoutLocalCopy($backupId) + ['automatic_backup_disabled' => true];
         }
         $download = '';
         try {
@@ -2274,6 +2278,8 @@ final class DatabaseBackupManager
                 }
                 // The site was used after the restore. Save its current tables first, as for any other restore.
                 $download = !$wasLocal && !empty($backup['restore_intent']['drive_required']) ? $backup['_path'] : '';
+            } elseif (!$wasLocal) {
+                $download = $backup['_path'];
             }
             $tables = $this->tablesForRestore((array) ($backup['tables'] ?? []), null);
             if ($tables === [] || $this->truncatedTableNames($tables) !== []) {
@@ -2283,12 +2289,39 @@ final class DatabaseBackupManager
                 throw new \RuntimeException('The database restore preparation has no authorized administrator.');
             }
             $driveRequired = BackupStorageManager::requiredNativeUpdateStorage() !== null;
-            return $this->startRestoreTableBackup($backup, $tables, $userId, $driveRequired, $download !== '');
+            $started = $this->startRestoreTableBackup($backup, $tables, $userId, $driveRequired, $download !== '');
+            if ($download !== '' && ($started['status'] ?? '') !== 'running') {
+                BackupStorageManager::fromWordPress()->retireDownloadedDatabaseBackup($download);
+            }
+            return $started;
         } catch (\Throwable $error) {
             if ($download !== '') {
-                BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($download);
+                BackupStorageManager::fromWordPress()->retireDownloadedDatabaseBackup($download);
             }
             return ['ok' => false, 'backup_id' => $backupId, 'message' => $error->getMessage()];
+        }
+    }
+
+    /** Restore directly. A copy that this call downloaded goes away again when backups are kept only on Google Drive. */
+    public function restoreWithoutLocalCopy(string $backupId): array
+    {
+        $wasLocal = $this->existingBackupPath($backupId) !== '';
+        $result = $this->restore($backupId);
+        $path = $wasLocal || !empty($result['commit_uncertain']) ? '' : $this->existingBackupPath($backupId);
+        if ($path !== '') {
+            BackupStorageManager::fromWordPress()->retireDownloadedDatabaseBackup($path);
+        }
+
+        return $result;
+    }
+
+    /** The safety copy failed, so its restore can no longer start. */
+    private function retireSourceOfFailedCapture(array $job): void
+    {
+        $intent = (array) ($job['payload']['restore_intent'] ?? []);
+        $path = empty($intent['source_downloaded']) ? '' : $this->existingBackupPath((string) ($intent['source'] ?? ''));
+        if ($path !== '') {
+            BackupStorageManager::fromWordPress()->retireDownloadedDatabaseBackup($path);
         }
     }
 
@@ -2387,7 +2420,7 @@ final class DatabaseBackupManager
                         $message = $messages[$state['phase']] ?? __('Uploading the pre-restore database backup to Google Drive.', 'xerotact-shield-x-security');
                         return ['ok' => true, 'status' => 'running', 'type' => 'database_backup', 'backup_id' => $backupId,
                             'prepare_restore_apply' => true, 'message' => $message, 'scope_label' => $message,
-                            'backup_phase' => $state['phase'],
+                            'backup_phase' => $state['phase'], 'drive_backup_required' => true, 'table_count' => count($tables),
                             'percent' => (int) floor(50 * ($state['digest_offset'] + $state['bytes_completed']) / $state['identity']['size'])];
                     }
                     DatabaseRestoreBackupUpload::assertIdentity($path, $state);
@@ -2438,7 +2471,7 @@ final class DatabaseBackupManager
                 if (is_resource($archiveLock)) {
                     fclose($archiveLock);
                 }
-                BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($download);
+                BackupStorageManager::fromWordPress()->retireDownloadedDatabaseBackup($download);
             }
             $result['pre_change_backup_id'] = $backupId;
             return $result;
@@ -2451,7 +2484,7 @@ final class DatabaseBackupManager
                     if (is_resource($archiveLock)) {
                         fclose($archiveLock);
                     }
-                    BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($download);
+                    BackupStorageManager::fromWordPress()->retireDownloadedDatabaseBackup($download);
                 }
             }
             return $failure;
@@ -2585,7 +2618,9 @@ final class DatabaseBackupManager
             return ['ok' => false, 'backup_id' => $backupId, 'message' => $error->getMessage()];
         }
         $result = $expected === null
-            ? $this->restoreValidatedBackup($backup, $backupId, $tables, $allowTruncated)
+            ? $this->withLiveRunState($tables, function () use ($backup, $backupId, $tables, $allowTruncated): array {
+                return $this->restoreValidatedBackup($backup, $backupId, $tables, $allowTruncated);
+            })
             : $this->restoreWithTableGuard($backup, $tables, $expected);
         if (!empty($result['ok']) && $selectedTables !== null) {
             $result['tables_skipped'] = count((array) ($backup['tables'] ?? [])) - count($tables);
@@ -2771,12 +2806,59 @@ final class DatabaseBackupManager
             $worker->wpdb = $connection;
             $worker->primaryKeyColumns = [];
             $worker->numericPrimaryKeyColumns = [];
-            return $worker->restoreValidatedBackup($backup, $failure['backup_id'], $tables, false, $guard);
+            return $this->withLiveRunState($tables, static function () use ($worker, $backup, $failure, $tables, $guard): array {
+                return $worker->restoreValidatedBackup($backup, $failure['backup_id'], $tables, false, $guard);
+            });
         } catch (\Throwable $error) {
             return $failure;
         } finally {
             $connection->close();
         }
+    }
+
+    /**
+     * An options table from a backup also holds the lock, progress and upload queue of the day it was made.
+     * They describe files and Drive copies that the restore does not change, so keep the current queue and
+     * let the next scheduled run start from the local checkpoint.
+     *
+     * @param array<int,array<string,mixed>> $tables
+     */
+    private function withLiveRunState(array $tables, callable $restore): array
+    {
+        $options = is_object($this->wpdb) && isset($this->wpdb->options) ? (string) $this->wpdb->options : '';
+        if ($options === '' || !in_array($options, array_column($tables, 'name'), true)
+            || !function_exists('get_option') || !function_exists('update_option') || !function_exists('delete_option')) {
+            return $restore();
+        }
+        $live = [];
+        foreach ([ScheduledBackupRunner::HOOK, ScheduledRestorePointRunner::HOOK] as $hook) {
+            $live[$hook . '_transfers'] = get_option($hook . '_transfers', null);
+            $live[$hook . '_verified_transfers'] = get_option($hook . '_verified_transfers', null);
+        }
+        $live[ScheduledTransferQueue::DEFERRED_PARENTS] = get_option(ScheduledTransferQueue::DEFERRED_PARENTS, null);
+        $result = $restore();
+        if (empty($result['ok'])) {
+            return $result;
+        }
+        try {
+            ScheduledBackupRunner::forgetRestoredRun();
+            ScheduledRestorePointRunner::forgetRestoredRun();
+            foreach ($live as $name => $value) {
+                if (get_option($name, null) === $value) {
+                    continue;
+                }
+                if ($value === null) {
+                    delete_option($name);
+                } else {
+                    update_option($name, $value, false);
+                }
+            }
+        } catch (\Throwable $error) {
+            // The restore is committed. A stale entry can only delay the next scheduled backup.
+            \ShieldX\Support\ErrorLog::write('SHIELD-X could not refresh the backup schedule state after a database restore.');
+        }
+
+        return $result;
     }
 
     private function archiveRestoreScope(array $backup, array $targets): array
@@ -3805,6 +3887,14 @@ final class DatabaseBackupManager
         return $state;
     }
 
+    /** A job file remains until its archive is complete. */
+    public function hasUnfinishedBackup(string $id): bool
+    {
+        $path = $this->backupJobPath($id);
+
+        return $path !== '' && is_file($path);
+    }
+
     public function clearScheduledCheckpoint(): bool
     {
         $path = $this->storage->sensitiveFile($this->backupJobDirectory() . '/scheduled-progress.json');
@@ -4615,6 +4705,7 @@ final class DatabaseBackupManager
             'type' => 'database_backup',
             'status' => $status,
             'backup_id' => (string) ($job['backup_id'] ?? ''),
+            'created_at' => (string) ($job['created_at'] ?? '') ?: self::createdAtFromId((string) ($job['backup_id'] ?? '')),
             'message' => (string) ($job['message'] ?? ''),
             'paused_reason' => (string) ($job['paused_reason'] ?? ''),
             'path' => (string) ($job['path'] ?? ''),
@@ -5367,24 +5458,25 @@ final class DatabaseBackupManager
     private function backupInfoFromFilename(string $file): ?array
     {
         $filename = FileStorage::logicalFilename($file);
-        if (!preg_match('/^(db-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})-[a-f0-9]{32})\.zip$/', $filename, $matches)) {
-            return null;
+        $id = substr($filename, -4) === '.zip' ? substr($filename, 0, -4) : '';
+        $created = self::createdAtFromId($id);
+
+        return $created === '' ? null : ['backup_id' => $id, 'created_at' => $created];
+    }
+
+    /** A backup ID holds its UTC start time. */
+    public static function createdAtFromId(string $id): string
+    {
+        if (!preg_match('/^db-([0-9]{4})([0-9]{2})([0-9]{2})-([0-9]{2})([0-9]{2})([0-9]{2})-[a-f0-9]{32}$/D', $id, $matches)) {
+            return '';
         }
 
-        $year = (int) $matches[2];
-        $month = (int) $matches[3];
-        $day = (int) $matches[4];
-        $hour = (int) $matches[5];
-        $minute = (int) $matches[6];
-        $second = (int) $matches[7];
+        [$year, $month, $day, $hour, $minute, $second] = array_map('intval', array_slice($matches, 1));
         if (!checkdate($month, $day, $year) || $hour > 23 || $minute > 59 || $second > 59) {
-            return null;
+            return '';
         }
 
-        return [
-            'backup_id' => (string) $matches[1],
-            'created_at' => sprintf('%04d-%02d-%02dT%02d:%02d:%02d+00:00', $year, $month, $day, $hour, $minute, $second),
-        ];
+        return sprintf('%04d-%02d-%02dT%02d:%02d:%02d+00:00', $year, $month, $day, $hour, $minute, $second);
     }
 
     /**

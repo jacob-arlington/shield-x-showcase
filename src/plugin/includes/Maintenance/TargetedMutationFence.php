@@ -73,8 +73,7 @@ final class TargetedMutationFence
             throw new \RuntimeException('A durable targeted mutation fence is unavailable.');
         }
         $scope = serialize([(string) constant('DB_NAME'), $wpdb->options, (int) get_current_blog_id()]);
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- The host directory is verified with realpath on the next line.
-        $documentRoot = isset($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '';
+        $documentRoot = PrivateStoragePath::documentRoot();
         if ($documentRoot === '' || !is_string(realpath($documentRoot))) {
             throw new \RuntimeException('The served document root cannot be verified.');
         }

@@ -977,4 +977,73 @@ final class RateLimiterTest extends TestCase
             ? $state['requests'][$key]
             : [];
     }
+
+    /** @return array{0:\ShieldX\Core\Plugin,1:RateLimiter} */
+    private function pluginWithLimiter(array $settings = []): array
+    {
+        $plugin = (new \ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor();
+        $limiter = $this->limiter($settings);
+        foreach (['rateLimitSettings' => new RateLimitSettings($settings), 'rateLimiter' => $limiter, 'logger' => new AuditLogger(new FileStorage($this->baseDir . '-audit'))] as $name => $value) {
+            $property = new \ReflectionProperty($plugin, $name);
+            if (PHP_VERSION_ID < 80100) {
+                $property->setAccessible(true);
+            }
+            $property->setValue($plugin, $value);
+        }
+
+        return [$plugin, $limiter];
+    }
+
+    /** Issue 1305: the step that asks for the code is not a failed sign-in. Wrong passwords and codes are. */
+    public function testIssue1305FirstTwoFactorPromptIsNotCountedAsAFailure(): void
+    {
+        $server = $_SERVER;
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+        $_POST = [];
+        $settings = ['login_protection_enabled' => true, 'login_failure_limit' => 5];
+        try {
+            [$plugin, $limiter] = $this->pluginWithLimiter($settings);
+            $signIn = static function (string $code) use ($plugin): void {
+                $error = new \WP_Error($code, 'Message');
+                $plugin->recordAuthenticationFailure($error, 'jane', 'password');
+                $plugin->recordLoginFailure('jane', $error);
+            };
+            $signIn('incorrect_password');
+            for ($i = 0; $i < 20; $i++) {
+                $signIn('shieldx_2fa_prompt');
+            }
+            // The prompt adds nothing and clears nothing.
+            self::assertSame(1, $limiter->loginLockoutStatus('203.0.113.9', 'jane')['failures']);
+            foreach (['shieldx_2fa_required', 'incorrect_password', 'shieldx_2fa_required'] as $code) {
+                $signIn($code);
+            }
+            self::assertFalse($limiter->loginLockoutStatus('203.0.113.9', 'jane')['locked']);
+            $signIn('shieldx_2fa_required');
+            self::assertTrue($limiter->loginLockoutStatus('203.0.113.9', 'someone-else')['locked']);
+        } finally {
+            $_SERVER = $server;
+        }
+    }
+
+    /** Issue 1334: a sign-in marks both the username and the email address as known for this connection. */
+    public function testIssue1334KnownConnectionAppliesToUsernameAndEmail(): void
+    {
+        $server = $_SERVER;
+        $_SERVER['REMOTE_ADDR'] = '192.0.2.10';
+        try {
+            [$plugin, $limiter] = $this->pluginWithLimiter(['login_protection_enabled' => true]);
+            $plugin->clearLoginFailures('admin', (object) ['ID' => 1, 'user_login' => 'admin', 'user_email' => 'a@example.test']);
+            for ($i = 1; $i <= 30; $i++) {
+                $limiter->recordLoginFailure('198.51.' . $i . '.7', 'admin');
+                $limiter->recordLoginFailure('198.51.' . $i . '.7', 'a@example.test');
+            }
+            foreach (['admin', 'a@example.test'] as $name) {
+                self::assertSame(0, $limiter->loginLockoutStatus('192.0.2.10', $name)['pressure_delay'], $name);
+                // Control: an unknown connection still waits.
+                self::assertGreaterThan(0, $limiter->loginLockoutStatus('192.0.2.11', $name)['pressure_delay'], $name);
+            }
+        } finally {
+            $_SERVER = $server;
+        }
+    }
 }

@@ -22,6 +22,9 @@ final class ScanResultStore
     /** @var string */
     private $scanId;
 
+    /** @var array<string,bool> Collections without protected names, listed once for each request. */
+    private $plainNames = [];
+
     public function __construct(FileStorage $storage, string $scanId)
     {
         if (preg_match('/^[a-f0-9]{32}$/', $scanId) !== 1) {
@@ -170,7 +173,15 @@ final class ScanResultStore
             throw new \InvalidArgumentException('Invalid scan result collection.');
         }
 
-        return $this->storage->sensitiveFile($this->directory . '/' . $collection . '/' . hash('sha256', $identity) . '.json', $forWrite);
+        $path = $this->directory . '/' . $collection . '/' . hash('sha256', $identity) . '.json';
+        if (!isset($this->plainNames[$collection])) {
+            $this->plainNames[$collection] = $this->storage->hasOnlyPlainNames(dirname($path));
+        }
+        if ($this->plainNames[$collection]) {
+            return is_link($path) ? '' : $path;
+        }
+
+        return $this->storage->sensitiveFile($path, $forWrite);
     }
 
     /** @return array<string,mixed> */

@@ -1184,6 +1184,15 @@ namespace ShieldX\Tests {
             self::assertNotFalse($rebuilt->getFromName($backupId . '.json'));
             self::assertSame($page, $rebuilt->getFromName('parts/table-000000-page-000000000001.json'));
             self::assertTrue($rebuilt->close());
+
+            // Issue 1329: a restore also removes a copy that it built from Drive parts, but never a damaged one.
+            $good = (string) file_get_contents($path);
+            file_put_contents($path, 'damaged local archive');
+            $manager->retireDownloadedDatabaseBackup($path);
+            self::assertFileExists($path);
+            file_put_contents($path, $good);
+            $manager->retireDownloadedDatabaseBackup($path);
+            self::assertFileDoesNotExist($path);
         }
 
         public function testLegacyDatabaseArchiveIsAuthenticatedBeforeItIsPublished(): void
@@ -1664,6 +1673,92 @@ namespace ShieldX\Tests {
 
                 return ['code' => 500, 'body' => '{"error":"unexpected"}'];
             };
+        }
+
+        /** Issues 1317 and 1330: a Drive-only backup without a date was listed as the oldest one, or not at all. */
+        public function testDriveOnlyBackupsWithoutAStoredDateUseTheDateInTheirId(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $storage->ensure();
+            $entries = [];
+            for ($day = 1; $day <= 28; $day++) {
+                foreach (['01', '02'] as $month) {
+                    $id = sprintf('db-2026%s%02d-010203-%032x', $month, $day, $day);
+                    // 2.7.12 stored an empty date for some backups.
+                    $entries[$id] = ['backup_id' => $id, 'created_at' => $month === '02' ? '' : '2026-01-' . sprintf('%02d', $day) . 'T01:02:03+00:00', 'google_file_id' => 'f' . $id];
+                }
+            }
+            $manager = new BackupStorageManager($storage);
+            $this->saveCatalog($manager, $entries);
+            $list = $manager->mergeDatabaseBackups([], 50);
+            self::assertCount(50, $list);
+            self::assertSame(sprintf('db-20260228-010203-%032x', 28), $list[0]['backup_id']);
+            self::assertSame('2026-02-28T01:02:03+00:00', $list[0]['created_at']);
+            self::assertSame('2026-01-28T01:02:03+00:00', $list[28]['created_at']);
+            self::assertSame('', \ShieldX\Maintenance\DatabaseBackupManager::createdAtFromId('db-20261340-010203-' . str_repeat('a', 32)));
+
+            $state = new \ReflectionMethod(\ShieldX\Maintenance\DatabaseBackupManager::class, 'publicProgressiveBackupState');
+            if (PHP_VERSION_ID < 80100) {
+                $state->setAccessible(true);
+            }
+            $job = ['status' => 'completed', 'backup_id' => array_key_last($entries), 'created_at' => '2026-02-28T01:02:09+00:00'];
+            self::assertSame($job['created_at'], $state->invoke(new \ShieldX\Maintenance\DatabaseBackupManager(null, $storage), $job)['created_at']);
+        }
+
+        /** @dataProvider restoredDownloads */
+        public function testRestoreRemovesItsDownloadOnlyWhileDriveStillHoldsTheBackup(string $mode, bool $missing, bool $changed, bool $kept): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $storage->ensure();
+            $id = 'db-20260628-010203-abcdef0123456789abcdef0123456789';
+            $path = $this->writeBackupFile($storage, $id);
+            $bytes = (string) file_get_contents($path);
+            $google = new GoogleDriveSettings(['status' => GoogleDriveSettings::STATUS_CONNECTED, 'refresh_token' => 'refresh-token', 'root_folder_id' => 'root-folder']);
+            $http = $this->fakeGoogleHttp();
+            $gone = false;
+            $drive = new GoogleDriveClient($google, static function ($method, $url, $args) use ($http, &$gone) {
+                return $gone && $method === 'GET' && strpos($url, '?fields=') !== false
+                    ? ['code' => 404, 'body' => '{"error":{"message":"file not found"}}'] : $http($method, $url, $args);
+            });
+            $manager = new BackupStorageManager($storage, new BackupStorageSettings(['mode' => 'google']), $google, $drive);
+            self::assertSame('uploaded', $manager->handleDatabaseBackupCreated($this->backupResult($path))['remote_status']);
+            file_put_contents($path, $changed ? $bytes . ' ' : $bytes);
+            $gone = $missing;
+
+            (new BackupStorageManager($storage, new BackupStorageSettings(['mode' => $mode]), $google, $drive))->retireDownloadedDatabaseBackup($path);
+            self::assertSame($kept, is_file($path));
+        }
+
+        public static function restoredDownloads(): array
+        {
+            return [
+                'issue 1329: Drive only' => ['google', false, false, false],
+                'also kept locally by policy' => ['both', false, false, true],
+                'local policy' => ['local', false, false, true],
+                'missing on Drive' => ['google', true, false, true],
+                'other bytes' => ['google', false, true, true],
+            ];
+        }
+
+        public function testABackupThatDriveDoesNotListIsNeverRemoved(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $storage->ensure();
+            $path = $this->writeBackupFile($storage, 'db-20260628-010203-abcdef0123456789abcdef0123456789');
+            (new BackupStorageManager($storage, new BackupStorageSettings(['mode' => 'google'])))->retireDownloadedDatabaseBackup($path);
+            self::assertFileExists($path);
+        }
+
+        private function saveCatalog(BackupStorageManager $manager, array $entries): void
+        {
+            $update = new \ReflectionMethod($manager, 'updateCatalogLocked');
+            if (PHP_VERSION_ID < 80100) {
+                $update->setAccessible(true);
+            }
+            self::assertTrue($update->invoke($manager, static function (array &$catalog) use ($entries): bool {
+                $catalog['database_backups'] = $entries;
+                return true;
+            }));
         }
     }
 }

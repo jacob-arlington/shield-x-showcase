@@ -25,6 +25,60 @@ final class ScanResultStoreTest extends TestCase
         }
     }
 
+    public function testProtectedRecordNamesAreStillFoundAfterStorageStopsBeingExposed(): void
+    {
+        $base = sys_get_temp_dir() . '/shieldx-records-' . bin2hex(random_bytes(6));
+        $storage = new FileStorage($base);
+        $scanId = str_repeat('a', 32);
+        update_option(FileStorage::FALLBACK_NAMES_OPTION, 1, false);
+        try {
+            $exposed = new ScanResultStore(new FileStorage($base, true), $scanId);
+            $exposed->put('paths', 'old.php', ['path' => 'old.php']);
+            $path = $base . '/scan-results/' . $scanId . '/paths/' . hash('sha256', 'old.php') . '.json';
+            self::assertFileDoesNotExist($path);
+            // A restored database can lack the option that names the file.
+            delete_option('shieldx_private_name_' . hash('sha256', $path));
+
+            $private = new ScanResultStore($storage, $scanId);
+            self::assertTrue($private->contains('paths', 'old.php'));
+            $private->put('paths', 'old.php', ['path' => 'old.php']);
+            $private->put('paths', 'new.php', ['path' => 'new.php']);
+            $private->put('issues', 'one', ['id' => 1]);
+            self::assertSame(2, $private->count('paths'));
+            self::assertTrue($private->contains('paths', 'new.php'));
+            self::assertTrue($private->contains('issues', 'one'));
+            self::assertFileExists($base . '/scan-results/' . $scanId . '/issues/' . hash('sha256', 'one') . '.json');
+        } finally {
+            delete_option(FileStorage::FALLBACK_NAMES_OPTION);
+            $storage->remove();
+        }
+    }
+
+    public function testOneFolderListingServesEveryNewRecord(): void
+    {
+        $base = sys_get_temp_dir() . '/shieldx-records-' . bin2hex(random_bytes(6));
+        $storage = new FileStorage($base);
+        update_option(FileStorage::FALLBACK_NAMES_OPTION, 1, false);
+        try {
+            self::assertTrue($storage->hasOnlyPlainNames($base . '/missing'));
+            self::assertFalse((new FileStorage($base, true))->hasOnlyPlainNames($base . '/missing'));
+            $store = new ScanResultStore($storage, str_repeat('a', 32));
+            $store->put('paths', 'one', ['path' => 'one']);
+            // A stopped request can leave its staging file behind.
+            touch($base . '/scan-results/' . str_repeat('a', 32) . '/paths/' . str_repeat('c', 32) . '-.record-.tmp');
+            self::assertTrue($storage->hasOnlyPlainNames($base . '/scan-results/' . str_repeat('a', 32) . '/paths'));
+            // Only a folder search could find this protected name, so the plain name proves that none ran.
+            $folder = $base . '/scan-results/' . str_repeat('a', 32) . '/paths/';
+            touch($folder . str_repeat('b', 32) . '-' . hash('sha256', 'two') . '.json');
+            self::assertFalse($storage->hasOnlyPlainNames($folder));
+            $store->put('paths', 'two', ['path' => 'two']);
+            self::assertFileExists($folder . hash('sha256', 'two') . '.json');
+        } finally {
+            delete_option(FileStorage::FALLBACK_NAMES_OPTION);
+            $storage->remove();
+        }
+    }
+
     public function testPurgeInvalidatesCounts(): void
     {
         $storage = new FileStorage(sys_get_temp_dir() . '/shieldx-records-' . bin2hex(random_bytes(6)));

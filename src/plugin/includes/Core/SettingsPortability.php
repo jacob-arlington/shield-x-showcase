@@ -48,19 +48,19 @@ final class SettingsPortability
     /**
      * @return array<string,mixed>
      */
-    public static function export(bool $includeSiteSecrets = false): array
+    public static function export(): array
     {
         $settings = [
             'waf' => WafSettings::fromWordPress()->all(),
             'hardening' => self::hardeningExport(HardeningSettings::fromWordPress()->all()),
             'lockdown' => self::lockdownExport(LockdownSettings::fromWordPress()->all()),
             'rate_limit' => RateLimitSettings::fromWordPress()->all(),
-            'scheduled_scans' => self::scheduledScanExport(ScheduledScanSettings::fromWordPress()->all(), $includeSiteSecrets),
-            'scheduled_backups' => self::scheduledBackupExport(ScheduledBackupSettings::fromWordPress()->all(), $includeSiteSecrets),
-            'scheduled_restore_points' => self::scheduledRestorePointExport(ScheduledRestorePointSettings::fromWordPress()->all(), $includeSiteSecrets),
+            'scheduled_scans' => self::scheduledScanExport(ScheduledScanSettings::fromWordPress()->all()),
+            'scheduled_backups' => self::scheduledBackupExport(ScheduledBackupSettings::fromWordPress()->all()),
+            'scheduled_restore_points' => self::scheduledRestorePointExport(ScheduledRestorePointSettings::fromWordPress()->all()),
             'backup_storage' => self::backupStorageExport(BackupStorageSettings::fromWordPress()->all()),
-            'login_security' => self::loginSecurityExport(LoginSecuritySettings::fromWordPress()->all(), $includeSiteSecrets),
-            'human_challenge' => self::humanChallengeExport(HumanChallengeSettings::fromWordPress(), $includeSiteSecrets),
+            'login_security' => self::loginSecurityExport(LoginSecuritySettings::fromWordPress()->all()),
+            'human_challenge' => self::humanChallengeExport(HumanChallengeSettings::fromWordPress()),
             'restore_policy' => array_diff_key(RestorePointSettings::fromWordPress()->all(), ['allow_full_site_snapshots' => true]),
             'file_types' => FileTypeSettings::fromWordPress()->all(),
             'notifications' => NotificationSettings::fromWordPress()->export(),
@@ -73,7 +73,6 @@ final class SettingsPortability
             'plugin_version' => defined('SHIELDX_VERSION') ? SHIELDX_VERSION : 'unknown',
             'created_at_utc' => gmdate('c'),
             'site_url' => function_exists('home_url') ? home_url('/') : '',
-            'include_site_secrets' => $includeSiteSecrets,
             'settings' => $settings,
         ];
         $export['signature'] = self::signatureFor($export);
@@ -82,7 +81,7 @@ final class SettingsPortability
     }
 
     /**
-     * @return array{ok:bool,message:string,modules:array<int,string>,remote_restore_id?:string,rate_save_id?:string,targeted_status?:string}
+     * @return array{ok:bool,message:string,modules:array<int,string>,remote_restore_id?:string,rate_save_id?:string,targeted_status?:string,notice?:string}
      */
     public static function import(string $json, string $mode = 'merge', string $nonceAction = '', string $nonce = '', ?array $guardedDependencies = null): array
     {
@@ -250,8 +249,12 @@ final class SettingsPortability
                 'modules' => [],
             ];
         }
+        $notice = self::localStateNotice($settings);
         if (defined('WPINC')) {
-            return self::importRuntimeSettings($settings, $replace, $nonceAction, $nonce);
+            $result = self::importRuntimeSettings($settings, $replace, $nonceAction, $nonce);
+            return $result['ok'] && $notice !== ''
+                ? array_replace($result, ['message' => $result['message'] . ' ' . $notice, 'notice' => $notice])
+                : $result;
         }
 
         $hardening = null;
@@ -367,6 +370,10 @@ final class SettingsPortability
             $result['message'] .= ' The Lockdown policy was imported without an automatic backup because restore points were disabled.';
             $result['targeted_status'] = 'lockdown_policy_unprotected';
         }
+        if ($notice !== '') {
+            $result['message'] .= ' ' . $notice;
+            $result['notice'] = $notice;
+        }
         return $result;
     }
 
@@ -375,6 +382,45 @@ final class SettingsPortability
         return is_array($settings['restore_policy'] ?? null) && array_key_exists('allow_full_site_snapshots', $settings['restore_policy'])
             ? ' Full-site snapshot permission is site-specific. The local choice was preserved.'
             : '';
+    }
+
+    /**
+     * Exports up to 2.7.12 always said the login gate was off, without its address.
+     * Only a file with both a state and a usable address may change the gate.
+     *
+     * @param array<string,mixed> $hardening
+     */
+    private static function carriesAdminGate(array $hardening): bool
+    {
+        return array_key_exists('admin_gate_enabled', $hardening) && is_scalar($hardening['admin_gate_key'] ?? null)
+            && HardeningSettings::isValidAdminGateKey((string) $hardening['admin_gate_key']);
+    }
+
+    /** Name what the import left alone, so its success message does not promise more than it did. */
+    private static function localStateNotice(array $settings): string
+    {
+        $notices = [];
+        if (is_array($settings['hardening'] ?? null) && !self::carriesAdminGate($settings['hardening'])) {
+            $notices[] = __('The Login Entry Gate is not part of the import. This site kept its own on/off state and login address.', 'xerotact-shield-x-security');
+        }
+        if (self::containsSiteTokens($settings)) {
+            $notices[] = __('Recovery and external cron tokens in this file were ignored. The current recovery and cron links did not change.', 'xerotact-shield-x-security');
+        }
+        return implode(' ', $notices);
+    }
+
+    private static function containsSiteTokens(array $settings): bool
+    {
+        $modules = [$settings['login_security'] ?? null, $settings['scheduled_backups'] ?? null, $settings['scheduled_restore_points'] ?? null, $settings['scheduled_scans'] ?? null];
+        $sections = is_array($modules[3]) ? ($modules[3]['sections'] ?? null) : null;
+        foreach (array_merge($modules, is_array($sections) ? array_values($sections) : []) as $values) {
+            foreach (['external_token', 'external_token_hash', 'emergency_recovery_token', 'emergency_recovery_token_hash'] as $key) {
+                if (is_array($values) && !empty($values[$key])) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static function validModuleShapes(array $settings): bool
@@ -772,7 +818,7 @@ final class SettingsPortability
      * @param array<string,mixed> $settings
      * @return array<string,mixed>
      */
-    private static function scheduledScanExport(array $settings, bool $includeSiteSecrets): array
+    private static function scheduledScanExport(array $settings): array
     {
         $settings = self::withoutRuntimeKeys($settings, [
             'external_url',
@@ -784,9 +830,7 @@ final class SettingsPortability
             'last_report_sent_at',
         ]);
 
-        if (!$includeSiteSecrets) {
-            unset($settings['external_token'], $settings['external_token_hash']);
-        }
+        unset($settings['external_token'], $settings['external_token_hash']);
 
         if (isset($settings['sections']) && is_array($settings['sections'])) {
             foreach ($settings['sections'] as $type => $section) {
@@ -812,9 +856,7 @@ final class SettingsPortability
                     'last_report_sent_at',
                 ]);
 
-                if (!$includeSiteSecrets) {
-                    unset($section['external_token'], $section['external_token_hash']);
-                }
+                unset($section['external_token'], $section['external_token_hash']);
 
                 $settings['sections'][$type] = $section;
             }
@@ -827,7 +869,7 @@ final class SettingsPortability
      * @param array<string,mixed> $settings
      * @return array<string,mixed>
      */
-    private static function scheduledBackupExport(array $settings, bool $includeSiteSecrets): array
+    private static function scheduledBackupExport(array $settings): array
     {
         $settings = self::withoutRuntimeKeys($settings, [
             'external_url',
@@ -846,9 +888,7 @@ final class SettingsPortability
             'last_warning_count',
         ]);
 
-        if (!$includeSiteSecrets) {
-            unset($settings['external_token'], $settings['external_token_hash']);
-        }
+        unset($settings['external_token'], $settings['external_token_hash']);
 
         return $settings;
     }
@@ -857,7 +897,7 @@ final class SettingsPortability
      * @param array<string,mixed> $settings
      * @return array<string,mixed>
      */
-    private static function scheduledRestorePointExport(array $settings, bool $includeSiteSecrets): array
+    private static function scheduledRestorePointExport(array $settings): array
     {
         $settings = self::withoutRuntimeKeys($settings, [
             'external_url',
@@ -876,9 +916,7 @@ final class SettingsPortability
             'last_warning_count',
         ]);
 
-        if (!$includeSiteSecrets) {
-            unset($settings['external_token'], $settings['external_token_hash']);
-        }
+        unset($settings['external_token'], $settings['external_token_hash']);
 
         return $settings;
     }
@@ -898,19 +936,15 @@ final class SettingsPortability
      * @param array<string,mixed> $settings
      * @return array<string,mixed>
      */
-    private static function loginSecurityExport(array $settings, bool $includeSiteSecrets): array
+    private static function loginSecurityExport(array $settings): array
     {
-        $fields = self::importOptionDefinition('login_security')[1];
-        if ($includeSiteSecrets) {
-            $fields = array_merge($fields, ['emergency_recovery_token', 'emergency_recovery_token_hash', 'emergency_recovery_token_created_at']);
-        }
-        return self::allowKeys($settings, $fields);
+        return self::allowKeys($settings, self::importOptionDefinition('login_security')[1]);
     }
 
     /**
      * @return array<string,mixed>
      */
-    private static function humanChallengeExport(HumanChallengeSettings $settings, bool $includeSiteSecrets): array
+    private static function humanChallengeExport(HumanChallengeSettings $settings): array
     {
         $export = $settings->all(false);
         unset($export['configured'], $export['secret_key_configured']);
@@ -945,10 +979,8 @@ final class SettingsPortability
      */
     private static function hardeningExport(array $settings): array
     {
-        $settings = self::withoutRuntimeKeys($settings, ['admin_entry_url', 'admin_gate_key']);
-        $settings['admin_gate_enabled'] = false;
-
-        return $settings;
+        // The login address is secret, and a gate without its address cannot be restored.
+        return self::withoutRuntimeKeys($settings, ['admin_entry_url', 'admin_gate_key', 'admin_gate_enabled']);
     }
 
     /**
@@ -1023,7 +1055,12 @@ final class SettingsPortability
             $incoming['allow_jetpack_xmlrpc'] = false;
         }
         $current = HardeningSettings::fromWordPress();
-        $settings = new HardeningSettings(array_replace_recursive($replace ? [] : $current->all(), $incoming));
+        $base = $current->all();
+        $gate = ['admin_gate_enabled' => true, 'admin_gate_key' => true];
+        if (!self::carriesAdminGate($incoming)) {
+            $incoming = array_diff_key($incoming, $gate);
+        }
+        $settings = new HardeningSettings(array_replace_recursive($replace ? array_intersect_key($base, $gate) : $base, $incoming));
         $proposed = $settings->all();
         if ($current->all() === $proposed) {
             return null;
@@ -1117,7 +1154,7 @@ final class SettingsPortability
             'recipients',
         ]);
         $current = ScheduledScanSettings::fromWordPress();
-        $base = $replace ? self::scheduledScanExport((new ScheduledScanSettings())->all(), false) : [];
+        $base = $replace ? self::scheduledScanExport((new ScheduledScanSettings())->all()) : [];
         unset($base['external_url'], $incoming['external_url']);
         if (!array_key_exists('sections', $incoming)) {
             $incoming = ['sections' => [ScheduledScanSettings::TYPE_FILE => $incoming]];
@@ -1168,7 +1205,7 @@ final class SettingsPortability
             'recipients',
         ]);
         $current = ScheduledBackupSettings::fromWordPress();
-        $base = $replace ? self::scheduledBackupExport((new ScheduledBackupSettings())->all(), false) : [];
+        $base = $replace ? self::scheduledBackupExport((new ScheduledBackupSettings())->all()) : [];
         unset(
             $base['external_url'],
             $incoming['external_url'],
@@ -1198,7 +1235,7 @@ final class SettingsPortability
             'recipients',
         ]);
         $current = ScheduledRestorePointSettings::fromWordPress();
-        $base = $replace ? self::scheduledRestorePointExport((new ScheduledRestorePointSettings())->all(), false) : [];
+        $base = $replace ? self::scheduledRestorePointExport((new ScheduledRestorePointSettings())->all()) : [];
         unset(
             $base['external_url'],
             $incoming['external_url'],

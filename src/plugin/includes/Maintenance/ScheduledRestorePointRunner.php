@@ -198,6 +198,12 @@ final class ScheduledRestorePointRunner
                 throw new \RuntimeException(__('Scheduled backup progress could not be verified. Check local backup storage before resuming.', 'xerotact-shield-x-security'));
             }
             $stored = self::readProgressState();
+            if ($checkpoint === [] && !empty($stored['restore_id']) && empty($stored['upload'])
+                && !$this->restorePoints->hasUnfinishedCreate((string) $stored['restore_id'])) {
+                // A restored database can bring back the progress of a restore point that already finished.
+                self::deleteProgressState();
+                $stored = [];
+            }
             $state = $checkpoint ?: $stored;
             if ($continuation && (empty($state['restore_id']) || (!$this->settings->enabled() && empty($state['forced'])))) {
                 return ['status' => 'skipped', 'reason' => 'no_active_scheduled_restore_point'];
@@ -539,6 +545,13 @@ final class ScheduledRestorePointRunner
         $this->lockOwnerToken = $token;
 
         return true;
+    }
+
+    /** The database was replaced by an older copy. The local checkpoint still protects a backup that is running now. */
+    public static function forgetRestoredRun(): void
+    {
+        self::deleteProgressState();
+        self::releaseLock();
     }
 
     private static function releaseLock(): void

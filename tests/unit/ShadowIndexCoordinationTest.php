@@ -29,6 +29,92 @@ final class ShadowIndexCoordinationTest extends TestCase
         }
     }
 
+    public function testKeptIndexIsReusedOnlyForIdenticalBytes(): void
+    {
+        $base = sys_get_temp_dir() . '/shieldx-shadow-index-' . bin2hex(random_bytes(8));
+        mkdir($base . '/site', 0700, true);
+        foreach (['a', 'b', 'c'] as $name) {
+            file_put_contents($base . '/site/' . $name . '.php', $name);
+        }
+        $storage = new FileStorage($base . '/storage');
+        $storage->ensure();
+        $trust = static function (FileShadowCopyManager $manager, string $name) use ($base): bool {
+            $manager->beginIndexBatch();
+            try {
+                return !empty($manager->ensureTrusted($name . '.php', $base . '/site/' . $name . '.php', hash('sha256', $name))['ok']);
+            } finally {
+                $manager->commitIndexBatch();
+            }
+        };
+        try {
+            $first = new FileShadowCopyManager($storage, $base . '/site');
+            self::assertTrue($trust($first, 'a'));
+            // Another worker writes between two batches of the first one.
+            self::assertTrue($trust(new FileShadowCopyManager($storage, $base . '/site'), 'b'));
+            self::assertTrue($trust($first, 'c'));
+            $fresh = new FileShadowCopyManager($storage, $base . '/site');
+            foreach (['a', 'b', 'c'] as $name) {
+                self::assertTrue($fresh->hasTrustedCopy($name . '.php'));
+            }
+
+            // Damage with the same size and time must still stop the next batch.
+            $index = $base . '/storage/shadow/index.json';
+            $time = filemtime($index);
+            file_put_contents($index, str_repeat('x', (int) filesize($index)));
+            touch($index, $time);
+            $this->expectException(\RuntimeException::class);
+            $this->expectExceptionMessage('corrupt');
+            $trust($first, 'a');
+        } finally {
+            $storage->remove();
+        }
+    }
+
+    public function testKeptIndexServesReadsAndNeverHoldsUncheckedEntries(): void
+    {
+        $base = sys_get_temp_dir() . '/shieldx-shadow-index-' . bin2hex(random_bytes(8));
+        mkdir($base . '/site', 0700, true);
+        foreach (['a', 'b', 'c'] as $name) {
+            file_put_contents($base . '/site/' . $name . '.php', $name);
+        }
+        $storage = new FileStorage($base . '/storage');
+        $storage->ensure();
+        $trust = static function (FileShadowCopyManager $manager, string $name) use ($base): void {
+            self::assertTrue($manager->ensureTrusted($name . '.php', $base . '/site/' . $name . '.php', hash('sha256', $name))['ok']);
+        };
+        $kept = new \ReflectionProperty(FileShadowCopyManager::class, 'committedIndex');
+        $index = new \ReflectionMethod(FileShadowCopyManager::class, 'index');
+        if (PHP_VERSION_ID < 80100) {
+            $kept->setAccessible(true);
+            $index->setAccessible(true);
+        }
+        try {
+            $manager = new FileShadowCopyManager($storage, $base . '/site');
+            $trust($manager, 'a');
+            $trust($manager, 'b');
+            self::assertSame(['a.php', 'b.php'], array_keys($kept->getValue($manager)['items']));
+            self::assertTrue($manager->hasTrustedCopy('b.php'));
+
+            // A read without the lock sees another worker's change and drops the old copy first.
+            $trust(new FileShadowCopyManager($storage, $base . '/site'), 'c');
+            $reader = new FileShadowCopyManager($storage, $base . '/site');
+            $kept->setValue($reader, $kept->getValue($manager));
+            self::assertTrue($reader->hasTrustedCopy('c.php'));
+            self::assertNull($kept->getValue($reader));
+
+            // The restore step works on raw entries. They must be checked again before the next use.
+            $manager->withRestoreEntry('a.php', static function (?array $entry, string $path, callable $store): array {
+                $store(['shadow_path' => '/elsewhere/a.php'] + (array) $entry);
+                return [];
+            });
+            self::assertNull($kept->getValue($manager));
+            $items = array_column($index->invoke($manager), 'shadow_path', 'path');
+            self::assertStringStartsWith($base, $items['a.php']);
+        } finally {
+            $storage->remove();
+        }
+    }
+
     /** @runInSeparateProcess */
     public function testConcurrentManagersCannotOverwriteUnrelatedShadowEntries(): void
     {

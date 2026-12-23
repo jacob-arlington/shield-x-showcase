@@ -14,12 +14,28 @@ final class ScanRuleEngine
 {
     private const DECODER = '(?:base64_decode|gzinflate|str_rot13|gzuncompress|gzdecode|hex2bin|strrev|convert_uudecode|rawurldecode)';
     private const DANGEROUS_CALLABLE = '(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|include|require|create_function|preg_replace)';
-    public const ENGINE_VERSION = 'shieldx-scanner-0.6.0';
+    public const ENGINE_VERSION = 'shieldx-scanner-0.6.1';
     private const FILE_EVALUATION_BUDGET_SECONDS = 0.1;
     /** Error suppression, brackets and short quoted text that may precede an evaluated expression. */
     private const EVAL_PREFIX = '\s*+(?:(?:[@(]|\'[^\'\r\n]{0,32}\'\s*\.|"[^"\r\n]{0,32}"\s*\.)\s*+){0,8}+';
     private const REMOTE_FETCH = '(?:file_get_contents|wp_remote_get|wp_remote_post|wp_remote_retrieve_body|curl_exec|fopen|readfile|stream_get_contents)';
     private const MAX_EVALUATED_ASSIGNMENTS = 5000;
+    /** More command-named calls than any ordinary file has. They are reported without a closer look. */
+    private const MAX_COMMAND_CALLS = 500;
+    private const DATABASE_NAME = 'pdo|sql|db|database|conn|redis|curl';
+
+    /** @var bool */
+    private $outOfTime = false;
+    /** @var float Time used to tell commands from database calls. It must not shorten the time for other rules. */
+    private $extraTime = 0.0;
+    /** @var bool|null */
+    private $systemCommand = null;
+
+    /** True when the last file was not checked with every rule, so missing findings prove nothing. */
+    public function ranOutOfTime(): bool
+    {
+        return $this->outOfTime;
+    }
 
     /**
      * @param array<string,mixed> $file
@@ -31,6 +47,9 @@ final class ScanRuleEngine
         $contents = (string) ($file['contents'] ?? '');
         $issues = [];
         $deadline = microtime(true) + self::FILE_EVALUATION_BUDGET_SECONDS;
+        $this->outOfTime = false;
+        $this->extraTime = 0.0;
+        $this->systemCommand = null;
 
         if (!empty($file['official_core_verified']) || !empty($file['official_plugin_verified'])) {
             return [];
@@ -164,7 +183,8 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasRequestDrivenCommandExecution($contents)
+        $completeFile = empty($file['stream_window']) || !empty($file['complete_window']);
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasRequestDrivenCommandExecution($contents, $completeFile)
             && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-MALWARE-002')) {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-002',
@@ -195,7 +215,7 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasWebshellIndicator($contents)) {
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasWebshellIndicator($contents, $completeFile)) {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-004',
                 'webshell_indicator',
@@ -379,12 +399,16 @@ final class ScanRuleEngine
     {
         $path = (string) ($file['content_stream_path'] ?? '');
         if ($path === '') {
+            $issues = $this->evaluateFile($file);
+
             return [
-                'issues' => $this->evaluateFile($file),
+                'issues' => $issues,
                 'next_offset' => 0,
-                'complete' => true,
+                'complete' => !$this->outOfTime,
             ];
         }
+        $this->outOfTime = false;
+        $outOfTime = false;
         $failure = ['issues' => [], 'next_offset' => $startOffset, 'complete' => false, 'read_failed' => true];
         if (!is_file($path) || !is_readable($path)) {
             return $failure;
@@ -460,6 +484,7 @@ final class ScanRuleEngine
                         $issues[] = $issue;
                     }
                 }
+                $outOfTime = $outOfTime || $this->outOfTime;
                 $overlap = strlen($window) > $overlapBytes ? substr($window, -$overlapBytes) : $window;
                 $chunks++;
                 $nextOffset = max($nextOffset, min($fileSize, $chunkOffset + strlen($chunk)));
@@ -471,6 +496,7 @@ final class ScanRuleEngine
         } finally {
             fclose($handle);
         }
+        $this->outOfTime = $outOfTime;
 
         if ($chunks === 0) {
             return [
@@ -484,7 +510,8 @@ final class ScanRuleEngine
             'issues' => $complete && $inspect ? array_merge($issues, $this->indicatorFindings($relative, $flags)) : $issues,
             'scan_indicators' => $flags,
             'next_offset' => $nextOffset,
-            'complete' => $complete,
+            // Without every rule the result cannot show that an earlier finding is gone.
+            'complete' => $complete && !$outOfTime,
         ];
     }
 
@@ -681,7 +708,9 @@ final class ScanRuleEngine
 
     private function fileBudgetExceeded(float $deadline): bool
     {
-        return microtime(true) >= $deadline;
+        $this->outOfTime = microtime(true) >= $deadline + $this->extraTime;
+
+        return $this->outOfTime;
     }
 
     /**
@@ -1027,13 +1056,388 @@ final class ScanRuleEngine
         return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|phar|inc)$~i', $path);
     }
 
-    private function hasRequestDrivenCommandExecution(string $contents): bool
+    private function hasRequestDrivenCommandExecution(string $contents, bool $completeFile): bool
     {
         if (!preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~', $contents)) {
             return false;
         }
 
-        return (bool) preg_match('~\b(?:shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $contents);
+        return $this->callsSystemCommand($contents, $completeFile);
+    }
+
+    private function callsSystemCommand(string $contents, bool $completeFile): bool
+    {
+        if ($this->systemCommand === null) {
+            $started = microtime(true);
+            $this->systemCommand = $this->findSystemCommand($contents, $completeFile);
+            $this->extraTime += microtime(true) - $started;
+        }
+
+        return $this->systemCommand;
+    }
+
+    /**
+     * Find command functions. A method or JavaScript call with the same name, such as $pdo->exec() or /a/.exec(), is
+     * left out only when it is recognisably ordinary. Everything else counts as a command.
+     */
+    private function findSystemCommand(string $contents, bool $completeFile): bool
+    {
+        $methods = [];
+        $scriptCalls = [];
+        $named = false;
+        $from = 0;
+        for ($count = 0; preg_match('~\b(?:shell_exec|system|passthru|proc_open|popen|exec)\s*\(\s*(\$_(?:GET|POST|REQUEST|COOKIE)\b)?~i', $contents, $call, PREG_OFFSET_CAPTURE, $from); ++$count) {
+            $offset = $call[0][1];
+            $from = $offset + strlen($call[0][0]);
+            // A line break stops the match: "->" could then be the end of a comment.
+            $before = rtrim(substr($contents, max(0, $offset - 64), min(64, $offset)), " \t");
+            // "$i-->system()" is a comparison, not a method.
+            if (empty($call[1][0]) && preg_match('~(?:(?<!-)->|::|\bfunction[ \t]*&?)$~iD', $before, $kind)) {
+                $named = true;
+                if (stripos($kind[0], 'function') !== 0) {
+                    $methods[] = $offset;
+                }
+            } elseif (substr($before, -1) !== '.' || !empty($call[1][0]) || stripos($call[0][0], 'exec') !== 0) {
+                // JavaScript has a method named exec(), but no $_GET and none of the other names.
+                return true;
+            } elseif (!preg_match('~[^*\s]/\.$~D', $before)) {
+                $scriptCalls[$offset] = true;
+            }
+            if ($count >= self::MAX_COMMAND_CALLS) {
+                return true;
+            }
+        }
+        if ($named && $this->hasProgramLauncher($contents)) {
+            return true;
+        }
+        if ($methods !== [] && $this->methodsMayRunCommand($contents, $methods)) {
+            return true;
+        }
+
+        return $scriptCalls !== [] && (!$completeFile || !$this->areScriptCalls($contents, $scriptCalls));
+    }
+
+    /** Objects whose methods start programs themselves, also when quoted parts such as 'C'.'OM' hide the name. */
+    private function hasProgramLauncher(string $contents): bool
+    {
+        $joined = (string) preg_replace('~[\'"]\s*\.\s*[\'"]~', '', $contents);
+        if (preg_match('~\b(?:new|extends|use)\s+\\\\?(?:COM|DOTNET)\b(?!\\\\)|\bFFI\b|WScript\.Shell|Shell\.Application|\b(?:new|use)\s+[\\\\\w]*SSH2\b|SSH2[\'\"]|\bnew\s+\$_(?:GET|POST|REQUEST|COOKIE)\b~i', $joined)) {
+            return true;
+        }
+        // Databases can start programs and write PHP files too. SQL functions made from a plain closure or an ordinary PHP function are fine.
+        $plainFunction = '\s*[\'"]\w+[\'"]\s*,\s*(?:(?:static\s+)?function\s*\([^()]{0,200}\)[^{}]{0,60}\{(?:(?!\$\w+\s*\(|\bcall_user_func|\barray_|[\])]\s*\()[^{}])*+\}'
+            . '|[\'"](?!\w*(?:exec|system|passthru|popen|proc_|eval|assert|include|require|create_function|call_|preg_replace|array_|sort|file|iterator_|mail|serialize))\w+[\'"]\s*[,)])';
+        if (preg_match('~\b(?:sqlite)?Create(?:Function|Aggregate|Collation)\s*\((?!' . $plainFunction . ')|\bloadExtension\s*\(|\bSELECT\W{1,20}load_extension\b|\bgeneral_log_file\b|\bSONAME\b|\bVACUUM\s+INTO\b[^;]{0,300}\.ph(?:p\d?|tml|ar)\b|\bxp_cmdshell\b|\bsp_OACreate\b|\bsys_(?:exec|eval)\b|\bINTO\W{1,40}(?:OUT|DUMP)FILE\b'
+            . '|\bCOPY\b[^;]{0,300}\b(?:FROM|TO)\W{1,40}PROGRAM\s*\\\\?[\'\"]|\bCOPY\b[^;]{0,300}\bTO\s*\\\\?[\'\"][^;\'\"]{0,300}\.ph(?:p\d?|tml|ar)\b|\bATTACH\s+(?:DATABASE\s*)?\\\\?[\'\"][^;]{0,300}\.ph(?:p\d?|tml|ar)\b~i', $joined)) {
+            return true;
+        }
+        // A class name held in a variable, as plain text or decoded.
+        if (preg_match('~\bnew\s*[$(]|\bclass_alias\s*\(|\bReflectionClass\b~i', $joined)) {
+            preg_match_all('~\bnew\s+\$(\w+)~i', $joined, $classes);
+            preg_match_all('~\$(\w+)\s*=[^;=]{0,160}\b(?i:' . self::DECODER . '|chr|pack|implode)\s*\(~', $joined, $decoded);
+            if (array_intersect_key(array_flip($classes[1]), array_flip($decoded[1])) !== []
+                || preg_match('~[\'"]\\\\{0,2}(?:COM|(?i:DOTNET))[\'"]~', $joined)) {
+                return true;
+            }
+        }
+
+        // A method that calls whatever name it gets, such as __call($name, $args) { $name(...$args); }.
+        preg_match_all('~\bfunction\s++&?\s*+(?:exec|__call|__callStatic)\s*\(~i', $contents, $methods, PREG_OFFSET_CAPTURE);
+        if (count($methods[0]) > self::MAX_COMMAND_CALLS) {
+            return true;
+        }
+        foreach ($methods[0] as [$start, $offset]) {
+            $body = preg_split('~\bfunction\s++&?\s*+\w~i', substr($contents, $offset + strlen($start), 4000), 2)[0] ?? '';
+            if (preg_match('~(?<!->)(?<!::)(?<![$\w])(?<!new )\$\w+\s*\(|[\])\'"]\s*\(\s*(?:\.\.\.|\$)'
+                . '|\b(?:call_user_func(?:_array)?|array_map|ReflectionFunction|fromCallable)\s*\(\s*(?!\[|array\s*\(|\$this\b|[\'"][\w:\\\\]+[\'"]\s*,)[^)]{0,80}\$'
+                . '|\barray_(?:walk|filter)\s*\([^()]{0,80},\s*\$~i', $body)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Names of variables that hold an unchanged request value, such as $c = trim($_POST['c']).
+     *
+     * @return array<string,int>
+     */
+    private function requestVariables(string $contents): array
+    {
+        preg_match_all('~\$([\w\x80-\xFF]+(?:->\w+)?)\s*=(?!=)\s*+&?\s*+(?:[^;?]{0,200}+\?\??(?:[^;?]{0,80}:)?\s*)?(?:@|\(\s*string\s*\)|(?:[lr]?trim|stripslashes|wp_unslash|strval|(?:raw)?urldecode|' . self::DECODER . ')\s*\(|[(\s])*+'
+            . '\$_(?:GET|POST|REQUEST|COOKIE)\b(?:\s*\[[^\]\r\n]{0,120}\])*+(?![^;{}]{0,200}?(?<!\?)\?[^?:>-])~i', $contents, $names);
+
+        return array_flip($names[1]);
+    }
+
+    /**
+     * Database classes have a method named exec() that runs SQL. A call counts as such only when its argument is fixed
+     * text, or when the object or the text is recognisably a database and the file's own exec() only passes it on.
+     *
+     * @param array<int,int> $offsets
+     */
+    private function methodsMayRunCommand(string $contents, array $offsets): bool
+    {
+        // A call without an argument, or with fixed text, still runs whatever the file's own method does.
+        $names = ['exec', '__call', '__callstatic'];
+        foreach ($offsets as $offset) {
+            $names[] = strtolower(substr($contents, $offset, strcspn($contents, " \t\r\n(", $offset)));
+        }
+        if (!$this->ownMethodsPassOn($contents, array_values(array_unique($names)))) {
+            return true;
+        }
+        $requestVariables = $this->requestVariables($contents);
+        $variable = [];
+        foreach ($offsets as $offset) {
+            $exec = preg_match('~\Gexec\s*\(~i', $contents, $match, 0, $offset) === 1;
+            // Without an argument, or with fixed text, there is no command from a visitor.
+            if (preg_match('~\G\w+\s*\(\s*+(?:\'[^\'$]*\'|"[^"$]*"|\d+)?\s*+\)~', $contents, $match, 0, $offset)
+                || preg_match('~\Gexec\s*\(\s*+(?:array\s*\(|\[)?(?:[^$()\'"\x60]|\'[^\'$]*\'|"[^"$]*")*+\)~i', $contents, $match, 0, $offset)) {
+                continue;
+            }
+            if (!$exec || (preg_match('~\Gexec\s*\((?:[@(\[.\s"{\\\\]|\w+\s*:(?!:)|string\s*\)|trim\s*\()*+\$([\w\x80-\xFF]+(?:->\w+)?)~i', $contents, $match, 0, $offset)
+                && isset($requestVariables[$match[1]]))) {
+                return true;
+            }
+            $variable[] = $offset;
+        }
+        if ($variable === []) {
+            return false;
+        }
+
+        preg_match_all('~\b(\w+)\s*=\s*+&?\s*+\(?\s*+new\s++([\\\\\w]+|\S)~i', $contents, $created, PREG_SET_ORDER);
+        preg_match_all('~\bclass\s+(\w+)~i', $contents, $declared);
+        $declared = array_flip(array_map('strtolower', $declared[1]));
+        $objects = [];
+        foreach ($created as [, $name, $class]) {
+            $class = strtolower($class);
+            if (strpos('$(', $class[0]) !== false) {
+                $objects[$name] = 'dynamic';
+            } elseif (!isset($objects[$name]) && !isset($declared[$class]) && !preg_match('~' . self::DATABASE_NAME . '~', $class)) {
+                $objects[$name] = 'other';
+            }
+        }
+        $ownExec = preg_match('~\bfunction\s++&?\s*+exec\s*\(|\bextends\s+[\\\\\w]*(?:' . self::DATABASE_NAME . ')~i', $contents) === 1;
+        foreach ($variable as $offset) {
+            $before = substr($contents, max(0, $offset - 300), min(300, $offset));
+            $name = preg_match('~(\w+)\s*(?:\((?:[^()]|\([^()]*\))*+\)|\[[^\[\]]*\])?\s*(?:->|\?->|::)[ \t]*$~D', $before, $match) ? $match[1] : '';
+            $database = in_array(strtolower($name), ['this', 'self', 'static', 'parent'], true)
+                ? $ownExec : preg_match('~' . self::DATABASE_NAME . '|^(?:mh|ch|con|cnx|link|multi|pipe|pipeline)$~i', $name) === 1;
+            $sql = preg_match('~\Gexec\s*\((?:[\s("\']|sprintf\b|trim\b|<<<)*+(?:(?:SQL["\']?\s+)?(?:SELECT|INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|SET(?!\s+[-+])|PRAGMA|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|LOCK|UNLOCK|VACUUM|ATTACH|DETACH|REINDEX|USE|SHOW|GRANT|OPTIMIZE|ANALYZE|WITH)\s'
+                . '|\$(?:\w+(?:->|::\$?))?\w*(?:sql|query|qry|stmt|statement|ddl))~i', $contents, $match, 0, $offset) === 1;
+            $object = $objects[$name] ?? '';
+            if (!$sql && preg_match('~\Gexec\s*\(\s*[\'"]\s*(?!(?:CALL|EXPLAIN|KILL|LOAD|MERGE|RENAME|REVOKE|DO|REFRESH|EXEC|RELEASE|START|DESCRIBE|COPY|COMMENT|NOTIFY|LISTEN)\b)[a-z]~i', $contents, $match, 0, $offset)) {
+                return true;
+            }
+            if (!($database && ($sql || $object === '')) && !($sql && $object !== 'dynamic')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Check that exec(), __call() and similar methods written in this file only pass the call on to another object.
+     *
+     * @param array<int,string> $names
+     */
+    private function ownMethodsPassOn(string $contents, array $names): bool
+    {
+        // A trait can give any method the name exec().
+        if (preg_match('~\bas\s++(?:(?:public|protected|private)\s++)?(?:exec|__call|__callStatic)\s*;~i', $contents)) {
+            return false;
+        }
+        $comments = '(?:(?:/\*[^*]*+(?:\*(?!/)[^*]*+)*+\*/|(?://|\#)[^\r\n]*+)\s*+)*+';
+        $stores = false;
+        $bodies = 0;
+        for ($next = 0; isset($names[$next]); ++$next) {
+            if ($next >= 200) {
+                return false;
+            }
+            preg_match_all('~\bfunction\s*+' . $comments . '&?\s*+' . $comments . $names[$next] . '\b~i', $contents, $found, PREG_OFFSET_CAPTURE);
+            foreach ($found[0] as [, $offset]) {
+                $calls = ++$bodies > 20 ? null : $this->ordinaryCalls(substr($contents, $offset, 4000), $stores);
+                if ($calls === null) {
+                    return false;
+                }
+                foreach ($calls as $call) {
+                    if (strpos($call, 'new ') === 0) {
+                        $class = substr($call, 4);
+                        if ($class !== 'self' && $class !== 'static' && !preg_match('~\bclass\s+' . $class . '\b~i', $contents)) {
+                            continue;
+                        }
+                        $call = '__construct';
+                    }
+                    if (!in_array($call, $names, true)) {
+                        $names[] = $call;
+                    }
+                }
+            }
+        }
+
+        // A stored command could be started by any other method.
+        return !$stores || !preg_match('~(?<!->)(?<!::)(?<![$\w])(?<!new )\$\w+\s*\(|[\])}]\s*\(\s*(?:\.\.\.|\$)|\b(?:call_user_func(?:_array)?|array_map|fromCallable)\s*\(\s*\$~i', $contents);
+    }
+
+    /**
+     * Names and "new" classes used by one method, or null when it does more than ordinary database wrappers do.
+     *
+     * @return array<int,string>|null
+     */
+    private function ordinaryCalls(string $code, bool &$stores): ?array
+    {
+        if (!function_exists('token_get_all')) {
+            return null;
+        }
+        $texts = [];
+        $types = [];
+        // The text can be cut inside a comment, and PHP 7.4 warns about that.
+        foreach (@token_get_all('<?php ' . $code) as $token) {
+            $type = is_array($token) ? $token[0] : 0;
+            if (in_array($type, [T_OPEN_TAG, T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true)) {
+                continue;
+            }
+            $types[] = $type;
+            // Quoted text must not look like an operator.
+            $texts[] = in_array($type, [T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE], true) ? '"' : strtolower(is_array($token) ? $token[1] : $token);
+        }
+        $start = 0;
+        while (isset($texts[$start]) && $texts[$start] !== '{' && $texts[$start] !== ';') {
+            ++$start;
+        }
+        if (!isset($texts[$start])) {
+            return null;
+        }
+        if ($texts[$start] === ';') {
+            return [];
+        }
+        $calls = [];
+        $open = [];
+        $openedBy = [];
+        for ($i = $start, $total = count($texts); $i < $total; ++$i) {
+            $text = $texts[$i];
+            $previous = $texts[$i - 1];
+            if ($text === '{' || $types[$i] === T_CURLY_OPEN || $types[$i] === T_DOLLAR_OPEN_CURLY_BRACES) {
+                $open[] = $i;
+            } elseif ($text === '}') {
+                $openedBy[$i] = array_pop($open);
+                if ($open === []) {
+                    return $calls;
+                }
+            } elseif (in_array($types[$i], [T_EVAL, T_INCLUDE, T_INCLUDE_ONCE, T_REQUIRE, T_REQUIRE_ONCE, T_CLOSE_TAG], true)
+                || $text === '`' || $text === '$' || preg_match('~^\$(?:globals|_[a-z]+)$~D', $text) || ($text === 'class' && $previous !== '::')) {
+                return null;
+            } elseif ($text === 'new' && $previous !== '->' && $previous !== '::') {
+                for ($class = '', $next = $i + 1; isset($texts[$next]) && preg_match('~^[\\\\\w]+$~D', $texts[$next]); ++$next) {
+                    $class = $texts[$next];
+                }
+                if (!preg_match('~(?:^|\\\\)(?:\w*exception|pdo|mysqli|sqlite3|self|static)$~D', $class)) {
+                    return null;
+                }
+                $calls[] = 'new ' . substr((string) strrchr('\\' . $class, '\\'), 1);
+            } elseif ($text !== '' && substr($text, -1) === '=' && !in_array($text, ['==', '===', '!=', '!==', '<=', '>='], true)) {
+                $stores = $stores || $previous === ']' || in_array($texts[$i - 2], ['->', '::'], true);
+            } elseif ($text === '(') {
+                if ($previous === '}') {
+                    // $object->{$name}() passes on, but $this->{$name}() can be anything.
+                    $brace = $openedBy[$i - 1];
+                    if (!in_array($texts[$brace - 1], ['->', '?->'], true) || $texts[$brace - 2] === '$this') {
+                        return null;
+                    }
+                } elseif ($types[$i - 1] === T_VARIABLE) {
+                    if (!in_array($texts[$i - 2], ['->', '?->'], true) || $texts[$i - 3] === '$this') {
+                        return null;
+                    }
+                } elseif (in_array($previous, [')', ']', '"'], true)) {
+                    return null;
+                } elseif (preg_match('~^[\\\\\w]+$~D', $previous)) {
+                    for ($name = $i - 1; $texts[$name - 1] === '\\' || ($texts[$name] === '\\' && $types[$name - 1] === T_STRING); --$name) {
+                    }
+                    $called = substr((string) strrchr('\\' . $previous, '\\'), 1);
+                    $operator = $texts[$name - 1];
+                    $object = $texts[$name - 2] ?? '';
+                    if ($operator === 'new') {
+                        continue;
+                    }
+                    if ($operator === '->' || $operator === '?->' || $operator === '::') {
+                        $own = in_array($object, ['$this', 'self', 'static', 'parent'], true);
+                        if (!$own && (($operator === '::' && !preg_match('~' . self::DATABASE_NAME . '~', $object))
+                            || !preg_match('~^(?:exec|\w*query\w*|(?:prepare|execute|fetch|bind|close|begin|last|affected|row|num|error|quote|get|set|is|connect|log|add|start|stop|free|insert|update|delete|select|result|check|has|real_)\w*|commit|rollback|\w*escape\w*|intransaction|debug|info|notice|warning|changes|reset|ping|count)$~D', $called))) {
+                            return null;
+                        }
+                    } elseif ($called === 'call_user_func' || $called === 'call_user_func_array') {
+                        // Only [$object, $name] with another object passes on.
+                        $first = ($texts[$i + 1] ?? '') === '[' ? $i + 2 : (($texts[$i + 1] ?? '') === 'array' ? $i + 3 : 0);
+                        if ($first === 0 || !isset($texts[$first + 1]) || $types[$first] !== T_VARIABLE || ($texts[$first] === '$this' && $texts[$first + 1] === ',')) {
+                            return null;
+                        }
+                    } elseif ($operator === 'function' || (!in_array($types[$i - 1], [T_IF, T_ELSEIF, T_WHILE, T_FOR, T_FOREACH, T_SWITCH, T_CATCH, T_ISSET, T_UNSET, T_EMPTY, T_ARRAY, T_LIST, T_RETURN, T_ECHO, T_FUNCTION, T_USE, T_EXIT, T_LOGICAL_AND, T_LOGICAL_OR, T_INSTANCEOF, T_STATIC, T_THROW], true)
+                        && !preg_match('~^(?:fn|match|[lr]?trim|strlen|strto(?:lower|upper)|str(?:r|i)?pos|substr|str_replace|preg_(?:match|replace|quote)|v?sprintf|implode|explode|count|func_(?:get_args|num_args)|array_(?:merge|shift|unshift|slice|values|keys|pop|push)|in_array|is_[a-z]+|method_exists|property_exists|microtime|hrtime|time|date|intval|floatval|strval|max|min|round|addslashes|error_log|trigger_error|esc_sql|(?:mysqli|pg|sqlite)_\w+|curl_(?:exec|error|errno|close|reset|init|getinfo|setopt|setopt_array)|defined|json_(?:en|de)code|http_build_query|curl_multi_\w+|is_wp_error|wp_remote_\w+|php_uname|serialize|var_export|__|esc_html(?:__)?)$~D', $called))) {
+                        return null;
+                    }
+                    $calls[] = $called;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Check with the PHP tokenizer that every given .exec() call is page script, also when PHP prints it from quoted text.
+     *
+     * @param array<int,bool> $offsets
+     */
+    private function areScriptCalls(string $contents, array $offsets): bool
+    {
+        if (strlen($contents) > 262144 || !function_exists('token_get_all') || preg_match('~\b(?:eval|assert|create_function|__halt_compiler)\s*\(~i', $contents)) {
+            return false;
+        }
+        $offsets = array_keys($offsets);
+        $next = 0;
+        $quotedCall = false;
+        $quotedPhp = false;
+        $position = 0;
+        foreach (@token_get_all($contents) as $token) {
+            $text = is_array($token) ? $token[1] : $token;
+            $end = $position + strlen($text);
+            $quoted = is_array($token) && in_array($token[0], [T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE], true);
+            // Quoted PHP code is a file that this code writes, such as a dropped shell.
+            $quotedPhp = $quotedPhp || ($quoted && preg_match('~<\?(?!xml\b)|\?php\b|\$_(?:GET|POST|REQUEST|COOKIE)\b|\bdefine\s*\(\s*\\\\?[\'"]\w+\\\\?[\'"]\s*,\s*(?![\[f])~i', $text));
+            for (; isset($offsets[$next]) && $offsets[$next] < $end; ++$next) {
+                $inside = $offsets[$next] - $position;
+                // "<?" inside page text can be PHP code when short tags are on for visitors.
+                if (!$quoted && (!is_array($token) || $token[0] !== T_INLINE_HTML || strpos($text, '<?') !== false)) {
+                    return false;
+                }
+                // 'a'.exec() is PHP: text in JavaScript has no exec() method.
+                if ($quoted && (preg_match('~.[\'"]\s*\.\s*$~sD', substr($text, max(0, $inside - 64), min(64, $inside)))
+                    || !$this->hasScriptArgument($text, $inside))) {
+                    return false;
+                }
+                $quotedCall = $quotedCall || $quoted;
+            }
+            $position = $end;
+        }
+
+        return $next === count($offsets) && !($quotedCall && $quotedPhp);
+    }
+
+    /** Quoted .exec() is page script when it reads a script value, such as exec(location.href) or exec($(this).val()). */
+    private function hasScriptArgument(string $text, int $offset): bool
+    {
+        $value = '(?:(?:\$|jQuery)\s*\(\s*(?:this|[a-z]\w*|\\\\?[\'"][^\'"$\\\\]*\\\\?[\'"])\s*\)|[a-z_]\w*)'
+            . '(?:\s*\.\s*(?:(?:toString|val|attr|text|html|data|prop|getAttribute|toLowerCase|toUpperCase|replace|slice|charAt|item)\s*\([^()$]*\)|[a-z_][\w$]*(?!\s*\())|\[[\w.+\s-]*\])*+';
+        if (preg_match('~\Gexec\s*\(\s*(?:' . $value . '\s*(?:[),+]|\|\|)|(?:String|(?:de|en)codeURI(?:Component)?|unescape)\s*\()~i', $text, $match, 0, $offset)) {
+            return true;
+        }
+
+        // The page script gets its value from PHP: only clear page script around it counts.
+        return preg_match('~\Gexec\s*\(\s*\\\\?[\'"]?\s*[\'"]?$~iD', $text, $match, 0, $offset) === 1
+            && preg_match('~<script\b|\b(?:var|let|const)\s+\w+\s*=|\bfunction\s*\w*\s*\(|\bnew\s+RegExp\b~i', $text) === 1
+            && !preg_match('~\b(?:echo|print)\b~i', $text);
     }
 
     private function hasObfuscationPattern(string $contents): bool
@@ -1051,14 +1455,14 @@ final class ScanRuleEngine
         return count($matches[0]) >= 8;
     }
 
-    private function hasWebshellIndicator(string $contents): bool
+    private function hasWebshellIndicator(string $contents, bool $completeFile): bool
     {
         if ($this->hasWebshellName($contents)) {
             return true;
         }
 
         if (preg_match('~\$_(?:GET|POST|REQUEST|COOKIE)\s*\[\s*["](?:cmd|command|exec|shell|pass|pwd|0)["]\s*\]~i', $contents)
-            && preg_match('~\b(?:shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $contents)
+            && $this->callsSystemCommand($contents, $completeFile)
         ) {
             return true;
         }
@@ -1200,11 +1604,29 @@ final class ScanRuleEngine
 
     private function hasFakePluginHeader(string $path, string $contents): bool
     {
-        if (strpos($path, 'wp-content/plugins/') === 0) {
-            return false;
+        return !$this->isPluginFolder($path) && (bool) preg_match('~(?:^|/\*)\s*Plugin\s+Name\s*:~im', $contents);
+    }
+
+    /** Plugin and must-use plugin folders of this site, or of another WordPress installed in a subfolder. */
+    private function isPluginFolder(string $path): bool
+    {
+        if (preg_match('~^(.*?)wp-content/(?:mu-)?plugins/~', $path, $match)
+            && preg_match('~(?:^|/)(?:wp-(?:content|admin|includes)|uploads)/~i', $match[1]) !== 1
+            && ($match[1] === '' || substr($match[1], -1) === '/')) {
+            return true;
+        }
+        $root = self::normalizePath(WordPressPaths::root());
+        foreach ([WordPressPaths::pluginParentDir(), defined('WPMU_PLUGIN_DIR') ? (string) WPMU_PLUGIN_DIR : ''] as $folder) {
+            $folder = rtrim(self::normalizePath($folder), '/');
+            if ($root !== '' && strpos($folder, $root . '/') === 0) {
+                $folder = substr($folder, strlen($root) + 1);
+            }
+            if ($folder !== '' && $folder !== $root && strpos($path, $folder . '/') === 0) {
+                return true;
+            }
         }
 
-        return (bool) preg_match('~(?:^|/\*)\s*Plugin\s+Name\s*:~im', $contents);
+        return false;
     }
 
     private function hasMaliciousCronRegistration(string $contents): bool
