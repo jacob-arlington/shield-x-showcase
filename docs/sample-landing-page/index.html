@@ -1,0 +1,594 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SHIELD-X - Shared-Hosting WordPress Security Toolkit</title>
+  <meta name="description" content="A SearchWP-inspired sample landing page for SHIELD-X, a local-first WordPress security plugin built for shared hosting.">
+  
+  <!-- SEO & Social Meta Tags -->
+  <link rel="canonical" href="https://shield-x.example.com/" />
+  <meta property="og:title" content="SHIELD-X - Shared-Hosting WordPress Security Toolkit">
+  <meta property="og:description" content="Protect WordPress locally, without server daemons or a cloud account. A practical security console for shared hosting.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://shield-x.example.com/">
+  <meta property="og:image" content="https://shield-x.example.com/assets/shield-x-dashboard-new.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="SHIELD-X - Shared-Hosting WordPress Security Toolkit">
+  <meta name="twitter:description" content="Protect WordPress locally, without server daemons or a cloud account. A practical security console for shared hosting.">
+  <meta name="twitter:image" content="https://shield-x.example.com/assets/shield-x-dashboard-new.png">
+  <meta name="robots" content="index, follow">
+
+  <!-- Structured Data (JSON-LD) -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "SHIELD-X",
+    "operatingSystem": "WordPress",
+    "applicationCategory": "SecurityApplication",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "description": "A local-first WordPress security plugin built for shared hosting.",
+    "aggregateRating": {
+      "@type": "AggregateRating",
+      "ratingValue": "5.0",
+      "ratingCount": "1"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/png" href="assets/shield-x-logo.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header" data-site-header>
+    <a class="brand" href="#top" aria-label="SHIELD-X home">
+      <span class="brand-mark"><img src="assets/shield-x-logo.png" alt="" aria-hidden="true"></span>
+    </a>
+    <nav class="main-nav" aria-label="Primary navigation" data-main-nav>
+      <a href="#workflow">How</a>
+      <a href="#why">Why</a>
+      <a href="#features">Feature</a>
+      <a href="#pricing">Pricing</a>
+      <a href="#faq">FAQ</a>
+      <a href="#contact">Contact</a>
+    </nav>
+    <div class="header-actions">
+      <a class="button button-small button-primary" href="#pricing">Get Lifetime License</a>
+      <button class="nav-toggle" type="button" aria-label="Open menu" aria-expanded="false" data-nav-toggle>
+        <i data-lucide="menu" aria-hidden="true"></i>
+      </button>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero section-shell fade-in">
+      <p class="eyebrow">WordPress security for shared hosting</p>
+      <h1>Real WordPress security for sites you don't fully control.</h1>
+      <p class="hero-copy">SHIELD-X is a local-first WordPress security plugin built for shared hosting. A bundled WAF with Log / Learning / Enforce modes, file & database scanner with official WordPress.org core/plugin hash compare, TOTP 2FA, hardening, filesystem lockdown, restore points, and DB backups — all running in PHP, no server daemon, no required cloud account.</p>
+      <div class="hero-actions" aria-label="Hero calls to action">
+        <a class="button button-primary" href="#pricing">
+          Get Lifetime License
+        </a>
+        <a class="button button-secondary" href="#pricing">
+          Get Started
+        </a>
+      </div>
+      <div class="trust-row" aria-label="Project highlights">
+        <span><i data-lucide="check-circle-2" aria-hidden="true"></i>WordPress 6.2+</span>
+        <span><i data-lucide="check-circle-2" aria-hidden="true"></i>PHP 7.4+</span>
+        <span><i data-lucide="check-circle-2" aria-hidden="true"></i>GPLv3</span>
+        <span><i data-lucide="check-circle-2" aria-hidden="true"></i>Local-first</span>
+        <span><i data-lucide="check-circle-2" aria-hidden="true"></i>Tested up to WP 7.0</span>
+      </div>
+
+      <figure class="product-frame">
+        <div class="frame-header">
+          <span class="dot red"></span>
+          <span class="dot yellow"></span>
+          <span class="dot green"></span>
+        </div>
+        <img src="https://xerotact.com/assets/shield-x-dashboard-new.png" alt="SHIELD-X dashboard showing safe normal mode, 96% readiness score, and 30-day incident chart" loading="lazy">
+      </figure>
+    </section>
+
+    <section class="logos-band fade-in" aria-label="Compatibility highlights">
+      <div class="section-shell logos-shell">
+        <span>Built for practical WordPress operators</span>
+        <strong>Self-hosted WordPress</strong>
+        <strong>Shared hosting</strong>
+        <strong>WP-CLI</strong>
+        <strong>Local backups</strong>
+        <strong>Optional advisory feeds</strong>
+      </div>
+    </section>
+
+    <section class="section-shell split-section fade-in">
+      <div class="section-intro">
+        <p class="eyebrow">The problem</p>
+        <h2>Real protection for shared hosting.</h2>
+        <p>Most security plugins assume you own the server. Shared-hosting admins get an <code>.htaccess</code> they can't always touch, no shell, no daemons, and a hosting support team that won't install ModSecurity for you. SHIELD-X is built for that exact world — every protection runs in PHP, every change is previewed, every risky action gets a restore point and a database backup.</p>
+      </div>
+      <div class="feature-grid">
+        <article class="feature-card">
+          <span class="icon-pill"><i data-lucide="shield-alert" aria-hidden="true"></i></span>
+          <h3>1. WAF with three modes</h3>
+          <p>A bundled rule set with <code>log_only</code>, <code>learning</code>, and <code>enforce</code> modes. Per-rule actions, manual lists, plus a temporary block store with expiry.</p>
+        </article>
+        <article class="feature-card">
+          <span class="icon-pill"><i data-lucide="scan-line" aria-hidden="true"></i></span>
+          <h3>2. Smart File Scanner</h3>
+          <p>3-stage check. Triggers an Official Core/Plugin Compare by downloading the matching release from WP.org and hashing it.</p>
+        </article>
+        <article class="feature-card">
+          <span class="icon-pill"><i data-lucide="database" aria-hidden="true"></i></span>
+          <h3>3. Database Scanner</h3>
+          <p>Scans options, posts, widgets, cron hooks, redirects, and stored scripts. Every remediation action creates a backup first.</p>
+        </article>
+        <article class="feature-card">
+          <span class="icon-pill"><i data-lucide="radar" aria-hidden="true"></i></span>
+          <h3>4. Vulnerability Scanner</h3>
+          <p>Detects updates and abandoned plugins using the WPVulnerability API or a custom JSON feed. Generates virtual patch recommendations.</p>
+        </article>
+        <article class="feature-card">
+          <span class="icon-pill"><i data-lucide="fingerprint" aria-hidden="true"></i></span>
+          <h3>5. Login Security & Recovery</h3>
+          <p>TOTP 2FA, lockout rules, and an Emergency Recovery URL at <code>/shieldx-recovery</code> that is throttled and session-bound.</p>
+        </article>
+        <article class="feature-card">
+          <span class="icon-pill"><i data-lucide="lock-keyhole" aria-hidden="true"></i></span>
+          <h3>6. Hardening & Lockdown</h3>
+          <p>Stealth admin gate, signature removal, SSL enforcement, and Lockdown blocks direct PHP access in critical directories.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="proof-section fade-in">
+      <div class="section-shell proof-grid">
+        <div class="proof-card proof-card-large">
+          <span class="stat">WP-CLI</span>
+          <strong>Power-user integration</strong>
+          <p>Manage everything directly from your terminal:</p>
+          <div style="font-family: monospace; color: #ffffff; margin-top: 12px; font-size: 14px; line-height: 1.6;">
+            <div>$ wp shield-x status</div>
+            <div>$ wp shield-x waf mode enforce</div>
+            <div>$ wp shield-x scan --type=file</div>
+            <div>$ wp shield-x log rotate</div>
+          </div>
+        </div>
+        <div class="proof-card">
+          <span class="stat">Local</span>
+          <strong>Data stays on the site</strong>
+          <p>Visitor profiler records, WAF logs, scanner findings, backups, restore points, and recovery tokens stay local by default.</p>
+        </div>
+        <div class="proof-card">
+          <span class="stat">Cron</span>
+          <strong>Automated tasks</strong>
+          <p>File, database, vulnerability, backup, and restore-point jobs all run via WP-Cron with safe schedules.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="why" class="section-shell reasons-section fade-in">
+      <div class="centered-intro">
+        <p class="eyebrow">Why professionals choose SHIELD-X</p>
+        <h2 class="heart-heading" aria-label="Top 7 reasons why WordPress professionals love SHIELD-X">Top 7 reasons why WordPress professionals <span><i data-lucide="heart" aria-hidden="true"></i></span> SHIELD-X</h2>
+        <p>Engineered for technical administrators and developers who demand complete control, robust automation, and shared-hosting compatibility.</p>
+      </div>
+
+      <div class="top-reasons-grid" aria-label="Top 7 SHIELD-X reasons">
+        <article class="top-reason-card top-reason-card-featured">
+          <span class="reason-number">01</span>
+          <i data-lucide="terminal-square" aria-hidden="true"></i>
+          <h3>Full WP-CLI Control</h3>
+          <p>Manage scans, WAF rules, lockouts, database backups, and check security statuses directly from the command line.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">02</span>
+          <i data-lucide="network" aria-hidden="true"></i>
+          <h3>Vulnerability Intelligence</h3>
+          <p>Integrates with the WPVulnerability API and custom JSON feeds to inventory components and recommend virtual patches.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">03</span>
+          <i data-lucide="power-off" aria-hidden="true"></i>
+          <h3>MU Boot Killswitch</h3>
+          <p>Optional private Recovery layers add early heartbeat checks and rollback support without bundling helper code in the WordPress.org package.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">04</span>
+          <i data-lucide="lock-keyhole" aria-hidden="true"></i>
+          <h3>Filesystem Lockdown</h3>
+          <p>Prevent unauthorized direct PHP execution and enforce read-only policies on critical paths, fully reversible on demand.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">05</span>
+          <i data-lucide="git-commit-horizontal" aria-hidden="true"></i>
+          <h3>Core File Comparison</h3>
+          <p>Automatically downloads official WordPress release archives to accurately verify if core files have been modified or compromised.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">06</span>
+          <i data-lucide="server-cog" aria-hidden="true"></i>
+          <h3>Built for Shared Hosting</h3>
+          <p>Fails safely. No root access required. Fully functional even when hosts block standard directives or limit permissions.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">07</span>
+          <i data-lucide="shield-check" aria-hidden="true"></i>
+          <h3>Log, Learn, then Enforce</h3>
+          <p>Never lock yourself out. Our WAF and hardening modules start in learning modes, letting you review traffic before enforcing rules.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="admin-experience" class="section-shell reasons-section fade-in">
+      <div class="centered-intro">
+        <p class="eyebrow">System & Admin Experience</p>
+        <h2 class="heart-heading" aria-label="System & Admin Experience">Everything you need, visible at a glance.</h2>
+      </div>
+
+      <div class="admin-grid" aria-label="System features">
+        <article class="top-reason-card">
+          <span class="reason-number">01</span>
+          <i data-lucide="check-square" aria-hidden="true"></i>
+          <h3>Setup Assistant</h3>
+          <p>A single hero card shows "X of Y complete &middot; NN% baseline" plus a "Last applied" timestamp so you always know which posture your site is in.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">02</span>
+          <i data-lucide="layout-dashboard" aria-hidden="true"></i>
+          <h3>Overview Dashboard</h3>
+          <p>A single screen with: readiness score, 24h WAF hits, hit rate, enabled rules, open scanner issues, locked identities, and 2FA-pending admins.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">03</span>
+          <i data-lucide="clock" aria-hidden="true"></i>
+          <h3>External Cron Support</h3>
+          <p>Jobs can be triggered externally over a signed token endpoint with 60s throttling to guarantee background tasks run.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">04</span>
+          <i data-lucide="history" aria-hidden="true"></i>
+          <h3>Backups & Incident Timeline</h3>
+          <p>Scheduled DB backups, restore points, log rotation, and an Incident Timeline recording logins, blocks, and core changes.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">05</span>
+          <i data-lucide="server" aria-hidden="true"></i>
+          <h3>System Compatibility</h3>
+          <p>The System page flags missing PHP extensions — OpenSSL, PCRE, JSON, ZipArchive — before you turn on a feature that needs them.</p>
+        </article>
+        <article class="top-reason-card">
+          <span class="reason-number">06</span>
+          <i data-lucide="life-buoy" aria-hidden="true"></i>
+          <h3>Recovery Add-on</h3>
+          <p>Private recovery layers can add an MU bridge, early WAF heartbeat, and CLI runner when a site owner explicitly installs them.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="auto-setup-section fade-in">
+      <div class="auto-setup-container">
+        <div class="auto-setup-header">
+          <div>
+            <h2>Three modes, one screen</h2>
+            <p>Choose the exact operational profile your site needs.</p>
+          </div>
+          <div class="last-applied">
+            Last applied: Normal Mode at 2026-06-27 09:44:55
+          </div>
+        </div>
+        <div class="auto-setup-grid">
+          <article class="setup-card">
+            <p class="setup-eyebrow">BALANCED PROTECTION</p>
+            <h3>Normal Mode</h3>
+            <p>Learning firewall, safe hardening, daily scans, and 30-day log rotation.</p>
+            <p><strong>WAF:</strong> Learning<br><strong>Scans:</strong> Daily<br><strong>Logs:</strong> 30 days<br><strong>Lockout:</strong> 5 fails / 15m</p>
+            <button class="button button-secondary">Review Normal Mode</button>
+          </article>
+          <article class="setup-card">
+            <p class="setup-eyebrow">STRICT DAILY OPERATION</p>
+            <h3>Extreme Mode</h3>
+            <p>Strict enforcement, aggressive scanning, shorter log retention, and rapid lockouts.</p>
+            <p><strong>WAF:</strong> Enforce (critical)<br><strong>Scans:</strong> Twice daily<br><strong>Logs:</strong> 14 days<br><strong>Lockout:</strong> 3 fails / 30m</p>
+            <button class="button button-secondary">Review Extreme Mode</button>
+          </article>
+          <article class="setup-card setup-card-danger">
+            <p class="setup-eyebrow">INCIDENT RESPONSE POSTURE</p>
+            <h3>Panic Mode</h3>
+            <p>Total lockdown posture. Enforces all rules, scans hourly, and locks out immediately.</p>
+            <p><strong>WAF:</strong> Enforce (all)<br><strong>Scans:</strong> Hourly<br><strong>Logs:</strong> 7 days<br><strong>Lockout:</strong> 2 fails / 60m</p>
+            <button class="button button-secondary">Review Panic Mode</button>
+          </article>
+        </div>
+      </div>
+    </section>
+
+
+
+    <section id="who" class="section-shell workflow-section fade-in">
+      <div class="workflow-copy">
+        <p class="eyebrow">Who it's for</p>
+        <h2>Built for technical operators.</h2>
+        <p>Engineered for professionals who demand complete control, robust automation, and shared-hosting compatibility.</p>
+      </div>
+      <div class="timeline">
+        <article>
+          <span><i data-lucide="server" aria-hidden="true"></i></span>
+          <h3>Shared-hosting site owners</h3>
+          <p>Who can't install a real WAF daemon.</p>
+        </article>
+        <article>
+          <span><i data-lucide="users" aria-hidden="true"></i></span>
+          <h3>Agencies</h3>
+          <p>Running dozens of WP sites that need a safe, reviewable baseline.</p>
+        </article>
+        <article>
+          <span><i data-lucide="hammer" aria-hidden="true"></i></span>
+          <h3>DIY admins</h3>
+          <p>Who want real protection without a SaaS bill.</p>
+        </article>
+        <article>
+          <span><i data-lucide="stethoscope" aria-hidden="true"></i></span>
+          <h3>Incident responders</h3>
+          <p>Who need Panic Mode + an Emergency Recovery URL.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="pricing" class="section-shell pricing-section fade-in">
+      <div class="centered-intro">
+        <p class="eyebrow">Pricing</p>
+        <h2>Simple, transparent pricing.</h2>
+        <p>Choose the plan that best fits your WordPress security needs.</p>
+      </div>
+      <div class="pricing-grid">
+        <div class="pricing-card">
+          <h3>Annual Plan</h3>
+          <div class="price">
+            <span class="currency">$</span><span class="amount">60</span><span class="period">/year</span>
+          </div>
+          <ul class="pricing-features">
+            <li><i data-lucide="check" aria-hidden="true"></i> All security modules</li>
+            <li><i data-lucide="check" aria-hidden="true"></i> 1 site license</li>
+            <li><i data-lucide="check" aria-hidden="true"></i> Local data storage</li>
+            <li><i data-lucide="check" aria-hidden="true"></i> Priority support</li>
+          </ul>
+          <a class="button button-secondary" href="#checkout">Get Started</a>
+        </div>
+        <div class="pricing-card pricing-card-featured">
+          <div class="featured-badge">Best Value</div>
+          <h3>Lifetime License</h3>
+          <div class="price">
+            <span class="currency">$</span><span class="amount">300</span><span class="period">/lifetime</span>
+          </div>
+          <ul class="pricing-features">
+            <li><i data-lucide="check" aria-hidden="true"></i> All security modules</li>
+            <li><i data-lucide="check" aria-hidden="true"></i> 1 site license</li>
+            <li><i data-lucide="check" aria-hidden="true"></i> Local data storage</li>
+            <li><i data-lucide="check" aria-hidden="true"></i> Lifetime support & updates</li>
+          </ul>
+          <a class="button button-primary" href="#checkout">Get Lifetime License</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="privacy-band fade-in">
+      <div class="section-shell privacy-grid">
+        <div>
+          <p class="eyebrow">Privacy & Telemetry</p>
+          <h2>No phone home.</h2>
+          <p>We believe security tools should protect data, not collect it. SHIELD-X explicitly avoids telemetry, user tracking, or hidden cloud syncs.</p>
+        </div>
+        <div class="privacy-card">
+          <i data-lucide="shield-check" aria-hidden="true"></i>
+          <strong>Explicit and opt-in</strong>
+          <p>Any external requests (like vulnerability database lookups) are strictly opt-in and clearly documented.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="testimonials" class="section-shell testimonials-section fade-in">
+      <div class="centered-intro">
+        <p class="eyebrow">Wall of Love</p>
+        <h2>Trusted by WordPress professionals.</h2>
+      </div>
+      <div class="carousel-container" id="testimonialCarousel">
+        <div class="carousel-track">
+          <article class="carousel-slide">
+            <div class="testimonial-author">
+              <div class="author-avatar">J</div>
+              <div>
+                <strong>Jacob M.</strong>
+                <span>Lead Developer</span>
+              </div>
+            </div>
+            <p>"Finally, a security plugin that treats us like adults. The WP-CLI integration alone saves my team hours every week."</p>
+          </article>
+          <article class="carousel-slide">
+            <div class="testimonial-author">
+              <div class="author-avatar">S</div>
+              <div>
+                <strong>Sarah L.</strong>
+                <span>Agency Owner</span>
+              </div>
+            </div>
+            <p>"The ability to preview database remediation SQL before it runs is a game-changer for our high-traffic client sites."</p>
+          </article>
+          <article class="carousel-slide">
+            <div class="testimonial-author">
+              <div class="author-avatar">M</div>
+              <div>
+                <strong>Marcus T.</strong>
+                <span>Systems Administrator</span>
+              </div>
+            </div>
+            <p>"The fact that everything runs locally without a cloud account is exactly what our compliance team needed. Panic Mode is brilliant."</p>
+          </article>
+          <article class="carousel-slide">
+            <div class="testimonial-author">
+              <div class="author-avatar">E</div>
+              <div>
+                <strong>Elena R.</strong>
+                <span>Freelance Developer</span>
+              </div>
+            </div>
+            <p>"I manage 30+ sites on shared hosting. SHIELD-X's scanner gives me the peace of mind that core files haven't been touched."</p>
+          </article>
+          <article class="carousel-slide">
+            <div class="testimonial-author">
+              <div class="author-avatar">D</div>
+              <div>
+                <strong>David K.</strong>
+                <span>Security Consultant</span>
+              </div>
+            </div>
+            <p>"Finally, a tool that doesn't just block blindly. The logging and learning phase makes tuning the WAF completely painless."</p>
+          </article>
+        </div>
+        
+        <div class="carousel-controls">
+          <button class="carousel-button prev" aria-label="Previous">&larr;</button>
+          <div class="carousel-dots"></div>
+          <button class="carousel-button next" aria-label="Next">&rarr;</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section-shell faq-section fade-in">
+      <div class="faq-intro">
+        <p class="eyebrow">Frequently asked questions</p>
+        <h2>Questions before you install?</h2>
+      </div>
+      <div class="faq-list" data-faq-list>
+        <article class="faq-item">
+          <button type="button" aria-expanded="true">
+            Do I need a cloud account?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>No. Vulnerability feeds are optional and configurable per site; everything else is local.</p>
+          </div>
+        </article>
+        <article class="faq-item">
+          <button type="button" aria-expanded="false">
+            Does the WAF block traffic out of the box?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>No. Default mode is <code>log_only</code>. Move to Learning, review hits, then Enforce.</p>
+          </div>
+        </article>
+        <article class="faq-item">
+          <button type="button" aria-expanded="false">
+            Can it really run on shared hosting?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>Yes — it's PHP-only. Some advanced hardening (filesystem Lockdown, auto_prepend_file) depends on host permissions and is previewed before being applied.</p>
+          </div>
+        </article>
+        <article class="faq-item">
+          <button type="button" aria-expanded="false">
+            What if a hardening change breaks my site?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>Every change is previewed, reversible, and a restore point is attempted first.</p>
+          </div>
+        </article>
+        <article class="faq-item">
+          <button type="button" aria-expanded="false">
+            Will it conflict with my other plugins?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>The plugin whitelist intentionally refuses to whitelist sensitive paths, and a per-request WAF assessment runs first so you're not double-evaluating.</p>
+          </div>
+        </article>
+        <article class="faq-item">
+          <button type="button" aria-expanded="false">
+            How does the Emergency Recovery work?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>A signed token URL is throttled, requires 2FA, binds to IP, and uses a one-time session for the apply step.</p>
+          </div>
+        </article>
+        <article class="faq-item">
+          <button type="button" aria-expanded="false">
+            What about my visitor data?
+            <i data-lucide="chevron-down" aria-hidden="true"></i>
+          </button>
+          <div class="faq-answer">
+            <p>The User Profiler is opt-in, sets a first-party cookie, and stores 30 days of metadata locally. Disable it anytime.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="final-cta section-shell fade-in">
+      <div>
+        <p class="eyebrow">Ready for a safer baseline?</p>
+        <h2>WordPress security that respects your expertise.</h2>
+        <p>Install from your WP admin or download the ZIP manually. GPLv3.</p>
+      </div>
+      <div class="final-actions">
+        <a class="button button-primary" href="#pricing">
+          Get Lifetime License
+        </a>
+      </div>
+    </section>
+
+    <section id="contact" class="contact-section fade-in">
+      <div class="contact-grid">
+        <div class="contact-content">
+          <p class="eyebrow contact-eyebrow">CONTACT US</p>
+          <h2>Feel free to reach out to us if you need any additional information.</h2>
+        </div>
+        <form class="contact-form">
+          <div class="form-group">
+            <input type="text" placeholder="Full Name *" required aria-label="Full Name">
+          </div>
+          <div class="form-group">
+            <input type="email" placeholder="Email Address *" required aria-label="Email Address">
+          </div>
+          <div class="form-group">
+            <input type="text" placeholder="Subject *" required aria-label="Subject">
+          </div>
+          <div class="form-group">
+            <textarea placeholder="Your Message *" rows="5" required aria-label="Your Message"></textarea>
+          </div>
+          <button type="submit" class="button contact-submit">Find out more</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="section-shell footer-grid">
+      <a class="brand" href="#top" aria-label="SHIELD-X home">
+        <span class="brand-mark"><img src="assets/shield-x-logo.png" alt="" aria-hidden="true"></span>
+      </a>
+      <p>&copy; 2026 xerotact.com. All rights reserved.</p>
+      <nav aria-label="Footer navigation">
+        <a href="#why">Why</a>
+        <a href="#who">Who</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#faq">FAQ</a>
+        <a href="#contact">Contact</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>

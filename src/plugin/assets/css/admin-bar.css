@@ -1,0 +1,35 @@
+#wpadminbar #wp-admin-bar-shieldx-status > .ab-item {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+
+#wpadminbar #wp-admin-bar-shieldx-status .ab-icon {
+  height: 20px;
+  line-height: 20px;
+  margin: 0;
+  position: static;
+  width: 20px;
+}
+
+#wpadminbar #wp-admin-bar-shieldx-status .ab-label {
+  line-height: 32px;
+}
+
+#wpadminbar #wp-admin-bar-shieldx-status .shieldx-adminbar-state {
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 6px;
+}
+
+#wpadminbar #wp-admin-bar-shieldx-status .shieldx-adminbar-state--is-active {
+  border-color: rgba(65, 214, 126, 0.55);
+  color: #8df5b1;
+}
+
+#wpadminbar #wp-admin-bar-shieldx-status .shieldx-adminbar-state--needs-attention {
+  border-color: rgba(252, 191, 73, 0.6);
+  color: #ffd166;
+}

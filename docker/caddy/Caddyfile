@@ -1,0 +1,75 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+# A stale permanent redirect is stored by the browser, not the server. This
+# development-only endpoint lets the affected browser clear just its HTTP cache
+# without deleting cookies, login state, local storage, or WordPress data.
+(shieldx_browser_cache_reset) {
+	@shieldx_browser_cache_reset path /.well-known/shieldx-clear-browser-cache
+	handle @shieldx_browser_cache_reset {
+		header Clear-Site-Data "\"cache\""
+		header Cache-Control "no-store, max-age=0"
+		header Pragma "no-cache"
+		respond "Browser cache cleared. Reopen https://localhost:8080/." 200
+	}
+}
+
+# A direct Docker request that includes the public hostname and a port must
+# canonicalize to the browser-facing URL. Existing HTTP tunnel traffic is
+# retained during the TLS migration only when Cloudflare supplied its HTTPS
+# forwarding header.
+http://localhost:8080 {
+	import shieldx_browser_cache_reset
+
+	@tunnel_https header X-Forwarded-Proto https
+	handle @tunnel_https {
+		reverse_proxy wordpress:80 {
+			header_up Host localhost:8080
+			header_up X-Forwarded-Proto https
+		}
+	}
+	handle {
+		# Do not let a browser permanently remember a development-origin
+		# redirect. A stale 301 previously kept sending the bare public URL to
+		# the Docker port even after the origin configuration was corrected.
+		header Cache-Control "no-store, max-age=0"
+		header Pragma "no-cache"
+		redir https://localhost:8080{uri} 302
+	}
+}
+
+# Preserve the explicit local development route without exposing it publicly.
+http://localhost, http://127.0.0.1 {
+	import shieldx_browser_cache_reset
+
+	# The existing Cloudflare-managed route still targets this HTTP listener.
+	# Preserve the browser's original HTTPS scheme while forwarding to
+	# WordPress, so SHIELD-X does not redirect the canonical public URL to
+	# itself during the origin-TLS migration.
+	@tunnel_https header X-Forwarded-Proto https
+	handle @tunnel_https {
+		reverse_proxy wordpress:80 {
+			header_up Host localhost:8080
+			header_up X-Forwarded-Proto https
+		}
+	}
+	handle {
+		reverse_proxy wordpress:80
+	}
+}
+
+# Cloudflare Tunnel uses this TLS listener with the local CA certificate. The
+# public browser certificate remains Cloudflare's free edge certificate.
+https://localhost:8080 {
+	import shieldx_browser_cache_reset
+
+	tls internal
+	reverse_proxy wordpress:80 {
+		# cloudflared sends this header too. Replace it rather than appending a
+		# second value so WordPress and SHIELD-X can reliably detect HTTPS.
+		header_up Host localhost:8080
+		header_up X-Forwarded-Proto https
+	}
+}

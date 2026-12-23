@@ -1,0 +1,17 @@
+{
+  "name": "shield-x-e2e",
+  "description": "Playwright end-to-end checks for the SHIELD-X WordPress plugin.",
+  "private": true,
+  "scripts": {
+    "build:assets": "node scripts/minify-assets.mjs",
+    "test:e2e": "node node_modules/@playwright/test/cli.js test",
+    "test:e2e:headed": "node node_modules/@playwright/test/cli.js test --headed",
+    "test:e2e:ui": "node node_modules/@playwright/test/cli.js test --ui",
+    "playwright:install": "node node_modules/playwright/cli.js install chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "clean-css": "5.3.3",
+    "terser": "5.44.1"
+  }
+}

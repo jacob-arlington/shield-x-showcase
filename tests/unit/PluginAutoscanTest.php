@@ -1,0 +1,465 @@
+<?php
+
+declare(strict_types=1);
+
+namespace {
+    if (!function_exists('site_url')) {
+        function site_url($path = ''): string
+        {
+            return 'https://example.test/' . ltrim($path, '/');
+        }
+    }
+    if (!function_exists('get_transient')) {
+        function get_transient($key)
+        {
+            $record = $GLOBALS['shieldx_test_transients'][(string) $key] ?? null;
+            if (!is_array($record)) {
+                return false;
+            }
+
+            if ((int) ($record['expires'] ?? 0) > 0 && (int) $record['expires'] < time()) {
+                unset($GLOBALS['shieldx_test_transients'][(string) $key]);
+                return false;
+            }
+
+            return $record['value'] ?? false;
+        }
+    }
+
+    if (!function_exists('set_transient')) {
+        function set_transient($key, $value, $expiration = 0): bool
+        {
+            $GLOBALS['shieldx_test_transients'][(string) $key] = [
+                'value' => $value,
+                'expires' => $expiration ? time() + (int) $expiration : 0,
+            ];
+
+            return true;
+        }
+    }
+
+    if (!function_exists('current_user_can')) {
+        function current_user_can($capability): bool
+        {
+            $caps = $GLOBALS['shieldx_test_current_user_can'] ?? [];
+            if (is_array($caps)) {
+                return !empty($caps[(string) $capability]);
+            }
+
+            return !empty($caps);
+        }
+    }
+}
+
+namespace ShieldX\Tests {
+    use PHPUnit\Framework\TestCase;
+    use ShieldX\Core\Plugin;
+    use ShieldX\Security\HumanChallengeSettings;
+    use ShieldX\Security\MinimalWaf;
+    use ShieldX\Security\WafSettings;
+
+    final class PluginAutoscanTest extends TestCase
+    {
+        protected function setUp(): void
+        {
+            $GLOBALS['shieldx_test_transients'] = [];
+            $GLOBALS['shieldx_test_current_user_can'] = [];
+            $_SERVER['REMOTE_ADDR'] = '203.0.113.55';
+        }
+
+        protected function tearDown(): void
+        {
+            unset(
+                $GLOBALS['shieldx_test_transients'],
+                $GLOBALS['shieldx_test_current_user_can'],
+                $_SERVER['REMOTE_ADDR'],
+                $_SERVER['HTTP_X_SHIELD_X_TOKEN'],
+                $_SERVER['HTTP_X_SHIELDX_RECOVERY_TOKEN'],
+                $_POST['token'],
+                $_POST['action'],
+                $_POST['shieldx_recovery_step']
+            );
+        }
+
+        public function testAutoscanThrottleLimitsTokenGloballyAcrossRunnerTypes(): void
+        {
+            $class = new \ReflectionClass(Plugin::class);
+            $plugin = $class->newInstanceWithoutConstructor();
+            $settings = new \ReflectionProperty(Plugin::class, 'wafSettings');
+            if (PHP_VERSION_ID < 80100) {
+                $settings->setAccessible(true);
+            }
+            $settings->setValue($plugin, new WafSettings());
+
+            $method = new \ReflectionMethod(Plugin::class, 'autoscanThrottle');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            $first = $method->invoke($plugin, 'external-token', 'file');
+            $second = $method->invoke($plugin, 'external-token', 'backup');
+
+            self::assertFalse($first['limited']);
+            self::assertTrue($second['limited']);
+            self::assertGreaterThan(0, $second['retry_after']);
+        }
+
+        public function testAutoscanTokenComesFromHeaderOnlyByDefault(): void
+        {
+            $class = new \ReflectionClass(Plugin::class);
+            $plugin = $class->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod(Plugin::class, 'externalScanTokenFromRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertSame('', $method->invoke($plugin, '/index.php?shieldx_autoscan=query-token'));
+
+            $_SERVER['HTTP_X_SHIELD_X_TOKEN'] = 'header-token';
+            self::assertSame('header-token', $method->invoke($plugin, '/autoscan'));
+
+            unset($_SERVER['HTTP_X_SHIELD_X_TOKEN']);
+            self::assertSame('', $method->invoke($plugin, '/autoscan'));
+        }
+
+        public function testAutoscanQueryTokenIsAlwaysRejected(): void
+        {
+            $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod(Plugin::class, 'externalScanTokenFromRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertSame('', $method->invoke($plugin, '/index.php?shieldx_autoscan=query-token'));
+        }
+
+        public function testUnauthenticatedRecoveryAndExternalMarkersDoNotBypassInspection(): void
+        {
+            $requestMethod = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            $uriMethod = new \ReflectionMethod(Plugin::class, 'isEarlyStaticAssetBypassUri');
+            if (PHP_VERSION_ID < 80100) {
+                $requestMethod->setAccessible(true);
+                $uriMethod->setAccessible(true);
+            }
+
+            foreach ([
+                '/shieldx-recovery',
+                '/shieldx-challenge',
+                '/index.php?shieldx_recovery=1',
+                '/not-recovery?shieldx_recovery=1',
+                '/index.php?shieldx_autoscan=token',
+                '/index.php?shieldx_autobackup=token',
+                '/index.php?shieldx_autorestorepoint=token',
+                '/index.php?shieldx_autopulse=token',
+            ] as $uri) {
+                self::assertFalse($requestMethod->invoke(null, ['uri' => $uri]), $uri);
+                self::assertFalse($uriMethod->invoke(null, $uri), $uri);
+            }
+
+            $GLOBALS['shieldx_test_options'][HumanChallengeSettings::OPTION_NAME] = [
+                'provider' => 'cap',
+                'site_key' => 'sx-cap-test',
+            ];
+
+            self::assertTrue($requestMethod->invoke(null, ['uri' => '/index.php?shieldx_cap_site=sx-cap-test&shieldx_cap_action=/challenge']));
+            self::assertFalse($requestMethod->invoke(null, ['uri' => '/index.php?shieldx_cap_site=attacker']));
+            self::assertFalse($requestMethod->invoke(null, ['uri' => '/wp-login.php?shieldx_cap_site=%3Cb%3E']));
+            self::assertFalse($uriMethod->invoke(null, '/index.php?shieldx_cap_site=sx-cap-test&shieldx_cap_action=/challenge'));
+        }
+
+        public function testPhpPathInfoCannotInheritStaticAssetInspectionBypass(): void
+        {
+            $_SERVER['REQUEST_METHOD'] = 'GET';
+            $requestMethod = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            $uriMethod = new \ReflectionMethod(Plugin::class, 'isEarlyStaticAssetBypassUri');
+            if (PHP_VERSION_ID < 80100) {
+                $requestMethod->setAccessible(true);
+                $uriMethod->setAccessible(true);
+            }
+
+            $path = '/wp-content/uploads/evil.php/anything.css';
+
+            self::assertFalse($uriMethod->invoke(null, $path));
+            self::assertFalse($requestMethod->invoke(null, ['uri' => $path]));
+            self::assertTrue($uriMethod->invoke(null, '/tests/fixtures/wp-content/themes/inspection/style.css'));
+            self::assertTrue($requestMethod->invoke(null, ['uri' => '/tests/fixtures/wp-content/themes/inspection/style.css']));
+            self::assertFalse($uriMethod->invoke(null, '/tests/fixtures/wp-content/themes/inspection/style.css?ver=123&probe=<script>alert(1)</script>'));
+            self::assertFalse($requestMethod->invoke(null, ['uri' => '/tests/fixtures/wp-content/themes/inspection/style.css?ver=123&probe=<script>alert(1)</script>']));
+
+            $result = (new MinimalWaf(null, new WafSettings(['mode' => 'enforce'])))->evaluate([
+                'uri' => $path,
+                'query_string' => '',
+                'method' => 'GET',
+            ]);
+
+            self::assertTrue($result['matched']);
+            self::assertSame('block', $result['action']);
+            self::assertContains('SX-WAF-WP-CS-001', $result['rules']);
+        }
+
+        public function testOnlyBodylessStaticReadsAreExempt(): void
+        {
+            $asset = '/tests/fixtures/wp-content/themes/inspection/style.css';
+            $server = $_SERVER;
+            try {
+                unset($_SERVER['HTTP_TRANSFER_ENCODING'], $_SERVER['CONTENT_LENGTH']);
+                self::assertTrue(Plugin::isStaticAssetInspectionBypassUri($asset, 'HEAD'));
+                self::assertFalse(Plugin::isStaticAssetInspectionBypassUri($asset, 'POST'));
+                $_SERVER['CONTENT_LENGTH'] = '8';
+                self::assertFalse(Plugin::isStaticAssetInspectionBypassUri($asset, 'GET'));
+                $_SERVER['CONTENT_LENGTH'] = '0';
+                self::assertTrue(Plugin::isStaticAssetInspectionBypassUri($asset, 'GET'));
+                $_SERVER['HTTP_TRANSFER_ENCODING'] = 'chunked';
+                self::assertFalse(Plugin::isStaticAssetInspectionBypassUri($asset, 'GET'));
+            } finally {
+                $_SERVER = $server;
+            }
+        }
+
+        public function testEmergencyRecoveryOnlyRecognizesExactEndpointForms(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'isEmergencyRecoveryRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertTrue($method->invoke(null, '/shieldx-recovery'));
+            self::assertTrue($method->invoke(null, '/shieldx-recovery/'));
+            self::assertTrue($method->invoke(null, '/index.php?shieldx_recovery=1'));
+            self::assertFalse($method->invoke(null, '/?shieldx_recovery=1'));
+            self::assertFalse($method->invoke(null, '/index.php?shieldx_recovery=not-a-flag'));
+            self::assertFalse($method->invoke(null, '/index.php?shieldx_recovery=1&extra=1'));
+            self::assertFalse($method->invoke(null, '/not-recovery?shieldx_recovery=1'));
+        }
+
+        /**
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testLocalCronLoopbackRepairRewritesBrowserPortForDocker(): void
+        {
+            if (!defined('WP_ENVIRONMENT_TYPE')) {
+                define('WP_ENVIRONMENT_TYPE', 'local');
+            }
+
+            $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+            $request = [
+                'url' => 'http://localhost:8080/wp-cron.php?doing_wp_cron=abc',
+                'args' => ['headers' => []],
+            ];
+
+            $repaired = $plugin->repairLocalCronLoopbackRequest($request, 'abc');
+
+            self::assertSame('http://127.0.0.1/wp-cron.php?doing_wp_cron=abc', $repaired['url']);
+            self::assertSame('localhost:8080', $repaired['args']['headers']['Host']);
+        }
+
+        /**
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testLocalCronLoopbackRepairUsesConfiguredInternalServiceForCanonicalHttpsUrl(): void
+        {
+            if (!defined('WP_ENVIRONMENT_TYPE')) {
+                define('WP_ENVIRONMENT_TYPE', 'local');
+            }
+            putenv('SHIELDX_LOCAL_CRON_LOOPBACK_URL=http://wordpress');
+
+            try {
+                $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+                $request = [
+                    'url' => 'https://localhost:8080/wp-cron.php?doing_wp_cron=abc',
+                    'args' => ['headers' => []],
+                ];
+
+                $repaired = $plugin->repairLocalCronLoopbackRequest($request, 'abc');
+
+                self::assertSame('http://wordpress/wp-cron.php?doing_wp_cron=abc', $repaired['url']);
+                self::assertSame('localhost:8080', $repaired['args']['headers']['Host']);
+                self::assertSame('https', $repaired['args']['headers']['X-Forwarded-Proto']);
+            } finally {
+                putenv('SHIELDX_LOCAL_CRON_LOOPBACK_URL');
+            }
+        }
+
+        public function testEmergencyRecoveryTokenComesFromPostOrHeaderNotQueryString(): void
+        {
+            $class = new \ReflectionClass(Plugin::class);
+            $plugin = $class->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod(Plugin::class, 'tokenFromRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertSame('', $method->invoke($plugin, '/index.php?shieldx_recovery=query-token'));
+
+            $_SERVER['HTTP_X_SHIELDX_RECOVERY_TOKEN'] = 'header-token';
+            self::assertSame('header-token', $method->invoke($plugin, '/index.php?shieldx_recovery=query-token'));
+
+            $_POST['token'] = 'posted-token';
+            self::assertSame('posted-token', $method->invoke($plugin, '/index.php?shieldx_recovery=query-token'));
+        }
+
+        public function testEmergencyRecoveryProvidesATokenEntryFormWithoutUrlTransport(): void
+        {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Static source contract test.
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Core/Plugin.php');
+
+            self::assertStringContainsString('renderEmergencyRecoveryTokenEntry', $source);
+            self::assertStringContainsString('name="shieldx_recovery_step" value="token"', $source);
+            self::assertStringContainsString('type="password" name="token"', $source);
+            self::assertStringContainsString('emergencyRecoveryUrl()', $source);
+            self::assertStringContainsString("home_url('/index.php?shieldx_recovery=1')", $source);
+            self::assertStringNotContainsString('shieldx_recovery=1&token=', $source);
+        }
+
+        public function testWordPressUpdateRoutesBypassInspection(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/update.php?action=upload-plugin']));
+            self::assertTrue($method->invoke(null, ['uri' => 'https://example.test/wp-admin/update.php?action=upload-plugin']));
+            self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/update-core.php?action=do-core-upgrade']));
+            self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/plugins.php?action=update-selected']));
+            self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/themes.php?action2=update-selected-themes']));
+            self::assertFalse($method->invoke(null, ['uri' => '/wp-admin/edit.php?action=upload-plugin']));
+        }
+
+        public function testGenericAdminAjaxAndAdminPostRequestsDoNotBypassInspection(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertFalse($method->invoke(null, [
+                'uri' => '/wp-admin/admin-ajax.php?action=revslider_ajax_action',
+                'query_string' => 'action=revslider_ajax_action',
+                'body' => 'action=revslider_ajax_action',
+            ]));
+            self::assertFalse($method->invoke(null, [
+                'uri' => '/wp-admin/admin-post.php',
+                'query_string' => '',
+                'body' => 'action=third_party_export',
+            ]));
+        }
+
+        public function testShieldXAdminEndpointActionsStillBypassInspection(): void
+        {
+            $GLOBALS['shieldx_test_current_user_can'] = ['manage_options' => true];
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertTrue($method->invoke(null, [
+                'uri' => '/wp-admin/admin-post.php',
+                'query_string' => '',
+                'body' => 'action=shieldx_save_waf_settings',
+            ]));
+            self::assertTrue($method->invoke(null, [
+                'uri' => '/wp-admin/admin-post.php',
+                'query_string' => '',
+                'body' => "return_page=shield-x\nfoo=bar\naction=shieldx_save_waf_settings",
+            ]));
+            self::assertTrue($method->invoke(null, [
+                'uri' => '/wp-admin/admin-ajax.php?action=shieldx_internal_ping',
+                'query_string' => 'action=shieldx_internal_ping',
+                'body' => '',
+            ]));
+            self::assertFalse($method->invoke(null, ['uri' => '/wp-cron.php?doing_wp_cron=1']));
+        }
+
+        public function testVerifiedLocalCronSpawn(): void
+        {
+            $request = ['uri' => '/wp-cron.php?doing_wp_cron=123.456'];
+            $peer = $_SERVER['REMOTE_ADDR'] ?? null;
+            $GLOBALS['shieldx_test_transients']['doing_cron'] = '123.456';
+            try {
+                $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+                self::assertTrue(Plugin::isVerifiedCronSpawn($request));
+                $_SERVER['REMOTE_ADDR'] = '192.0.2.42';
+                self::assertFalse(Plugin::isVerifiedCronSpawn($request));
+            } finally {
+                unset($GLOBALS['shieldx_test_transients']['doing_cron'], $_SERVER['REMOTE_ADDR']);
+                if ($peer !== null) {
+                    $_SERVER['REMOTE_ADDR'] = $peer;
+                }
+            }
+        }
+
+        public function testUnauthenticatedShieldXAdminEndpointActionsDoNotBypassInspection(): void
+        {
+            $GLOBALS['shieldx_test_current_user_can'] = [];
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertFalse($method->invoke(null, [
+                'uri' => '/wp-admin/admin-post.php',
+                'query_string' => '',
+                'body' => 'action=shieldx_save_waf_settings',
+            ]));
+            self::assertFalse($method->invoke(null, [
+                'uri' => '/wp-admin/admin-ajax.php?action=shieldx_internal_ping',
+                'query_string' => 'action=shieldx_internal_ping',
+                'body' => '',
+            ]));
+        }
+
+        public function testTrustedAdminRequestsBypassShieldXBlockers(): void
+        {
+            $GLOBALS['shieldx_test_current_user_can'] = ['manage_options' => true];
+            $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod(Plugin::class, 'isTrustedAdminRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            self::assertTrue($method->invoke($plugin, ['uri' => '/wp-admin']));
+            self::assertTrue($method->invoke($plugin, [
+                'uri' => '/public',
+                'path' => '/wp-admin/admin.php',
+            ]));
+            self::assertTrue($method->invoke($plugin, ['uri' => '/wp-admin/admin.php?page=shield-x']));
+            self::assertTrue($method->invoke($plugin, ['uri' => '/wp-admin/update.php?action=upload-plugin']));
+            self::assertTrue($method->invoke($plugin, ['uri' => '/wp-admin/async-upload.php']));
+            self::assertTrue($method->invoke($plugin, ['uri' => '/?p=1']));
+            self::assertTrue($method->invoke($plugin, [
+                'uri' => '/?elementor-preview=123&ver=1730000000',
+                'query_string' => 'elementor-preview=123&ver=1730000000',
+            ]));
+            self::assertTrue($method->invoke($plugin, ['uri' => '/wp-login.php']));
+            self::assertTrue($method->invoke($plugin, ['uri' => '/xmlrpc.php']));
+            self::assertTrue($method->invoke($plugin, [
+                'uri' => '/wp-json/wp/v2/users/me?context=edit',
+                'headers' => ['referer' => 'https://example.test/wp-admin/admin.php?page=shield-x'],
+            ]));
+            self::assertTrue($method->invoke($plugin, [
+                'uri' => '/index.php?rest_route=%2Fwp%2Fv2%2Fusers%2Fme',
+                'query_string' => 'rest_route=%2Fwp%2Fv2%2Fusers%2Fme&context=edit',
+                'headers' => ['referer' => 'https://example.test/wp-admin/'],
+            ]));
+        }
+
+        public function testTrustedAdminBypassDoesNotCoverNonAdminUsers(): void
+        {
+            $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod(Plugin::class, 'isTrustedAdminRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            $GLOBALS['shieldx_test_current_user_can'] = ['read' => true];
+            self::assertFalse($method->invoke($plugin, ['uri' => '/wp-admin/admin.php?page=shield-x']));
+            self::assertFalse($method->invoke($plugin, ['uri' => '/?elementor-preview=123&ver=1730000000']));
+            self::assertFalse($method->invoke($plugin, ['uri' => '/wp-login.php']));
+            self::assertFalse($method->invoke($plugin, ['uri' => '/xmlrpc.php']));
+            self::assertFalse($method->invoke($plugin, ['uri' => '/wp-json/wp/v2/posts']));
+        }
+    }
+}

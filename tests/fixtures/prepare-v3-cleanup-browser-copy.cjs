@@ -1,0 +1,12 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const root = path.resolve(__dirname, '../..');
+const target = path.join(root, 'artifacts/targeted-backups-cas-test/browser-cleanup-staging');
+if (!fs.existsSync(target)) throw new Error('Expected disposable cleanup staging directory is missing.');
+fs.cpSync(path.join(root, 'src/plugin'), target, { recursive: true, force: true });
+const gate = path.join(target, 'includes/Maintenance/ExperimentalBackupCleanupReadiness.php');
+const source = fs.readFileSync(gate, 'utf8');
+if ((source.match(/return false;/g) || []).length !== 1) throw new Error('Unexpected cleanup readiness source.');
+fs.writeFileSync(gate, source.replace('return false;', 'return true; // Disposable browser fixture only.'));
+process.stdout.write('Prepared the disposable cleanup browser copy.\n');

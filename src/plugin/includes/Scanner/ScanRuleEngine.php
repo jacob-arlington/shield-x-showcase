@@ -1,0 +1,1399 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ShieldX\Scanner;
+
+defined('ABSPATH') || exit;
+
+use ShieldX\Support\WordPressPaths;
+
+// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen,WordPress.WP.AlternativeFunctions.file_system_operations_fread,WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Bounded content scanning requires native read streams instead of whole-file buffering.
+
+final class ScanRuleEngine
+{
+    private const DECODER = '(?:base64_decode|gzinflate|str_rot13|gzuncompress|gzdecode|hex2bin|strrev|convert_uudecode|rawurldecode)';
+    private const DANGEROUS_CALLABLE = '(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|include|require|create_function|preg_replace)';
+    public const ENGINE_VERSION = 'shieldx-scanner-0.6.0';
+    private const FILE_EVALUATION_BUDGET_SECONDS = 0.1;
+    /** Error suppression, brackets and short quoted text that may precede an evaluated expression. */
+    private const EVAL_PREFIX = '\s*+(?:(?:[@(]|\'[^\'\r\n]{0,32}\'\s*\.|"[^"\r\n]{0,32}"\s*\.)\s*+){0,8}+';
+    private const REMOTE_FETCH = '(?:file_get_contents|wp_remote_get|wp_remote_post|wp_remote_retrieve_body|curl_exec|fopen|readfile|stream_get_contents)';
+    private const MAX_EVALUATED_ASSIGNMENTS = 5000;
+
+    /**
+     * @param array<string,mixed> $file
+     * @return array<int,array<string,mixed>>
+     */
+    public function evaluateFile(array $file): array
+    {
+        $path = self::normalizePath((string) ($file['path'] ?? ''));
+        $contents = (string) ($file['contents'] ?? '');
+        $issues = [];
+        $deadline = microtime(true) + self::FILE_EVALUATION_BUDGET_SECONDS;
+
+        if (!empty($file['official_core_verified']) || !empty($file['official_plugin_verified'])) {
+            return [];
+        }
+
+        if ($this->isSensitivePublicFile($path)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-CONFIG-001',
+                'sensitive_file',
+                $this->sensitiveFileSeverity($path),
+                'Sensitive configuration or backup file is present in a web-accessible tree.',
+                $path,
+                basename($path)
+            );
+        }
+
+        if ($this->isDisclosureFile($path)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-DISCLOSURE-001',
+                'information_disclosure',
+                'low',
+                'Public metadata file can expose platform details to scanners.',
+                $path,
+                basename($path)
+            );
+        }
+
+        if ($this->isExecutableUpload($path) && !$this->isInertUploadIndex($path, $contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-UPLOAD-001',
+                'executable_upload',
+                'high',
+                'Executable PHP-like file was found inside uploads.',
+                $path,
+                pathinfo($path, PATHINFO_EXTENSION)
+            );
+        }
+
+        if ($this->isUploadExtensionEvasion($path)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-UPLOAD-002',
+                'executable_upload',
+                'high',
+                'Upload filename uses double extensions or executable suffix evasion.',
+                $path,
+                basename($path)
+            );
+        }
+
+        if ($contents === '') {
+            return $issues;
+        }
+
+        $phpLike = $this->isPhpLikePath($path) || !empty($file['embedded_php']);
+        $trustedCompatibilityFile = $this->isTrustedWordPressCompatibilityFile($path);
+
+        if ($phpLike && !$trustedCompatibilityFile && empty($file['stream_window'])) {
+            $issues = array_merge($issues, $this->indicatorFindings($path, $this->scanIndicators($contents, [])));
+        }
+
+        if ($this->isSuspiciousHtaccess($path, $contents, $file) && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-CONFIG-002')) {
+            $issues[] = $this->issue(
+                'SX-SCAN-CONFIG-002',
+                'suspicious_htaccess',
+                'high',
+                'A .htaccess file contains executable PHP handler, auto-prepend, or external rewrite directives.',
+                $path,
+                '.htaccess directive'
+            );
+        }
+
+        if ($this->hasUnexpectedIniPrepend($path, $contents, $file) && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-CONFIG-002')) {
+            $issues[] = $this->issue(
+                'SX-SCAN-CONFIG-002',
+                'suspicious_php_ini',
+                'high',
+                'A PHP configuration file loads an unexpected file before or after every PHP request.',
+                $path,
+                basename($path) . ' auto-prepend directive'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($this->hasWpConfigCodeExecution($path, $contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-CONFIG-003',
+                'suspicious_config',
+                'critical',
+                'wp-config.php contains dynamic execution or obfuscation indicators.',
+                $path,
+                'wp-config code execution marker'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && $this->isUnexpectedAdminAssetPhp($path)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-CORE-002',
+                'unexpected_core_file',
+                'high',
+                'PHP-like file found inside a WordPress admin asset directory.',
+                $path,
+                'unexpected admin asset PHP'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        $evaluated = $phpLike && !$trustedCompatibilityFile ? $this->evaluatedVariables($contents) : [];
+        if ($phpLike && !$trustedCompatibilityFile && (!empty($evaluated['encoded'])
+            || preg_match('~\b(?:eval|assert)\s*\(' . self::EVAL_PREFIX . self::DECODER . '\s*\(~i', $contents))) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-001',
+                'suspicious_php',
+                'critical',
+                'Encoded payload is passed into a dynamic code execution function.',
+                $path,
+                'encoded dynamic execution'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasRequestDrivenCommandExecution($contents)
+            && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-MALWARE-002')) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-002',
+                'suspicious_php',
+                'high',
+                'Request data appears to reach an operating-system command execution function.',
+                $path,
+                'request-controlled command sink'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasObfuscationPattern($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-003',
+                'suspicious_php',
+                'medium',
+                'Obfuscation pattern commonly used by webshells or malware was detected.',
+                $path,
+                'obfuscation heuristic'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasWebshellIndicator($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-004',
+                'webshell_indicator',
+                'critical',
+                'Common webshell name, control parameter, or shell-management marker was detected.',
+                $path,
+                'webshell heuristic'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasHiddenAdminCreation($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-005',
+                'hidden_admin_creator',
+                'critical',
+                'PHP code appears to create or promote administrator accounts outside a normal onboarding flow.',
+                $path,
+                'administrator account creation marker'
+            );
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~', $contents)
+            && preg_match('~\b(?:wp_insert_user|wp_update_user)\s*\([^;]{0,500}[\'"]role[\'"]\s*=>\s*\$|\b(?:add_role|set_role)\s*\(\s*\$~i', $contents)) {
+            $issues[] = $this->issue('SX-SCAN-MALWARE-005', 'dynamic_role_assignment', 'high',
+                'Review the source and authorization of the role assigned to this account.', $path, 'variable role and request input');
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasSeoSpamInjection($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-006',
+                'seo_spam_injector',
+                'high',
+                'PHP code appears to inject hidden SEO spam links or keyword content.',
+                $path,
+                'SEO spam injection marker'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasSeoCloaking($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-007',
+                'seo_cloaking',
+                'high',
+                'PHP code appears to serve different content or redirects to search crawlers.',
+                $path,
+                'crawler cloaking marker'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasFakePluginHeader($path, $contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-008',
+                'fake_plugin_header',
+                'medium',
+                'A WordPress plugin header appears outside a normal plugin directory.',
+                $path,
+                'unexpected plugin header'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasMaliciousCronRegistration($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-009',
+                'malicious_cron',
+                'high',
+                'PHP code appears to register cron persistence with suspicious payload behavior.',
+                $path,
+                'suspicious cron persistence'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && (!empty($evaluated['remote']) || $this->hasRemoteLoader($contents))) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-010',
+                'remote_loader',
+                'critical',
+                'PHP code appears to fetch remote code or payloads and execute or include them.',
+                $path,
+                'remote payload loader'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasVariableFunctionExecution($contents)) {
+            $issues[] = $this->issue(
+                'SX-SCAN-MALWARE-011',
+                'variable_function_execution',
+                'high',
+                'Request-controlled data appears to select a PHP function for dynamic execution.',
+                $path,
+                'request-controlled function dispatch'
+            );
+        }
+
+        if ($this->fileBudgetExceeded($deadline)) {
+            return $issues;
+        }
+
+        if ($phpLike && !$trustedCompatibilityFile && $this->isPersistencePath($path) && $this->hasSuspiciousPersistenceContent($contents)
+            && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-PERSISTENCE-001')) {
+            $issues[] = $this->issue(
+                'SX-SCAN-PERSISTENCE-001',
+                'persistence_indicator',
+                'high',
+                'Must-use plugin or drop-in contains obfuscated, remote-load, or command-execution behavior.',
+                $path,
+                'persistent execution path'
+            );
+        }
+
+        return $issues;
+    }
+
+    /** Site code may attest one reviewed signal on a small, complete file.
+     * Never accept a caller-supplied digest or match a partial stream.
+     */
+    private function reviewedHeuristic(array $file, string $path, string $rule): bool
+    {
+        if (!defined('SHIELDX_REVIEWED_HEURISTICS') || !is_array(SHIELDX_REVIEWED_HEURISTICS)
+            || (!empty($file['stream_window']) && empty($file['complete_window']))) {
+            return false;
+        }
+        $expected = SHIELDX_REVIEWED_HEURISTICS[$path][$rule] ?? null;
+        $contents = (string) ($file['contents'] ?? '');
+        return is_string($expected) && strlen($contents) <= 262144
+            && hash_equals($expected, hash('sha256', $contents));
+    }
+
+    /**
+     * Evaluate a text file incrementally so a single large file cannot make
+     * scanner memory grow with its total size. Chunks overlap at a small
+     * boundary to preserve signatures split across reads, and duplicate
+     * path-level findings are collapsed before they are returned.
+     *
+     * @param array<string,mixed> $file
+     * @return array<int,array<string,mixed>>
+     */
+    public function evaluateFileStream(array $file, ?float $deadline = null): array
+    {
+        $progress = $this->evaluateFileStreamProgress($file, $deadline, 0);
+
+        return isset($progress['issues']) && is_array($progress['issues']) ? $progress['issues'] : [];
+    }
+
+    /**
+     * Evaluate a stream from a durable byte cursor. The cursor is inclusive
+     * of all bytes already inspected; a bounded overlap is reread on resume
+     * so signatures split across invocation boundaries are still detected.
+     *
+     * @param array<string,mixed> $file
+     * @return array{issues:array<int,array<string,mixed>>,next_offset:int,complete:bool}
+     */
+    public function evaluateFileStreamProgress(array $file, ?float $deadline = null, int $startOffset = 0): array
+    {
+        $path = (string) ($file['content_stream_path'] ?? '');
+        if ($path === '') {
+            return [
+                'issues' => $this->evaluateFile($file),
+                'next_offset' => 0,
+                'complete' => true,
+            ];
+        }
+        $failure = ['issues' => [], 'next_offset' => $startOffset, 'complete' => false, 'read_failed' => true];
+        if (!is_file($path) || !is_readable($path)) {
+            return $failure;
+        }
+
+        // This is a transport chunk size, not a total scan limit.
+        $chunkBytes = 262144;
+        $overlapBytes = 8192;
+        $fileSize = @filesize($path);
+        if (!is_int($fileSize) || $fileSize < 0 || (isset($file['content_stream_size']) && (int) $file['content_stream_size'] !== $fileSize)) {
+            return $failure;
+        }
+        $startOffset = max(0, min($fileSize, $startOffset));
+        $readOffset = max(0, $startOffset - $overlapBytes);
+        $handle = fopen($path, 'rb');
+        if (!is_resource($handle)) {
+            return $failure;
+        }
+
+        $issues = [];
+        $seen = [];
+        $overlap = '';
+        $flags = (array) ($file['scan_indicators'] ?? []);
+        $relative = self::normalizePath((string) ($file['path'] ?? ''));
+        $inspect = ($this->isPhpLikePath($relative) || !empty($file['embedded_php'])) && !$this->isTrustedWordPressCompatibilityFile($relative)
+            && empty($file['official_core_verified']) && empty($file['official_plugin_verified']);
+        $chunks = 0;
+        $nextOffset = $startOffset;
+        $complete = $startOffset >= $fileSize;
+        try {
+            if (fseek($handle, $readOffset) !== 0) {
+                return $failure;
+            }
+
+            while (!feof($handle)) {
+                // Hashing can exhaust the batch budget before this stream opens.
+                // Inspect one bounded chunk so the same byte cursor cannot starve.
+                if ($chunks > 0 && $deadline !== null && microtime(true) >= $deadline) {
+                    break;
+                }
+                $chunkOffset = ftell($handle);
+                if (!is_int($chunkOffset)) {
+                    $chunkOffset = $readOffset;
+                }
+                $chunk = fread($handle, $chunkBytes);
+                if (!is_string($chunk) || $chunk === '') {
+                    if (!is_string($chunk) || $nextOffset < $fileSize) {
+                        return $failure;
+                    }
+                    $complete = true;
+                    break;
+                }
+
+                $window = $overlap . $chunk;
+                $completeWindow = $chunkOffset === 0 && strlen($window) === $fileSize;
+                if ($inspect) {
+                    $flags = $this->scanIndicators($window, $flags, strlen($overlap) + max(0, $startOffset - $chunkOffset), $completeWindow);
+                }
+                $windowFile = $file;
+                $windowFile['stream_window'] = true;
+                $windowFile['complete_window'] = $completeWindow;
+                $windowFile['contents'] = $window;
+                $windowFile['content_stream'] = false;
+                foreach ($this->evaluateFile($windowFile) as $issue) {
+                    $fingerprint = wp_json_encode([
+                        (string) ($issue['rule_id'] ?? ''),
+                        (string) ($issue['affected_path'] ?? $issue['path'] ?? ''),
+                        (string) ($issue['evidence'] ?? ''),
+                    ], JSON_UNESCAPED_SLASHES);
+                    $fingerprint = is_string($fingerprint) ? $fingerprint : serialize($issue);
+                    if (!isset($seen[$fingerprint])) {
+                        $seen[$fingerprint] = true;
+                        $issues[] = $issue;
+                    }
+                }
+                $overlap = strlen($window) > $overlapBytes ? substr($window, -$overlapBytes) : $window;
+                $chunks++;
+                $nextOffset = max($nextOffset, min($fileSize, $chunkOffset + strlen($chunk)));
+                if ($nextOffset >= $fileSize) {
+                    $complete = true;
+                    break;
+                }
+            }
+        } finally {
+            fclose($handle);
+        }
+
+        if ($chunks === 0) {
+            return [
+                'issues' => [],
+                'next_offset' => $nextOffset,
+                'complete' => $complete,
+            ];
+        }
+
+        return [
+            'issues' => $complete && $inspect ? array_merge($issues, $this->indicatorFindings($relative, $flags)) : $issues,
+            'scan_indicators' => $flags,
+            'next_offset' => $nextOffset,
+            'complete' => $complete,
+        ];
+    }
+
+    /** Store bounded indicator names across scan windows. Never persist source text. */
+    private function scanIndicators(string $contents, array $previous, int $overlap = 0, bool $completeFile = true): array
+    {
+        $patterns = [
+            'request data' => '~\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER|SESSION|ENV)\b|php://input~i',
+            'request' => '~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b|php://input|\bgetallheaders\s*\(~i',
+            'dynamic PHP evaluation' => '~\b(?:eval|assert|create_function)\s*\(~i',
+            'dynamic include' => '~\b(?:include|require)(?:_once)?\s*\(?\s*(?:\$_(?:GET|POST|REQUEST|COOKIE)|[\'"](?:php://|data:))~i',
+            'shell interpolation' => '~\x60[^\x60\r\n]{0,240}\$[^\x60\r\n]{0,240}\x60~',
+            'dangerous callback' => '~\b(?:array_map|array_filter|usort|register_shutdown_function)\s*\([^;]{0,160}[\'"](?:system|exec|assert|shell_exec|passthru)[\'"]~i',
+            'request-driven write' => '~\b(?:move_uploaded_file|file_put_contents)\s*\([^;]{0,320}\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~i',
+            'conditional authentication' => '~\bif\s*\([^;{}]{0,180}\$_(?:GET|POST|REQUEST|COOKIE)[^;]{0,240}\b(?:wp_set_auth_cookie|wp_set_current_user|wp_signon)\s*\(~is',
+            'encoded callable' => '~(\$[a-z_]\w*)\s*=\s*(?:[\'"][a-z]{2,7}[\'"]\s*\.\s*[\'"][a-z]{2,7}[\'"]|"(?:\\\\x[0-9a-f]{2}){3}"|"(?:[^"\\\\]{0,32}\\\\(?:x[0-9a-f]{2}|[0-7]{1,3})){4,}[^"]{0,32}")\s*;[^{}]{0,512}?(?:\1\s*\(|(?:call_user_func(?:_array)?|array_map)\s*\(\s*\1\b)~is',
+            'decoder chain' => '~\b' . self::DECODER . '\s*\(\s*' . self::DECODER . '\s*\(~i',
+        ];
+        $flags = array_intersect_key($previous, $patterns);
+        foreach ($patterns as $key => $pattern) {
+            if (!empty($flags[$key]) || !preg_match($pattern, $contents, $match)) {
+                continue;
+            }
+            // Backticks in documentation and quoted SQL are not PHP operators.
+            // Retain the conservative match when lexical context is incomplete.
+            if ($key === 'shell interpolation' && $completeFile && strlen($contents) <= 262144
+                && preg_match('~\A<\?php\s~i', $contents) && function_exists('token_get_all')
+                && !in_array(chr(96), token_get_all($contents), true)) {
+                continue;
+            }
+            $flags[$key] = true;
+        }
+        $flags = $this->escapedCallableIndicators($contents, $previous, $flags, $overlap);
+        return $this->inlineScriptIndicators($contents, $previous, $flags, $overlap);
+    }
+
+    /** Track callable assignments in file order. Store bounded variable fingerprints across scan windows. */
+    private function escapedCallableIndicators(string $contents, array $previous, array $flags, int $overlap): array
+    {
+        $variables = (array) ($previous['encoded variables'] ?? []);
+        $level = (int) ($previous['escaped callable level'] ?? 0);
+        if ($level < 2 && ($variables || preg_match('~\\\\(?:x[0-9a-f]{2}|[0-7]{3})|\bchr\s*\(|[\'"]' . self::DANGEROUS_CALLABLE . '[\'"]~i', $contents))) {
+            $variable = '\$[a-z_][a-z0-9_]*';
+            $char = 'chr\s*\(\s*(?:0x[0-9a-f]{1,2}|\d{1,3})\s*\)';
+            $plain = '(?<quote>[\'"])(?<plain>' . self::DANGEROUS_CALLABLE . ')\k<quote>\s*;';
+            $assignment = '(?<assigned>' . $variable . ')\s*=(?!=|>)\s*(?:' . $plain . '|"(?<literal>(?:\\\\.|[^"\\\\])++)"|(?<chain>' . $char . '(?:\s*\.\s*' . $char . '){3,32}))?';
+            $first = '(?:call_user_func(?:_array)?|array_map|register_shutdown_function)\s*\(\s*';
+            $second = '(?:array_filter|usort)\s*\(\s*(?:[^,;()]|\([^()]{0,96}\)){1,32},\s*';
+            $pattern = '~' . $assignment . '|\b(?:' . $first . '|' . $second . '|new\s+)(?<callback>' . $variable . ')\b|(?<direct>' . $variable . ')\s*\(~i';
+            $offset = 0;
+            while (preg_match($pattern, $contents, $match, PREG_OFFSET_CAPTURE, $offset)) {
+                $offset = $match[0][1] + strlen($match[0][0]);
+                if ($offset <= $overlap) {
+                    continue;
+                }
+                if (!empty($match['assigned'][0])) {
+                    $key = md5($match['assigned'][0]);
+                    unset($variables[$key]);
+                    $decoded = $match['plain'][0] ?? '';
+                    if (!empty($match['chain'][0])) {
+                        preg_match_all('~\(\s*(0x[0-9a-f]{1,2}|\d{1,3})~i', $match['chain'][0], $bytes);
+                        foreach ($bytes[1] as $byte) {
+                            $decoded .= chr(stripos($byte, '0x') === 0 ? (int) hexdec($byte) : (int) $byte);
+                        }
+                    } elseif (!empty($match['literal'][0])) {
+                        $literal = $match['literal'][0];
+                        if (preg_match_all('~\\\\(?:x[0-9a-f]{2}|[0-7]{3})~i', $literal) >= 4) {
+                            $decoded = stripcslashes($literal);
+                        }
+                    }
+                    if ($decoded !== '') {
+                        if (count($variables) >= 128) {
+                            array_shift($variables);
+                        }
+                        $variables[$key] = preg_match('~^' . self::DANGEROUS_CALLABLE . '$~iD', $decoded) ? 2 : 1;
+                    }
+                } else {
+                    $name = !empty($match['callback'][0]) ? $match['callback'][0] : $match['direct'][0];
+                    $level = max($level, (int) ($variables[md5($name)] ?? 0));
+                    if ($level === 2) {
+                        break;
+                    }
+                }
+            }
+        }
+        if ($variables && $level < 2) {
+            $flags['encoded variables'] = $variables;
+        }
+        if ($level) {
+            $flags['escaped callable level'] = $level;
+        }
+        return $flags;
+    }
+
+    /** Carry only booleans between windows; capture and sink must belong to one inline element. */
+    private function inlineScriptIndicators(string $contents, array $previous, array $flags, int $overlap): array
+    {
+        if (!empty($previous['inline capture and sink'])) {
+            $flags['inline capture and sink'] = true;
+            return $flags;
+        }
+        $inside = !empty($previous['inside inline script']);
+        $capture = !empty($previous['script capture']);
+        $sink = !empty($previous['script sink']);
+        $start = 0;
+        $tags = [];
+        preg_match_all('~</?script\b[^>]{0,2048}>~i', $contents, $tags, PREG_OFFSET_CAPTURE);
+        $boundaries = $tags[0] ?? [];
+        $boundaries[] = ['', strlen($contents)];
+        foreach ($boundaries as [$tag, $offset]) {
+            if ($inside && $offset > $overlap) {
+                $script = substr($contents, $start, $offset - $start);
+                $capture = $capture || (bool) preg_match('~\bdocument\.forms\b|\baddEventListener\s*\(\s*[\'"]submit[\'"]|\bonsubmit\b|\bquerySelector\s*\(\s*[\'"][^\'"]{0,160}(?:input|form|\#card|cvv|password)|\bFormData\s*\(|\.value\b(?!\s*=(?!=))~i', $script);
+                $sink = $sink || $this->hasScriptSink($script);
+                if ($capture && $sink) {
+                    $flags['inline capture and sink'] = true;
+                    return $flags;
+                }
+            }
+            $start = $offset + strlen($tag);
+            if ($tag !== '' && $start > $overlap) {
+                $inside = $tag[1] !== '/' && !preg_match('~\s+src\s*=~i', $tag);
+                $capture = false;
+                $sink = false;
+            }
+        }
+        if ($inside) {
+            $flags['inside inline script'] = true;
+            $flags['script capture'] = $capture;
+            $flags['script sink'] = $sink;
+        }
+        return $flags;
+    }
+
+    private function hasScriptSink(string $script): bool
+    {
+        $destinations = [];
+        $network = '~(?:\b(?:fetch|WebSocket|navigator\.sendBeacon)\s*\(|\bnew\s+Image\s*\([^)]*\)\s*\.src\s*=|(?:\bnew\s+(?:Image|XMLHttpRequest)\s*\(|\bcreateElement\s*\(\s*[\'"](?:script|img)[\'"])[\s\S]{0,256}?(?:\.src\s*=|\.open\s*\(\s*[^,]+,))\s*(?:([\'"])([^\'"]*)\1(\s*\+)?|([a-z_$][\w$]*))~i';
+        if (preg_match_all($network, $script, $destinations, PREG_SET_ORDER)) {
+            $home = wp_parse_url(home_url('/'), PHP_URL_HOST);
+            foreach ($destinations as $match) {
+                if (!empty($match[4])) {
+                    return true;
+                }
+                $host = wp_parse_url($match[2], PHP_URL_HOST);
+                if (is_string($home) && is_string($host) && strcasecmp($home, $host) !== 0) {
+                    return true;
+                }
+                if (!empty($match[3]) && !is_string($host) && in_array(strtolower($match[2]), ['', 'http:', 'https:', 'https://', 'http://', '//'], true)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return (bool) preg_match('~\b(?:btoa|atob|eval|String\.fromCharCode)\s*\(~i', $script);
+    }
+
+    private function indicatorFindings(string $path, array $flags): array
+    {
+        $families = [
+            'dynamic PHP evaluation' => ['012', 'CWE-95'],
+            'dynamic include' => ['013', 'CWE-98'],
+            'shell interpolation' => ['014', 'CWE-78'],
+            'dangerous callback' => ['015', 'CWE-94'],
+            'request-driven write' => ['016', 'CWE-73'],
+            'conditional authentication' => ['017', 'CWE-287'],
+            'encoded callable' => ['018', 'CWE-94'],
+            'decoder chain' => ['019', 'CWE-506'],
+        ];
+        $issues = [];
+        if (empty($flags['request'])) {
+            $families = [];
+        }
+        if (!empty($flags['inline capture and sink']) && preg_match('~(?:^|/)wp-content/(?:themes|mu-plugins)/.+\.php$~i', $path)) {
+            $families['inline capture and sink'] = ['020', 'CWE-359'];
+        }
+        if (!empty($flags['escaped callable level']) && !empty($flags['request data'])) {
+            unset($families['encoded callable']);
+            $families['escaped callable level'] = ['018', 'CWE-94'];
+        }
+        foreach ($families as $signal => [$id, $cwe]) {
+            if (!empty($flags[$signal])) {
+                $issue = $this->issue('SX-SCAN-MALWARE-' . $id, 'correlated_malware_indicators',
+                    $signal === 'escaped callable level' && $flags[$signal] === 2 ? 'critical' : 'high',
+                    'Review correlated code indicators in this file.', $path,
+                    $id === '018' ? 'request input and indirect callable' : ($id === '020' ? $signal : 'request input and ' . $signal));
+                $issue['cwe'] = $cwe;
+                $issue['owasp'] = $id === '017' ? 'A07:2021' : ($id === '020' ? 'A04:2021' : 'A03:2021');
+                $issues[] = $issue;
+            }
+        }
+        return $issues;
+    }
+
+    private function fileBudgetExceeded(float $deadline): bool
+    {
+        return microtime(true) >= $deadline;
+    }
+
+    /**
+     * @param array<int,array<string,mixed>> $files
+     * @return array<string,mixed>
+     */
+    public function scanFiles(array $files): array
+    {
+        $issues = [];
+        $scanned = 0;
+
+        foreach ($files as $file) {
+            if (!is_array($file)) {
+                continue;
+            }
+
+            $scanned++;
+            foreach ($this->evaluateFile($file) as $issue) {
+                $issues[] = $issue;
+            }
+        }
+
+        return [
+            'engine_version' => self::ENGINE_VERSION,
+            'files_total' => count($files),
+            'files_scanned' => $scanned,
+            'issues' => $issues,
+        ];
+    }
+
+    public static function normalizePath(string $path): string
+    {
+        $path = str_replace('\\', '/', $path);
+        $path = preg_replace('~/+~', '/', $path) ?: $path;
+
+        return ltrim($path, '/');
+    }
+
+    /**
+     * @return array<int,string>
+     */
+    public function retiredFalsePositivePaths(): array
+    {
+        return [
+            'wp-includes/js/plupload/wp-plupload.js',
+            'wp-includes/class-snoopy.php',
+        ];
+    }
+
+    private function isSensitivePublicFile(string $path): bool
+    {
+        $basename = strtolower(basename($path));
+
+        if (strpos($path, '/.git/') !== false || strpos($path, '.git/') === 0) {
+            return true;
+        }
+
+        if (preg_match('~^\.env(?:\..{1,80})?$~i', $basename)) {
+            return true;
+        }
+
+        return (bool) preg_match(
+            '~^(?:wp-config\.php\.(?:bak|old|orig|save|swp|txt|zip|tar|gz)|(?:config|database|db)\.(?:bak|old|sql|zip|tar|gz)|debug\.log)$~i',
+            $basename
+        );
+    }
+
+    private function sensitiveFileSeverity(string $path): string
+    {
+        $basename = strtolower(basename($path));
+
+        if ($basename === '.env' || strpos($basename, 'wp-config.php.') === 0 || strpos($path, '/.git/') !== false) {
+            return 'critical';
+        }
+
+        return 'high';
+    }
+
+    private function isDisclosureFile(string $path): bool
+    {
+        $basename = strtolower(basename($path));
+
+        if (in_array($basename, ['phpinfo.php', 'info.php'], true)) {
+            return true;
+        }
+
+        return strpos($path, '/') === false && in_array($basename, ['readme.html', 'license.txt'], true);
+    }
+
+    private function isInertUploadIndex(string $path, string $contents): bool
+    {
+        return basename($path) === 'index.php' && strlen($contents) <= 128
+            && preg_match('~\A<\?php(?:\s+// Silence is golden\.)?\s*\z~D', $contents) === 1;
+    }
+
+    private function isExecutableUpload(string $path): bool
+    {
+        if (strpos('/' . $path, '/uploads/') === false) {
+            return false;
+        }
+
+        return (bool) preg_match('~\.(?:php[0-9]?|phtml|phar|inc|shtml|cgi)$~i', $path);
+    }
+
+    private function isUploadExtensionEvasion(string $path): bool
+    {
+        if (strpos('/' . $path, '/uploads/') === false) {
+            return false;
+        }
+
+        return (bool) preg_match('~\.(?:php[0-9]?|phtml|phar|shtml|cgi)\.(?:jpe?g|png|gif|webp|txt|pdf|zip)$~i', $path)
+            || (bool) preg_match('~\.(?:jpe?g|png|gif|webp|txt|pdf)\.(?:php[0-9]?|phtml|phar|shtml|cgi)$~i', $path);
+    }
+
+    /** @param array<string,mixed> $file */
+    private function isSuspiciousHtaccess(string $path, string $contents, array $file): bool
+    {
+        if (strtolower(basename($path)) !== '.htaccess') {
+            return false;
+        }
+
+        // Apache joins a line that ends in a backslash with the next one, even inside a word.
+        $joined = preg_replace('~\\\\\r?\n~', '', $contents);
+        $contents = $this->withoutKnownGoodHtaccessAutoPrepend(is_string($joined) ? $joined : $contents, $file);
+        // Comment lines have no effect, so they must not decide what a real line means.
+        $active = preg_replace('~^[ \t\r\f\v]*+\#[^\n]*+~m', '', $contents);
+        $active = is_string($active) ? $active : $contents;
+
+        return $this->mapsUnexpectedPhpHandler($active)
+            // Uploads must not run PHP, so there even an ordinary PHP mapping is unexpected.
+            || (strpos('/' . $path, '/uploads/') !== false && preg_match('~\b(?:AddType|AddHandler|SetHandler)\s+["\']?application/x-httpd-php~i', $active))
+            || (bool) preg_match('~\b(?:auto_prepend_file|auto_append_file)\b~i', $contents)
+            || $this->hasExternalRewrite($active)
+            || (bool) preg_match('~\bbase64_decode\s*\(|FilesMatch\s+["]?\.\*\.(?:php|phtml|phar)~i', $contents);
+    }
+
+    /** Hosting panels map only PHP extensions to the PHP handler. Any other extension, or no limit at all, is unexpected. */
+    private function mapsUnexpectedPhpHandler(string $contents): bool
+    {
+        if (!preg_match_all('~(AddType|AddHandler|SetHandler)\s+["\']?application/x-httpd-php[^\s"\']*["\']?([^\n]*)~i', $contents, $handlers, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            return false;
+        }
+        foreach ($handlers as $handler) {
+            if (strcasecmp($handler[1][0], 'SetHandler') === 0) {
+                // Only a tag at the start of a line opens a block. The same text can also stand inside a value.
+                $before = substr($contents, 0, $handler[0][1]);
+                $open = $this->lastDirective($before, '<Files');
+                $block = $open === null ? '' : substr($before, $open);
+                if (stripos($block, '</Files') !== false
+                    || !preg_match('~^<FilesMatch\s+["\']?(?:\.\+|\^\.\*|\^\.\+)?\\\\\.\(?(?:\?:)?(?:php[0-9]*|phtml)(?:\[[0-9-]+\])?\??(?:\|(?:php[0-9]*|phtml)(?:\[[0-9-]+\])?\??)*\)?\$["\']?\s*>~i', $block)) {
+                    return true;
+                }
+                continue;
+            }
+            $extensions = preg_split('~\s+~', trim($handler[2][0]), -1, PREG_SPLIT_NO_EMPTY);
+            if (!$extensions) {
+                return true;
+            }
+            foreach ($extensions as $extension) {
+                if (!preg_match('~^["\']?\.?(?:php[0-9]*|phtml)["\']?$~iD', $extension)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** A redirect to this site, including the host the visitor asked for, is ordinary HTTPS or www handling. */
+    private function hasExternalRewrite(string $contents): bool
+    {
+        if (!preg_match_all('~RewriteRule\s+\S{1,512}\s+["\']?https?://([^/\s?\#"\']*)~i', $contents, $rules, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            return false;
+        }
+        $own = [];
+        foreach (['home_url', 'site_url'] as $function) {
+            $host = function_exists($function) ? wp_parse_url($function('/'), PHP_URL_HOST) : null;
+            if (is_string($host) && $host !== '') {
+                $own[] = preg_replace('~^www\.~i', '', strtolower($host));
+            }
+        }
+        foreach ($rules as $rule) {
+            // REQUEST_URI always starts with a slash, so it cannot extend the host.
+            $host = preg_replace('~%\{request_uri\}.*$~D', '', strtolower($rule[1][0]));
+            $host = preg_replace('~:[0-9]{1,5}$~D', '', (string) $host);
+            $host = preg_replace('~^www\.~', '', (string) $host);
+            if (in_array($host, ['%{http_host}', '%{server_name}'], true) || in_array($host, $own, true)) {
+                continue;
+            }
+            // "%1" is the visitor's host only when the nearest condition captured it.
+            $before = substr($contents, 0, $rule[0][1]);
+            $condition = $this->lastDirective($before, 'RewriteCond');
+            if ($host === '%1' && $condition !== null && stripos(substr($before, $condition), 'RewriteRule') === false
+                // With [OR], the text can come from the condition before it instead.
+                && !preg_match('~\([^\n]*\[[^\]\n]*\b(?:OR|ornext)\b[^\]\n]*\]\s*$~iD', substr($before, 0, $condition))
+                && preg_match('~^RewriteCond\s+%\{HTTP_HOST\}\s+\^(?:\(\?:)?www\\\\?\.\)?\??\(~i', substr($before, $condition))) {
+                continue;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    /** Offset of the last line that starts with this directive. */
+    private function lastDirective(string $before, string $directive): ?int
+    {
+        $before = strtolower($before);
+        $directive = strtolower($directive);
+        $length = strlen($before);
+        $last = $length - 1;
+        while ($last >= 0 && ($found = strrpos($before, $directive, $last - $length)) !== false) {
+            $line = $found === 0 ? false : strrpos($before, "\n", $found - 1 - $length);
+            $line = $line === false ? 0 : $line + 1;
+            if (trim(substr($before, $line, $found - $line)) === '') {
+                return $found;
+            }
+            $last = $line - 1;
+        }
+
+        return null;
+    }
+
+    /** @param array<string,mixed> $file */
+    private function withoutKnownGoodHtaccessAutoPrepend(string $contents, array $file): string
+    {
+        $filtered = preg_replace_callback(
+            '~^\s*(?:php_value|php_admin_value)\s+auto_prepend_file\s+(["\']?)([^"\'\r\n]*)\1[ \t]*(?:\R|$)~im',
+            function (array $match) use ($file): string {
+                $value = trim($match[2]);
+                // Callers that supply only text have no installation root to compare with.
+                $known = empty($file['absolute_path'])
+                    ? preg_match('~wordfence-waf\.php$~iD', $value) === 1
+                    : $this->isKnownPrependFile($value, $file);
+
+                return $known || $this->isRecoveryPrependFile($value) ? "\n" : $match[0];
+            },
+            $contents
+        );
+        if (!is_string($filtered) || $filtered === $contents) {
+            return $contents;
+        }
+
+        // The Recovery add-on names the directive in the comments around its own block.
+        $clean = preg_replace('~^\# (?:BEGIN|END) SHIELD-X Recovery auto_prepend_file[ \t]*\r?$~m', '', $filtered);
+
+        return is_string($clean) ? $clean : $filtered;
+    }
+
+    /** @param array<string,mixed> $file */
+    private function hasUnexpectedIniPrepend(string $path, string $contents, array $file): bool
+    {
+        if (!self::isPhpIniFile($path)
+            || !preg_match_all('~^(?:\xEF\xBB\xBF)?[ \t]*(?:\[[^\n]*\][ \t]*)?auto_(?:prepend|append)_file[ \t]*=[ \t]*([^\n]*)~im', str_replace("\r", "\n", $contents), $values)) {
+            return false;
+        }
+        foreach ($values[1] as $value) {
+            // PHP joins text that follows a quoted part, so only one complete value can be known.
+            if (!preg_match('~^(?:"([^"]*)"|\'([^\']*)\'|([^"\';]*))\s*(?:;.*)?$~D', $value, $parts)) {
+                return true;
+            }
+            $bare = trim($parts[3] ?? '');
+            $value = trim(($parts[1] ?? '') . ($parts[2] ?? '') . $bare);
+            // PHP reads these bare words as an empty value. In quotes, each of them names a file.
+            if ($value === '' || in_array(strtolower($bare), ['none', 'off', 'no', 'false', 'null'], true)) {
+                continue;
+            }
+            if (!$this->isKnownPrependFile($value, $file) && !$this->isRecoveryPrependFile($value)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static function isPhpIniFile(string $path): bool
+    {
+        $custom = function_exists('ini_get') ? strtolower(basename(trim((string) ini_get('user_ini.filename')))) : '';
+
+        return in_array(strtolower(basename($path)), array_filter(['.user.ini', 'php.ini', $custom]), true);
+    }
+
+    /** Wordfence writes its loader only in the WordPress root. @param array<string,mixed> $file */
+    private function isKnownPrependFile(string $value, array $file): bool
+    {
+        $value = self::comparisonPath($value);
+        $roots = [WordPressPaths::root(), defined('ABSPATH') ? (string) ABSPATH : ''];
+        $absolute = str_replace('\\', '/', (string) ($file['absolute_path'] ?? ''));
+        $relative = self::normalizePath((string) ($file['path'] ?? ''));
+        if ($relative !== '' && substr($absolute, -strlen('/' . $relative)) === '/' . $relative) {
+            $roots[] = substr($absolute, 0, -strlen('/' . $relative));
+        }
+        foreach ($roots as $root) {
+            foreach ([$root, WordPressPaths::canonicalPath((string) $root)] as $candidate) {
+                if ($candidate !== '' && $value === self::comparisonPath(rtrim($candidate, '/\\') . '/wordfence-waf.php')) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** The Recovery add-on's early firewall is expected only at its configured private location. */
+    private function isRecoveryPrependFile(string $value): bool
+    {
+        if (!defined('ABSPATH') || !class_exists('ShieldXRecovery\\RecoveryInstaller')) {
+            return false;
+        }
+        $root = rtrim(str_replace('\\', '/', (string) ABSPATH), '/');
+        try {
+            $vault = (string) \ShieldXRecovery\RecoveryInstaller::defaultVaultDir($root);
+        } catch (\Throwable $error) {
+            $vault = '';
+        }
+        // Command-line runs cannot confirm the document root, so use the default location beside it.
+        if ($vault === '' && PHP_SAPI === 'cli' && !defined('SHIELDX_RECOVERY_PRIVATE_VAULT')) {
+            $vault = dirname($root) . '/shieldx-recovery';
+        }
+
+        return $vault !== '' && self::comparisonPath($value) === self::comparisonPath($vault . '/early-waf.php');
+    }
+
+    private static function comparisonPath(string $path): string
+    {
+        $path = preg_replace('~/+~', '/', str_replace('\\', '/', trim($path)));
+        $path = is_string($path) ? $path : '';
+
+        return DIRECTORY_SEPARATOR === '\\' ? strtolower($path) : $path;
+    }
+
+    private function hasWpConfigCodeExecution(string $path, string $contents): bool
+    {
+        if (strtolower($path) !== 'wp-config.php') {
+            return false;
+        }
+
+        return (bool) preg_match('~\b(?:eval|assert|base64_decode|gzinflate|str_rot13|shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $contents);
+    }
+
+    private function isUnexpectedAdminAssetPhp(string $path): bool
+    {
+        return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|phar|inc)$~i', $path);
+    }
+
+    private function hasRequestDrivenCommandExecution(string $contents): bool
+    {
+        if (!preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~', $contents)) {
+            return false;
+        }
+
+        return (bool) preg_match('~\b(?:shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $contents);
+    }
+
+    private function hasObfuscationPattern(string $contents): bool
+    {
+        if (preg_match('~preg_replace\s*\([^;]{0,180}/[a-df-z]*+e[a-z]*+[\'"]~is', $contents)) {
+            return true;
+        }
+
+        if (preg_match('~' . self::DECODER . '\s*\(\s*' . self::DECODER . '\s*\(~i', $contents)) {
+            return true;
+        }
+
+        preg_match_all('~\bchr\s*\(\s*\d+\s*\)~i', $contents, $matches);
+
+        return count($matches[0]) >= 8;
+    }
+
+    private function hasWebshellIndicator(string $contents): bool
+    {
+        if ($this->hasWebshellName($contents)) {
+            return true;
+        }
+
+        if (preg_match('~\$_(?:GET|POST|REQUEST|COOKIE)\s*\[\s*["](?:cmd|command|exec|shell|pass|pwd|0)["]\s*\]~i', $contents)
+            && preg_match('~\b(?:shell_exec|system|passthru|proc_open|popen|exec)\s*\(~i', $contents)
+        ) {
+            return true;
+        }
+
+        return (bool) preg_match('~\b(?:mass\h+deface|safe_mode\h+bypass|php\h+shell|command\h+shell)\b~i', $contents);
+    }
+
+    /**
+     * Shell names count as evidence when they form a word of a class or function
+     * name. Letters that only meet inside other words, such as "NewsOptions",
+     * need shell behavior in the same code before they count.
+     */
+    private function hasWebshellName(string $contents): bool
+    {
+        if (!preg_match_all('~\b(?:class|function)\s+(?!(?:FilesManager|getFilesManagerService)\b)(\w*(?:wso|c99|r57|b374k|indoxploit|filesman|filemanager|alfacgiapi|minishell)\w*)\s*[(\s{]~i', $contents, $names)) {
+            return false;
+        }
+        $behavior = null;
+        foreach (array_unique($names[1]) as $name) {
+            // Generated names carry long hexadecimal hashes that can contain "c99".
+            $name = (string) preg_replace('~[0-9a-f]{24,}~i', '_', $name);
+            if (!preg_match_all('~wso|c99|r57|b374k|indoxploit|filesman|filemanager|alfacgiapi|minishell~i', $name, $tokens, PREG_OFFSET_CAPTURE)) {
+                continue;
+            }
+            foreach ($tokens[0] as [$token, $offset]) {
+                $lower = strtolower($token);
+                $rest = substr($name, $offset + strlen($token));
+                $manager = $lower === 'filemanager' || ($lower === 'filesman' && stripos($rest, 'ager') === 0);
+                if (!$manager && $this->isWholeNamePart($name, $token, $offset)) {
+                    return true;
+                }
+                if ($behavior === null) {
+                    $behavior = $this->shellBehavior($contents);
+                }
+                if ($behavior === 2 || ($behavior === 1 && !$manager)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private function isWholeNamePart(string $name, string $token, int $offset): bool
+    {
+        if (!in_array(strtolower($token), ['wso', 'c99', 'r57'], true)) {
+            return true;
+        }
+        $previous = $offset > 0 ? $name[$offset - 1] : '';
+        $next = (string) substr($name, $offset + strlen($token), 1);
+        $lower = $token === strtolower($token);
+        if (!$lower && $token !== strtoupper($token) && $token !== ucfirst(strtolower($token))) {
+            return false;
+        }
+        if ($previous === '' || $previous === '_') {
+            return true;
+        }
+        if (ctype_digit($token[1])) {
+            return !ctype_xdigit($previous);
+        }
+        if (ctype_digit($previous)) {
+            return true;
+        }
+
+        // A capital starts a new word after a small letter, and that word must end with the marker.
+        return !$lower && ctype_lower($previous) && ($next === '' || !ctype_lower($next));
+    }
+
+    /** 2: request-driven commands, evaluation or unguarded file changes. 1: command or evaluation calls. 0: neither. */
+    private function shellBehavior(string $contents): int
+    {
+        $command = (bool) preg_match('~(?<![>:\w])(?:eval|assert|shell_exec|system|passthru|proc_open|popen|(?:pcntl_)?exec|create_function)\s*\(~i', $contents);
+        $request = '\b_(?:GET|POST|REQUEST|COOKIE|FILES)\b|\bINPUT_(?:GET|POST|COOKIE)\b|php://input|\bgetallheaders\s*\(|\$_SERVER\s*\[\s*[\'"]HTTP_';
+        if (preg_match('~' . $request . '~', $contents)
+            && ($command || (preg_match('~\b(?:move_uploaded_file|file_put_contents|fwrite|fputs|unlink|rename|chmod|copy|readfile|rmdir|mkdir|touch|symlink|opendir|scandir|glob|(?:Filesystem|Glob|(?:Recursive)?Directory)Iterator|highlight_file|show_source|extractTo)\s*\('
+                . '|\b(?:include|require)(?:_once)?\s*\(?\s*@?\s*\$|\b(?:fopen|file|file_get_contents)\s*\([^;)]{0,200}?(?:' . $request . ')|\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,96}\]\s*\(~i', $contents)
+                && !preg_match('~\b(?:ABSPATH|WPINC|current_user_can|wp_verify_nonce|check_admin_referer|check_ajax_referer)\b~', $contents)))) {
+            return 2;
+        }
+
+        return $command ? 1 : 0;
+    }
+
+    private function isPersistencePath(string $path): bool
+    {
+        $basename = strtolower(basename($path));
+
+        return strpos($path, 'wp-content/mu-plugins/') === 0
+            || in_array($basename, ['advanced-cache.php', 'db.php', 'object-cache.php', 'sunrise.php'], true);
+    }
+
+    private function hasSuspiciousPersistenceContent(string $contents): bool
+    {
+        return (bool) preg_match('~\b(?:eval|assert|base64_decode|gzinflate|str_rot13|shell_exec|system|passthru|curl_exec|file_get_contents)\s*\(~i', $contents);
+    }
+
+    private function hasHiddenAdminCreation(string $contents): bool
+    {
+        if (!preg_match('~\b(?:wp_create_user|wp_insert_user|wp_update_user|update_user_meta|add_user_to_blog|add_role|set_role)\s*\(~i', $contents)) {
+            return false;
+        }
+
+        // Decode only the role expression. Unrelated concatenations are common in core.
+        if (preg_match_all('~(?:[\'"]role[\'"]\s*=>|\b(?:set_role|add_role)\s*\()\s*((?:(?:[\'"][a-z]+[\'"]|chr\s*\(\s*\d{1,3}\s*\))\s*\.\s*)+(?:[\'"][a-z]+[\'"]|chr\s*\(\s*\d{1,3}\s*\)))~i', $contents, $roles)) {
+            foreach ($roles[1] as $role) {
+                $decoded = preg_replace_callback('~chr\s*\(\s*(\d{1,3})\s*\)~i', static function (array $match): string {
+                    return chr((int) $match[1] % 256);
+                }, $role);
+                if (preg_replace('~[\s.\'"]~', '', (string) $decoded) === 'administrator') {
+                    return true;
+                }
+            }
+        }
+        $promotion = '~(?:\bset_role\s*\(\s*[\'"]administrator[\'"]|\badd_user_to_blog\s*\([^;]{0,180},\s*[\'"]administrator[\'"]|[\'"]role[\'"]\s*=>\s*[\'"]administrator[\'"]|\bupdate_user_meta\s*\([^;]{0,160}[\'"][\w]*capabilities[\'"][^;]{0,160}[\'"](?:administrator|manage_options)[\'"]\s*=>)~i';
+        return (bool) preg_match($promotion, $contents)
+            && (bool) preg_match('~(?:\bwp_create_user\s*\(\s*(?:[\'"][\w.-]+[\'"]|\$_(?:GET|POST|REQUEST))|[\'"](?:user_login|user_pass)[\'"]\s*=>\s*(?:[\'"][^\'"]+[\'"]|\$_(?:GET|POST|REQUEST)))~i', $contents);
+    }
+
+    private function hasSeoSpamInjection(string $contents): bool
+    {
+        if (!preg_match('~\b(?:casino|viagra|cialis|levitra|payday\s+loan|payday|betting|poker|slots|pharma|porn|replica|essay|cheap\s+jerseys|seo\s+spam)\b~i', $contents)) {
+            return false;
+        }
+
+        return (bool) preg_match('~\b(?:add_action|add_filter)\s*\(\s*["\'](?:wp_head|wp_footer|the_content|the_title|template_redirect)["\']~i', $contents)
+            || (bool) preg_match('~\b(?:echo|print)\b[^;]{0,240}(?:<a\s+href=|display\s*:\s*none|visibility\s*:\s*hidden|left\s*:\s*-9999|font-size\s*:\s*0)~is', $contents)
+            || (bool) preg_match('~(?:<a\s+href=|display\s*:\s*none|visibility\s*:\s*hidden|left\s*:\s*-9999|font-size\s*:\s*0)[^;]{0,240}\b(?:casino|viagra|cialis|payday|betting|poker|slots|pharma|porn|replica|essay)\b~is', $contents);
+    }
+
+    private function hasSeoCloaking(string $contents): bool
+    {
+        if (!preg_match('~\$_SERVER\s*\[\s*["\'](?:HTTP_USER_AGENT|HTTP_REFERER|REMOTE_ADDR)["\']\s*\]~i', $contents)) {
+            return false;
+        }
+
+        return (bool) preg_match('~\b(?:googlebot|bingbot|slurp|baiduspider|yandexbot|duckduckbot|crawler|spider)\b~i', $contents)
+            && (bool) preg_match('~\b(?:wp_redirect|header|include|include_once|require|require_once|readfile|file_get_contents|echo|print)\s*\(~i', $contents);
+    }
+
+    private function hasFakePluginHeader(string $path, string $contents): bool
+    {
+        if (strpos($path, 'wp-content/plugins/') === 0) {
+            return false;
+        }
+
+        return (bool) preg_match('~(?:^|/\*)\s*Plugin\s+Name\s*:~im', $contents);
+    }
+
+    private function hasMaliciousCronRegistration(string $contents): bool
+    {
+        if (!preg_match('~\b(?:wp_schedule_event|wp_schedule_single_event|wp_schedule_recurring_event|add_action)\s*\(~i', $contents)) {
+            return false;
+        }
+
+        if (preg_match('~\b(?:eval|assert|include(?:_once)?|require(?:_once)?|call_user_func(?:_array)?)\s*\(?\s*(?:base64_decode|gzinflate|str_rot13)\s*\(~i', $contents)
+            || preg_match('~\b(?:eval|assert|shell_exec|system|passthru)\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)\b~i', $contents)) {
+            return true;
+        }
+
+        if (preg_match('~\b(?:wp_schedule_event|wp_schedule_single_event|wp_schedule_recurring_event|add_action)\s*\([^;]{0,160}\b(?:backdoor|webshell|payload|malware|inject)\b~isD', $contents)) {
+            return true;
+        }
+
+        return $this->hasRemoteCodeExecutionFlow($contents);
+    }
+
+    private function hasRemoteLoader(string $contents): bool
+    {
+        if (!preg_match('~\b(?:file_get_contents|wp_remote_get|wp_remote_post|curl_exec|curl_setopt|fopen|readfile)\s*\(~i', $contents)) {
+            return false;
+        }
+
+        if (!preg_match('~https?://~i', $contents)) {
+            return false;
+        }
+
+        if (preg_match('~\b(?:eval|assert|include|include_once|require|require_once|create_function|call_user_func)\s*\(\s*(?:file_get_contents|wp_remote_get|wp_remote_post|curl_exec|fopen|readfile)\s*\(~is', $contents)) {
+            return true;
+        }
+
+        // A template may be evaluated after a closing tag, so the fetched address itself must be remote here.
+        if (preg_match('~\b(?:eval|assert|include|include_once|require|require_once|create_function|call_user_func)\s*\(' . self::EVAL_PREFIX . '(?:(?:wp_remote_get|wp_remote_post|wp_remote_retrieve_body|curl_exec)\s*\(|(?:file_get_contents|fopen|readfile|stream_get_contents)\s*\([^;]{0,512}?https?://)~i', $contents)) {
+            return true;
+        }
+
+        if (preg_match('~\b(?:include|include_once|require|require_once)\s*\(\s*["\']https?://[^"\']{1,512}\.(?:php|txt|dat|inc|phtml)(?:\?[^"\']{0,256})?["\']~i', $contents)) {
+            return true;
+        }
+
+        return $this->hasRemoteCodeExecutionFlow($contents);
+    }
+
+    /**
+     * Follow decoded or downloaded data through nearby variables into eval or assert.
+     *
+     * @return array{encoded?:bool,remote?:bool}
+     */
+    private function evaluatedVariables(string $contents): array
+    {
+        // An assertion that compares the variable is an ordinary check. Only text that assert() would run counts.
+        if (!preg_match_all('~\b(?:eval|assert(?=\s*\(' . self::EVAL_PREFIX . '\$\w{1,64}\s*[),.]))\s*\(' . self::EVAL_PREFIX . '(\$\w{1,64})~i', $contents, $sinks, PREG_OFFSET_CAPTURE)
+            || !preg_match('~\b(?:' . self::DECODER . '|' . self::REMOTE_FETCH . ')\s*\(~i', $contents)) {
+            return [];
+        }
+        $events = [];
+        foreach ($sinks[1] as $index => [$variable, $unused]) {
+            $events[$sinks[0][$index][1]] = $variable;
+        }
+        $found = [];
+        $sources = [];
+        $offset = 0;
+        $count = 0;
+        $next = -1;
+        $assignment = '~(\$\w{1,64})\s*\.?=(?![=>])\s*+~';
+        $positions = array_keys($events);
+        $cursor = 0;
+        $total = count($positions);
+        while ($cursor < $total) {
+            $matched = $count < self::MAX_EVALUATED_ASSIGNMENTS && preg_match($assignment, $contents, $match, PREG_OFFSET_CAPTURE, $offset);
+            $start = $matched ? $match[0][1] : strlen($contents);
+            for (; $cursor < $total && $positions[$cursor] <= $start; ++$cursor) {
+                $position = $positions[$cursor];
+                $variable = $events[$position];
+                $source = $sources[$variable] ?? null;
+                // Keep the link local so equal names in unrelated functions do not meet.
+                if ($source !== null && $source['kind'] !== 'address' && $position - $source['end'] <= 4000) {
+                    $found[$source['kind']] = true;
+                }
+            }
+            if (!$matched) {
+                break;
+            }
+            ++$count;
+            $offset = $start + strlen($match[0][0]);
+            if ($next < $offset) {
+                $end = strpos($contents, ';', $offset);
+                $next = $end === false ? strlen($contents) : $end;
+            }
+            $value = substr($contents, $offset, min(512, $next - $offset));
+            $kind = $this->assignedSourceKind($value, $sources);
+            if ($kind !== '') {
+                $sources[$match[1][0]] = ['kind' => $kind, 'end' => $next];
+            } elseif (substr(rtrim($match[0][0]), -2) !== '.=') {
+                unset($sources[$match[1][0]]);
+            }
+        }
+
+        return $found;
+    }
+
+    /** @param array<string,array{kind:string,end:int}> $sources */
+    private function assignedSourceKind(string $value, array $sources): string
+    {
+        if (preg_match('~^' . self::EVAL_PREFIX . '\s*' . self::DECODER . '\s*\(~i', $value)) {
+            return 'encoded';
+        }
+        $variables = [];
+        if (preg_match_all('~\$\w{1,64}~', $value, $names)) {
+            foreach ($names[0] as $name) {
+                if (isset($sources[$name])) {
+                    $variables[$sources[$name]['kind']] = true;
+                }
+            }
+        }
+        if (preg_match('~^' . self::EVAL_PREFIX . '\s*(' . self::REMOTE_FETCH . ')\s*\(~i', $value, $fetch)) {
+            $isRemote = preg_match('~^(?:wp_remote_get|wp_remote_post|curl_exec)$~iD', $fetch[1])
+                || isset($variables['address']) || isset($variables['remote']) || preg_match('~https?://~i', $value);
+
+            return $isRemote ? 'remote' : '';
+        }
+        if (preg_match('~^\s*["\']https?://~i', $value)) {
+            return 'address';
+        }
+        // Follow plain copies and simple text helpers only.
+        if ($variables !== [] && preg_match('~^' . self::EVAL_PREFIX . '\s*(?:(?:trim|ltrim|rtrim|substr|stripslashes|str_replace|strtr|implode)\s*\(|\$\w+\s*(?:\[[^\]]{0,64}\]\s*)?(?:\.|$))~i', $value)) {
+            foreach (['encoded', 'remote'] as $kind) {
+                if (isset($variables[$kind])) {
+                    return $kind;
+                }
+            }
+        }
+
+        return '';
+    }
+
+    private function hasRemoteCodeExecutionFlow(string $contents): bool
+    {
+        return (bool) preg_match('~\$\w+\s*=\s*(?:file_get_contents|wp_remote_get|wp_remote_post|curl_exec|fopen)\s*\(\s*["\']https?://[^;]{1,512};.{0,600}\b(?:eval|assert|include|include_once|require|require_once|create_function|call_user_func)\s*\(\s*\$\w+~is', $contents);
+    }
+
+    private function hasVariableFunctionExecution(string $contents): bool
+    {
+        if (!preg_match('~\$_(?:GET|POST|REQUEST|COOKIE)\b~', $contents)) {
+            return false;
+        }
+
+        return (bool) preg_match('~(?:\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,96}\])\s*\(~i', $contents)
+            || (bool) preg_match('~\$\w+\s*=\s*\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,96}\]\s*;[^;]{0,160}\$\w+\s*\(~is', $contents)
+            || (bool) preg_match('~\bcall_user_func(?:_array)?\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)\s*\[~i', $contents)
+            || (bool) preg_match('~(\$\w+)\s*=\s*\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,96}\]\s*;[^;]{0,160}\bcall_user_func(?:_array)?\s*\(\s*\1\s*[,)]~is', $contents)
+            || (bool) preg_match('~\$\{\s*\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,96}\]\s*\}\s*\(~i', $contents);
+    }
+
+    private function isPhpLikePath(string $path): bool
+    {
+        return (bool) preg_match('~\.(?:php[0-9]?|phtml|phar|inc)(?:\.(?:bak|old|orig|save|swp))?$~i', $path);
+    }
+
+    private function isTrustedWordPressCompatibilityFile(string $path): bool
+    {
+        return in_array($path, [
+            'wp-includes/class-snoopy.php',
+        ], true);
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function issue(string $ruleId, string $type, string $severity, string $description, string $path, string $evidence): array
+    {
+        return [
+            'rule_id' => $ruleId,
+            'type' => $type,
+            'severity' => $severity,
+            'status' => 'active',
+            'source' => 'scanner',
+            'description' => $description,
+            'affected_path' => $path,
+            'evidence' => $evidence,
+            'threat_id' => $this->threatId($ruleId, $path),
+        ];
+    }
+
+    private function threatId(string $ruleId, string $path): string
+    {
+        return 'sx-' . substr(sha1($ruleId . '|' . self::normalizePath($path)), 0, 29);
+    }
+}

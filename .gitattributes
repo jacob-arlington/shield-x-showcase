@@ -1,0 +1,26 @@
+# The release checks compare these root and plugin notices byte for byte.
+/LICENSE text eol=lf
+/THIRD_PARTY.txt text eol=lf
+/src/plugin/LICENSE text eol=lf
+/src/plugin/THIRD_PARTY.txt text eol=lf
+
+# Preserve the exact upstream and patched Cap.js bytes in every checkout.
+src/plugin/assets/vendor/cap/** -text
+
+# Signed threat catalogs bind the exact bytes and sizes of these artifacts.
+
+# Keep the released Notifications source bytes stable on Windows checkouts.
+
+# Keep 2.0.256 release fingerprints stable on Windows checkouts.
+readme.txt text eol=lf
+src/plugin/readme.txt text eol=lf
+src/plugin/CHANGELOG.md text eol=lf
+src/plugin/includes/Core/SettingsPortability.php text eol=lf
+src/plugin/languages/xerotact-shield-x-security.pot text eol=lf
+
+# Preserve the tested 2.0.257 renewal files on Windows checkouts.
+src/plugin/includes/Security/VirtualPatchRepository.php text eol=lf
+tests/unit/ThreatIntelligencePipelineTest.php text eol=lf
+
+# Keep the 2.0.258 package and feed inputs byte-identical after a Windows checkout.
+src/plugin/includes/Maintenance/ScheduledTransferQueue.php text eol=lf
