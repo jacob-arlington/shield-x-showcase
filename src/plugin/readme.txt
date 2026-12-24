@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.7.14
+Stable tag: 2.7.15
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,13 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.7.15 =
+
+* Fix the refresh of the Recovery files after an update on sites that use system cron. It failed and tried again every hour.
+* The log now says when cron or WP-CLI runs as a different system user than the website, which Recovery refuses.
+* Scheduled tasks keep the HTTPS address of the full restore page and leave cache clearing after a restore to the website.
+* Fix early firewall alerts from scheduled tasks when a site only had no visitors for some hours.
+
 = 2.7.14 =
 
 * Restore points finish only when every file is saved. An unreadable file is named, and old restore points are removed by your retention settings.
@@ -288,18 +295,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Preserve newer schedule settings when saving older forms and improve backup retries and retention checks.
 * Improve scan and firewall counts, notification handling, setup previews and log exclusions.
 
-= 2.7.1 =
-
-* Choose whether to block XML-RPC, allow only verified Jetpack and WordPress.com requests, or allow all. Existing settings are preserved.
-* Prevent the firewall from flagging verified Jetpack callbacks as enumeration probes while keeping other firewall checks active.
-
-= 2.7.0 =
-
-* Improve Google Drive backup retries and check that uploads finish before reporting success.
-* Keep scheduled report times accurate and show incomplete scans and failed database checks more clearly.
-* Fix spacing in the plugin update dialog.
-
 == Upgrade Notice ==
+
+= 2.7.15 =
+
+Fixes the hourly failed refresh of Recovery files on sites that use system cron.
 
 = 2.7.14 =
 

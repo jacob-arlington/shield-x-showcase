@@ -1,10 +1,10 @@
 {
     "schema":  1,
-    "generated_at":  "2026-12-24T11:57:37.0849504Z",
+    "generated_at":  "2026-12-24T14:16:00.4931983Z",
     "products":  {
                      "shield-x":  {
-                                      "version":  "2.7.14",
-                                      "fingerprint":  "245abfab69d66ab5d57f3c941ca45d37e802bdd3e43148985c1f28f89548ffc2"
+                                      "version":  "2.7.15",
+                                      "fingerprint":  "74ce70f5ea137c5abff429f24ad87d4fef90854e8de64f2517a8f8a6566429bd"
                                   },
                      "shieldx-ai":  {
                                         "version":  "1.0.77",
@@ -19,12 +19,12 @@
                                                    "fingerprint":  "0792a87933a7e58224691a2224873ca4feecffa964c972ba2601801eb011349a"
                                                },
                      "shieldx-pulse":  {
-                                           "version":  "2.0.97",
-                                           "fingerprint":  "85e5a745d36d3363d839cd43e879dc9d8addbe27fe562416e1934223a71f82d6"
+                                           "version":  "2.0.98",
+                                           "fingerprint":  "1dbb06f66784e5d4cedbbd4e5bc3b28ffaaf7102a006181032c54d8eabb4c2d0"
                                        },
                      "shieldx-recovery":  {
-                                              "version":  "2.0.115",
-                                              "fingerprint":  "d852764cfc8d4b3c0e9a1d1b69a693534ba34fa642e7668f5384a9b06d2754ff"
+                                              "version":  "2.0.116",
+                                              "fingerprint":  "684edb19b289a0b6b868759f47831192577faa37c32ee9724d97812198d3cf96"
                                           },
                      "shieldx-scheduler":  {
                                                "version":  "2.0.99",
@@ -40,7 +40,7 @@
                                          }
                  },
     "update_server":  {
-                          "build":  "20261224.1",
-                          "fingerprint":  "734b4bd80c17f66c7c2f3a403dad90cd4ab370071e517b2deb11daa7c094c773"
+                          "build":  "20261224.2",
+                          "fingerprint":  "8de85a7afd9fb5f7287c0435ef8578cd91275fdbcbf3262206828bc815cb0cc3"
                       }
 }

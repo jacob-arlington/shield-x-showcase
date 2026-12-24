@@ -67,6 +67,12 @@ final class PrivateStoragePath
         return $recorded !== '' ? $recorded : self::wordPressAtWebRoot();
     }
 
+    /** The proved served folder, for a task without a web request. Empty when a web request runs or nothing was proved. */
+    public static function recordedRootForCommandLine(): string
+    {
+        return self::commandLine(PHP_SAPI, $_SERVER) ? self::recordedRoot() : '';
+    }
+
     /** Record the served folder. Only a signed-in administrator's web request inside that folder can prove it. */
     public static function rememberServedRoot(): void
     {
