@@ -10,6 +10,34 @@ namespace {
         }
     }
 
+    if (!function_exists('esc_attr__')) {
+        function esc_attr__($text, $domain = 'default'): string
+        {
+            return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');
+        }
+    }
+
+    if (!function_exists('wp_nonce_field')) {
+        function wp_nonce_field($action = -1): void
+        {
+            echo '<input type="hidden" name="_wpnonce" value="nonce">';
+        }
+    }
+
+    if (!function_exists('wp_kses')) {
+        function wp_kses($content, $allowed): string
+        {
+            return (string) $content;
+        }
+    }
+
+    if (!function_exists('esc_url')) {
+        function esc_url($url): string
+        {
+            return htmlspecialchars((string) $url, ENT_QUOTES, 'UTF-8');
+        }
+    }
+
     if (!function_exists('add_query_arg')) {
         function add_query_arg($args, $url): string
         {
@@ -99,6 +127,31 @@ namespace ShieldX\Tests {
             $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/AdminPage.php');
             self::assertStringContainsString('renderShadowMemoryWarning($this->lastFileScanSkippedShadows($scanner, $scanRepository))', $source);
             self::assertStringContainsString("renderShadowMemoryWarning(\$this->queryFlag('shieldx_shadow_skipped'))", $source);
+        }
+
+        public function testIssue1361NoLocalTrustIsOfferedForShieldXItself(): void
+        {
+            $page = (new ReflectionClass(AdminPage::class))->newInstanceWithoutConstructor();
+            foreach (['xerotact-shield-x-security' => false, 'example' => true] as $slug => $offered) {
+                foreach ([
+                    'renderComponentProvenanceAction' => ['type' => 'plugin', 'slug' => $slug, 'status' => 'unverified'],
+                    'renderPluginVerifierPanel' => ['last_result' => ['errors' => [$slug => 'R']]],
+                ] as $name => $argument) {
+                    $method = new ReflectionMethod(AdminPage::class, $name);
+                    if (PHP_VERSION_ID < 80100) {
+                        $method->setAccessible(true);
+                    }
+                    ob_start();
+                    try {
+                        $method->invoke($page, $argument);
+                    } finally {
+                        $html = (string) ob_get_clean();
+                    }
+                    self::assertSame($offered, strpos($html, 'shieldx_trust_installed_plugin') !== false, $name . $slug);
+                    self::assertSame($offered, strpos($html, 'shieldx_upload_plugin_package') !== false, $name . $slug);
+                    self::assertSame(!$offered, strpos($html, 'cannot trust its own files') !== false, $name . $slug);
+                }
+            }
         }
 
         public function testDisableTwoFactorPasswordCheckRequiresCurrentPassword(): void
@@ -231,6 +284,178 @@ namespace ShieldX\Tests {
             }
             $GLOBALS['shieldx_test_current_user_id'] = 1;
             $_SERVER['REQUEST_METHOD'] = 'POST';
+        }
+
+        /** @param mixed ...$arguments */
+        private function invokePrivate(string $name, ...$arguments)
+        {
+            $method = new ReflectionMethod(AdminPage::class, $name);
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            return $method->invokeArgs((new ReflectionClass(AdminPage::class))->newInstanceWithoutConstructor(), $arguments);
+        }
+
+        /** @param array<string,mixed> $settings */
+        private function saveWaf(array $settings): void
+        {
+            \ShieldX\Security\WafSettings::fromWordPress()->save([], [], $settings + \ShieldX\Security\WafSettings::fromWordPress()->all());
+        }
+
+        /**
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1347ClearAllRemovesOnlyWhatTheTableShowsAndAsksFirst(): void
+        {
+            $this->defineAdminFunctions();
+            $GLOBALS['shieldx_test_options'] = [];
+            $GLOBALS['shieldx_test_valid_nonces']['shieldx_clear_waf_access_table'] = 'n';
+            $_POST = $_REQUEST = ['_wpnonce' => 'n'];
+            $hidden = [
+                'country_blocklist' => ['KP', 'RU'],
+                'user_agent_blocklist' => ['BadBot'],
+                'referrer_blocklist' => ['spam.example'],
+                'hostname_blocklist' => ['bad.example'],
+                'reputation_hostname_blocklist' => ['feed.example'],
+                'reputation_user_agent_blocklist' => ['FeedBot'],
+            ];
+            $this->saveWaf($hidden + [
+                'ip_allowlist' => ['198.51.100.1'],
+                'ip_blocklist' => ['203.0.113.7'],
+                'reputation_allowlist' => ['198.51.100.2'],
+                'reputation_ip_blocklist' => ['203.0.113.8'],
+                'temporary_blocks' => [['id' => 'abcdef0123456789', 'type' => 'ip', 'value' => '203.0.113.9', 'expires_at' => time() + 3600]],
+            ]);
+            $before = \ShieldX\Security\WafSettings::fromWordPress()->all();
+            self::assertCount(5, $this->invokePrivate('wafAccessControlRows', $before, [], [], []));
+
+            self::assertSame('1', $this->redirectQuery('clearWafAccessTable')['shieldx_waf_access_cleared']);
+            $after = \ShieldX\Security\WafSettings::fromWordPress()->all();
+            self::assertSame([], $this->invokePrivate('wafAccessControlRows', $after, [], [], []));
+            foreach (array_keys($hidden) as $key) {
+                self::assertNotEmpty($before[$key], $key);
+                self::assertSame($before[$key], $after[$key], $key);
+            }
+
+            foreach (['wp_nonce_field' => '', 'esc_url' => 'return $a[0];', 'esc_attr__' => 'return $a[0];'] as $name => $body) {
+                if (!function_exists($name)) {
+                    eval('function ' . $name . '(...$a) { ' . $body . ' }');
+                }
+            }
+            $html = function (int $total, int $shown): string {
+                ob_start();
+                $this->invokePrivate('renderClearWafAccessForm', $total, $shown);
+
+                return (string) ob_get_clean();
+            };
+            self::assertMatchesRegularExpression('/data-shieldx-confirm="Remove all 5 entries in this table\?[^"]+Country, browser, referrer and hostname blocks are kept\."/', $html(5, 5));
+            self::assertStringNotContainsString('<form', $html(5, 2), 'A filtered table does not show everything that would be removed.');
+            self::assertSame('', $html(0, 0));
+        }
+
+        /**
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1366BlockInsideAWhitelistedRangeIsRefusedAndExplained(): void
+        {
+            $this->defineAdminFunctions();
+            $GLOBALS['shieldx_test_options'] = [];
+            $_SERVER['REMOTE_ADDR'] = '192.0.2.200';
+            foreach (['shieldx_waf_access_action', 'shieldx_waf_hit_action', 'shieldx_activity_quick_block'] as $action) {
+                $GLOBALS['shieldx_test_valid_nonces'][$action] = 'n';
+            }
+            $post = static function (string $handler, string $ip): array {
+                return ['_wpnonce' => 'n'] + [
+                    'wafAccessAction' => ['waf_access_action' => 'block_ip|' . rtrim(strtr(base64_encode($ip), '+/', '-_'), '=')],
+                    'wafHitAction' => ['hit_ip' => $ip, 'hit_action' => 'block'],
+                    'activityQuickBlock' => ['block_type' => 'ip', 'block_value' => $ip],
+                ][$handler];
+            };
+            foreach (['wafAccessAction', 'wafHitAction', 'activityQuickBlock'] as $handler) {
+                foreach ([['198.51.100.7', '198.51.100.0/24'], ['2606:4700:5::7', '2606:4700::/32'], ['198.51.100.7', '198.51.100.7/32']] as [$ip, $range]) {
+                    $this->saveWaf(['ip_allowlist' => [$range], 'ip_blocklist' => []]);
+                    $_POST = $_REQUEST = $post($handler, $ip);
+                    $query = $this->redirectQuery($handler);
+                    self::assertSame('1', $query['shieldx_waf_error'] ?? '', $handler . ' ' . $ip);
+                    foreach (['shieldx_waf_access_updated', 'shieldx_saved', 'shieldx_blocked'] as $success) {
+                        self::assertArrayNotHasKey($success, $query);
+                    }
+                    $message = \ShieldX\Support\AdminFlashNotice::consume('shieldx_waf_error');
+                    self::assertStringContainsString($ip . ' was not blocked', $message);
+                    self::assertStringContainsString($range, $message);
+                    $saved = \ShieldX\Security\WafSettings::fromWordPress()->all();
+                    self::assertSame([$range], $saved['ip_allowlist']);
+                    self::assertSame([], $saved['ip_blocklist']);
+                }
+
+                // Control: other ranges and a whitelisted single address inside a blocked range do not stop a block that works.
+                foreach ([['198.51.101.7', '198.51.100.0/24'], ['2606:4701::7', '2606:4700::/32']] as [$ip, $range]) {
+                    $this->saveWaf(['ip_allowlist' => [$range], 'ip_blocklist' => []]);
+                    $_POST = $_REQUEST = $post($handler, $ip);
+                    self::assertArrayNotHasKey('shieldx_waf_error', $this->redirectQuery($handler));
+                    $settings = \ShieldX\Security\WafSettings::fromWordPress();
+                    self::assertSame([$ip], $settings->all()['ip_blocklist']);
+                    self::assertSame('block', $settings->assessRequest(['ip' => $ip])['action']);
+                }
+            }
+
+            // The administrator's own address is never blocked, and the page must say so.
+            foreach (['wafAccessAction', 'wafHitAction'] as $handler) {
+                $this->saveWaf(['ip_allowlist' => [], 'ip_blocklist' => []]);
+                $_POST = $_REQUEST = $post($handler, '192.0.2.200');
+                $query = $this->redirectQuery($handler);
+                self::assertSame('1', $query['shieldx_waf_error'] ?? '', $handler);
+                self::assertArrayNotHasKey('shieldx_waf_access_updated', $query);
+                self::assertArrayNotHasKey('shieldx_saved', $query);
+                self::assertStringContainsString('192.0.2.200 was not blocked', \ShieldX\Support\AdminFlashNotice::consume('shieldx_waf_error'));
+                self::assertSame([], \ShieldX\Security\WafSettings::fromWordPress()->all()['ip_blocklist']);
+            }
+
+            $covering = function (string $value, string $list): string {
+                return $this->invokePrivate('wafAllowlistEntryCovering', $value, $list);
+            };
+            self::assertSame('', $covering('198.51.100.0/24', '198.51.100.7'));
+            self::assertSame('198.51.0.0/16', $covering('198.51.100.0/24', "10.0.0.1\n198.51.0.0/16"));
+            self::assertSame('', $covering('198.51.0.0/16', '198.51.100.0/24'));
+        }
+
+        /**
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1358SectionPanelsShowTheirRealTotalAndPages(): void
+        {
+            $this->defineAdminFunctions();
+            foreach (['esc_url' => 'return $a[0];', 'esc_attr__' => 'return $a[0];'] as $name => $body) {
+                if (!function_exists($name)) {
+                    eval('function ' . $name . '(...$a) { ' . $body . ' }');
+                }
+            }
+            $panel = function (array $list): string {
+                ob_start();
+                $this->invokePrivate('renderActiveIssuePanel', 'database', 'Database Issues', $list,
+                    \ShieldX\Scanner\CoreFileVerifier::fromWordPress(), \ShieldX\Scanner\PluginFileVerifier::fromWordPress(),
+                    \ShieldX\Scanner\ScannerRemediation::fromWordPress(), 'form', false);
+
+                return (string) ob_get_clean();
+            };
+            $list = ['issues' => [], 'total' => 0, 'page' => 1, 'pages' => 1, 'available' => true];
+            self::assertStringContainsString('No active database scanner issues.', $panel($list));
+
+            $unread = $panel(['available' => false] + $list);
+            self::assertStringNotContainsString('No active', $unread);
+            self::assertStringNotContainsString('0 unresolved', $unread);
+            self::assertStringContainsString('could not be read', $unread);
+
+            $second = $panel(['total' => 700, 'page' => 2, 'pages' => 3] + $list);
+            self::assertStringContainsString('700 unresolved', $second);
+            self::assertStringContainsString('of 700 findings', $second);
+            self::assertStringContainsString('shieldx_database_issue_page=1', $second);
+            self::assertStringContainsString('shieldx_database_issue_page=3', $second);
+            self::assertStringContainsString('#shieldx-database-issues', $second);
         }
 
         /**

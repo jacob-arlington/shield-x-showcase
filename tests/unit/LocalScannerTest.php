@@ -413,6 +413,115 @@ final class LocalScannerTest extends TestCase
         self::assertContains('SX-SCAN-INTEGRITY-001', array_column($repo->issues, 'rule_id'));
     }
 
+    public function testIssue1362PhpErrorLogMayHaveStackTracesRotateAndBeLarge(): void
+    {
+        $repo = new MemoryScanRepository();
+        $scanner = new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+        $line = "[21-Dec-2026 10:01:13 UTC] PHP Warning:  sample\n";
+        $fatal = "[21-Dec-2026 10:01:14 UTC] PHP Fatal error:  Uncaught Error: Call to undefined function x() in /srv/a.php:3\nStack trace:\n#0 /srv/b.php(4): include()\n#1 {main}\n\nNext Exception: again in /srv/a.php:4\nStack trace:\n#0 {main}\n  thrown in /srv/a.php on line 3\n"
+            . "[21-Dec-2026 10:01:14 UTC] PHP Stack trace:\n[21-Dec-2026 10:01:14 UTC] PHP   1. {main}() /srv/a.php:0\n";
+        $time = time();
+        foreach (['wp-admin/error_log' => 'core-admin', 'error_log' => 'root'] as $path => $scope) {
+            $file = $this->rootDir . '/' . $path;
+            $scan = static function (string $contents) use ($file, $scanner, $scope, $repo, &$time): array {
+                $repo->issues = [];
+                file_put_contents($file, $contents);
+                touch($file, $time += 10);
+                $scanner->runQuickScan(50, $scope);
+
+                return array_column($repo->issues, 'rule_id');
+            };
+            $scan($line);
+            self::assertSame([], $scan($line . $fatal), $path);
+            self::assertSame([], $scan($line . $fatal . str_repeat($fatal, 4000)), 'A log above 1 MB.');
+            self::assertSame([], $scan($fatal), 'A new log after rotation.');
+            self::assertSame(hash('sha256', $fatal), $repo->records[$path]['file_hash']);
+            foreach ([$fatal . "free text\n", "#0 {main}\n" . $fatal, $fatal . '#0 no line end', $fatal . "#0 <?php x();\n"] as $bad) {
+                self::assertContains('SX-SCAN-INTEGRITY-001', $scan($bad), $path . ': ' . substr($bad, -20));
+                self::assertSame(hash('sha256', $fatal), $repo->records[$path]['file_hash'], 'A reported change must keep the old record.');
+            }
+            self::assertNotSame([], $scan($fatal . "#0 <?php eval(base64_decode(\$_POST['x']));\n"));
+            unlink($file);
+        }
+        // Tracked only when the owner added the log file type.
+        $file = $this->contentDir . '/debug.log';
+        file_put_contents($file, $line . $fatal);
+        self::assertTrue(\ShieldX\Scanner\ScanFile::isExpectedChange(['path' => 'wp-content/debug.log', 'absolute_path' => $file, 'size' => filesize($file)], (string) hash_file('sha256', $file), hash('sha256', $line), strlen($line)));
+    }
+
+    public function testIssue1362CleanCacheChangesAreNotReportedButMalwareThereIs(): void
+    {
+        foreach (['wp-content/cache/page/index.php', 'wp-content/upgrade/pack/index.php'] as $path) {
+            $repo = new MemoryScanRepository();
+            $scanner = new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+            $file = $this->rootDir . '/' . $path;
+            mkdir(dirname($file), 0777, true);
+            file_put_contents($file, '<?php return array(1);');
+            $scanner->runQuickScan(50, 'content-other');
+            self::assertArrayHasKey($path, $repo->records);
+
+            $clean = '<?php return array(1, 2);';
+            file_put_contents($file, $clean);
+            touch($file, time() + 10);
+            $scanner->runQuickScan(50, 'content-other');
+            self::assertSame([], array_column($repo->issues, 'rule_id'));
+            self::assertSame(hash('sha256', $clean), $repo->records[$path]['file_hash']);
+
+            file_put_contents($file, "<?php eval(base64_decode(\$_POST['x']));");
+            touch($file, time() + 20);
+            $scanner->runQuickScan(50, 'content-other');
+            $rules = array_column($repo->issues, 'rule_id');
+            self::assertContains('SX-SCAN-INTEGRITY-001', $rules);
+            self::assertGreaterThan(1, count(array_unique($rules)));
+            self::assertSame(hash('sha256', $clean), $repo->records[$path]['file_hash']);
+            unlink($file);
+        }
+    }
+
+    public function testIssue1362AMalwareFindingInAnEarlierPartOfALargeCacheFileKeepsTheChangeReported(): void
+    {
+        $repo = new MemoryScanRepository();
+        $scanner = new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+        $path = 'wp-content/cache/page/large.php';
+        $file = $this->rootDir . '/' . $path;
+        mkdir(dirname($file), 0777, true);
+        file_put_contents($file, '<?php return 1;');
+        $scanner->runQuickScan(50, 'content-other');
+        file_put_contents($file, "<?php eval(base64_decode(\$_POST['x']));\n" . str_repeat("\$a = 1; // cached page\n", 200000));
+        touch($file, time() + 10);
+        $scanner->runQuickScan(50, 'content-other');
+        self::assertContains('SX-SCAN-INTEGRITY-001', array_column($repo->issues, 'rule_id'));
+        self::assertSame(hash('sha256', '<?php return 1;'), $repo->records[$path]['file_hash']);
+    }
+
+    public function testIssue1359AChangeAfterAPluginUpdateNamesTheOutdatedHashes(): void
+    {
+        $path = 'wp-content/plugins/example/example.php';
+        file_put_contents($this->rootDir . '/' . $path, "<?php\n// 1.0\n");
+        $storage = new FileStorage($this->rootDir . '/private');
+        $version = '1.0';
+        $make = function () use ($storage, &$version): \ShieldX\Scanner\PluginFileVerifier {
+            return new \ShieldX\Scanner\PluginFileVerifier($storage, $this->rootDir, $this->contentDir . '/plugins', static function () use (&$version): array {
+                return ['example/example.php' => ['Name' => 'Example', 'Version' => $version]];
+            }, static function (): object {
+                throw new \RuntimeException('WordPress.org is not available.');
+            });
+        };
+        $make()->trustInstalledPluginVersion('example');
+        $repo = new MemoryScanRepository();
+        $scan = function () use ($repo, $make): void {
+            (new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, null, $make()))->runQuickScan(50, 'plugins');
+        };
+        $scan();
+        $version = '2.0';
+        file_put_contents($this->rootDir . '/' . $path, "<?php\n// 2.0\n");
+        touch($this->rootDir . '/' . $path, time() + 10);
+        $scan();
+        $evidence = implode(' ', array_column($repo->issues, 'evidence'));
+        self::assertContains('SX-SCAN-INTEGRITY-001', array_column($repo->issues, 'rule_id'));
+        self::assertStringContainsString('updated from version 1.0 to 2.0', $evidence);
+    }
+
     public function testProtectedJsonLogRotationDoesNotHideExecutableChanges(): void
     {
         $repo = new MemoryScanRepository();

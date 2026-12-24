@@ -18,6 +18,8 @@ final class FileStorage
     public const FALLBACK_NAMES_OPTION = 'shieldx_fallback_names_used';
     public const FALLBACK_ID_OPTION = 'shieldx_storage_fallback_id';
     public const FALLBACK_MARKER_PREFIX = 'shieldx_storage_marker_';
+    /** What the last web request used, and for which SHIELDX_STORAGE_DIR. A command-line task may not know which folder is served. */
+    public const LOCATION_OPTION = 'shieldx_storage_location';
     private const MARKER_FILE = '.shield-x-storage.json';
     private const MARKER_VERSION = 2;
 
@@ -54,36 +56,156 @@ final class FileStorage
             return new self(self::$wordpressBaseDir, self::$wordpressExposed);
         }
 
-        $configured = defined('SHIELDX_STORAGE_DIR') ? (string) constant('SHIELDX_STORAGE_DIR') : '';
-        $configured = self::safeConfiguredStoragePath($configured);
-        if ($configured !== '') {
-            return self::selectStorage($configured, false);
+        $configured = self::acceptedConfiguredPath();
+        [$path, $exposed] = $configured !== '' ? [$configured, false] : self::defaultStorage();
+        $location = ['configured' => self::configuredStoragePath(), 'used' => $path];
+        if (self::isWebRequest() && function_exists('get_option') && self::lastLocation() !== $location) {
+            update_option(self::LOCATION_OPTION, $location, true);
         }
 
-        $uploadsStorage = self::uploadsStoragePath();
-        $outsideWebRoot = self::outsideWebRootStoragePath();
+        return self::selectStorage($path, $exposed);
+    }
 
-        if ($outsideWebRoot !== '' && $uploadsStorage !== '' && self::isRecognizedStorageRootAt($outsideWebRoot) && self::isRecognizedStorageRootAt($uploadsStorage)) {
-            if (!self::storagePathHasUserData($outsideWebRoot) && self::storagePathHasUserData($uploadsStorage)) {
-                return self::selectStorage($uploadsStorage, true);
+    /** @return array{configured:string,used:string} */
+    private static function lastLocation(): array
+    {
+        $saved = function_exists('get_option') ? get_option(self::LOCATION_OPTION, []) : [];
+
+        return ['configured' => (string) ($saved['configured'] ?? ''), 'used' => (string) ($saved['used'] ?? '')];
+    }
+
+    private static function configuredStoragePath(): string
+    {
+        return defined('SHIELDX_STORAGE_DIR') ? trim((string) constant('SHIELDX_STORAGE_DIR')) : '';
+    }
+
+    /** The command line cannot tell which folder is served, so there it follows the web requests. */
+    private static function acceptedConfiguredPath(): string
+    {
+        $path = self::safeConfiguredStoragePath(self::configuredStoragePath());
+        if ($path === '' || self::isWebRequest()) {
+            return $path;
+        }
+        // A new setting is accepted until a web request has decided about it.
+        $last = self::lastLocation();
+
+        return $last['configured'] === self::configuredStoragePath() && $last['used'] !== $path ? '' : $path;
+    }
+
+    /** Only a web request knows the served folder. WP-CLI reports the WordPress folder instead. */
+    private static function isWebRequest(): bool
+    {
+        return !PrivateStoragePath::isCommandLine() && PrivateStoragePath::documentRoot() !== '';
+    }
+
+    /**
+     * Every request type must find the same folder. A folder that holds records is never replaced by an empty one.
+     *
+     * @return array{0:string,1:bool} The folder, and whether the web server may be able to serve it.
+     */
+    private static function defaultStorage(): array
+    {
+        $uploads = self::uploadsStoragePath();
+        [$outside, $beside] = self::privateLocations();
+        $lastUsed = self::lastLocation()['used'];
+        // A command-line task may run as another user and see other folders as usable. It follows the web requests.
+        if (!self::isWebRequest() && in_array($lastUsed, array_filter([$uploads, $outside, $beside]), true)) {
+            return [$lastUsed, $lastUsed === $uploads];
+        }
+
+        $outside = self::usablePrivatePath($outside);
+        $beside = self::storageBesideWordPress();
+        $private = array_filter([$beside, $outside]);
+        foreach ($private as $path) {
+            if ($path === $lastUsed && self::isRecognizedStorageRootAt($path)) {
+                return [$path, false];
             }
-
-            return self::selectStorage($outsideWebRoot, false);
+        }
+        $uploadsRecognized = $uploads !== '' && self::isRecognizedStorageRootAt($uploads);
+        foreach ($private as $path) {
+            // Only a site with WordPress in its own folder could use two folders at once. There, logs alone do not count,
+            // and approvals alone do not hide the backups that visitor and cron requests saved in uploads.
+            if (self::isRecognizedStorageRootAt($path) && (self::storageHoldsRecords($path, false) || (WordPressPaths::corePrefix() === '' && self::storagePathHasUserData($path)))) {
+                return [$path, false];
+            }
+        }
+        if ($uploadsRecognized && self::storageHoldsRecords($uploads)) {
+            return [$uploads, true];
+        }
+        foreach ($private as $path) {
+            if (self::isRecognizedStorageRootAt($path)) {
+                return [$path, false];
+            }
+        }
+        // Only a web request may leave an existing folder for a new one.
+        $new = $outside !== '' ? $outside : $beside;
+        if ($new !== '' && (!$uploadsRecognized || self::isWebRequest())) {
+            return [$new, false];
         }
 
-        if ($outsideWebRoot !== '' && self::isRecognizedStorageRootAt($outsideWebRoot)) {
-            return self::selectStorage($outsideWebRoot, false);
+        return [$uploads !== '' ? $uploads : self::fallbackStoragePath(sys_get_temp_dir()), true];
+    }
+
+    /** Backups, restore points, quarantine, jobs, keys, approved plugin versions and everything else that SHIELD-X cannot build again. */
+    private static function storageHoldsRecords(string $path, bool $countApprovals = true): bool
+    {
+        $entries = is_dir($path) ? @scandir($path) : [];
+        if ($entries === false) {
+            return true;
+        }
+        $ignored = ['.', '..', '.htaccess', 'web.config', 'index.php', self::MARKER_FILE, 'cache', 'logs', 'tmp', $countApprovals ? '' : 'profiles'];
+        foreach (array_diff($entries, $ignored) as $entry) {
+            $entry = $path . '/' . $entry;
+            try {
+                $files = is_dir($entry) && !is_link($entry)
+                    ? new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($entry, \FilesystemIterator::SKIP_DOTS)) : [new \SplFileInfo($entry)];
+                foreach ($files as $file) {
+                    if (substr($file->getFilename(), -5) !== '.lock') {
+                        return true;
+                    }
+                }
+            } catch (\RuntimeException $error) {
+                // A folder that cannot be read may hold records.
+                return true;
+            }
         }
 
-        if ($uploadsStorage !== '' && self::isRecognizedStorageRootAt($uploadsStorage)) {
-            return self::selectStorage($uploadsStorage, true);
+        return false;
+    }
+
+    /** What the administrator must know about the location of the storage. Empty when nothing needs attention. */
+    public function locationWarning(): string
+    {
+        $warnings = [];
+        $configured = self::configuredStoragePath();
+        if ($configured !== '' && self::acceptedConfiguredPath() === '') {
+            $warnings[] = sprintf(
+                /* translators: 1: folder path from wp-config.php, 2: folder in use. */
+                __('SHIELD-X does not use the folder %1$s that SHIELDX_STORAGE_DIR in wp-config.php names. It uses %2$s instead. The folder must be a full path outside every website folder. It must not be a link, and its name must contain shield-x. Correct the path in wp-config.php.', 'xerotact-shield-x-security'),
+                $configured,
+                $this->baseDir
+            );
+        }
+        if ($this->exposed || $this->isInsideWebRoot()) {
+            $warnings[] = sprintf(
+                /* translators: 1: folder path, 2: line for wp-config.php. */
+                __('SHIELD-X stores backups, restore points, quarantine samples and logs in %1$s. Visitors may be able to open files there, because this folder is not confirmed to be private. To use a private folder: 1. Create a folder outside every website folder. PHP must be able to write to it, and its name must contain shield-x. 2. Add %2$s to wp-config.php, above the line that loads wp-settings.php, with the path of your folder. 3. Create a new backup and a new restore point, and approve your trusted plugin versions again. SHIELD-X does not move the older files, and they work only in their current folder. Restore or download what you still need before step 2, and keep the old folder until the new backups are complete.', 'xerotact-shield-x-security'),
+                $this->baseDir,
+                "define('SHIELDX_STORAGE_DIR', '/full/path/shield-x-storage');"
+            );
+        }
+        foreach (array_filter(array_merge([self::uploadsStoragePath()], self::privateLocations())) as $path) {
+            if (!self::sameNormalizedPath($path, $this->baseDir) && self::isRecognizedStorageRootAt($path) && self::storageHoldsRecords($path)) {
+                $warnings[] = sprintf(
+                    /* translators: 1: path of the unused folder, 2: path of the folder in use. */
+                    __('An earlier version of SHIELD-X or another setting also stored records in %1$s. SHIELD-X now uses only %2$s and does not use the records in the other folder, for example backups and approved plugin versions. Nothing was deleted. Keep the other folder while you may need its backups. After you have new backups, you can delete it.', 'xerotact-shield-x-security'),
+                    $path,
+                    $this->baseDir
+                );
+            }
         }
 
-        if ($outsideWebRoot !== '') {
-            return self::selectStorage($outsideWebRoot, false);
-        }
-
-        return self::selectStorage($uploadsStorage !== '' ? $uploadsStorage : self::fallbackStoragePath(sys_get_temp_dir()), true);
+        return implode(' ', $warnings);
     }
 
     private static function selectStorage(string $path, bool $exposed): self
@@ -118,8 +240,9 @@ final class FileStorage
             $this->makeDirectory($directory);
         }
 
-        $this->writeProtectionFiles();
+        // The marker comes first, because an unmarked folder with an index file is not accepted as private.
         $this->writeMarkerFile();
+        $this->writeProtectionFiles();
         $this->protectLegacyAuditLogs();
         self::$ensured[$key] = true;
     }
@@ -154,7 +277,9 @@ final class FileStorage
         $documentRoot = WordPressPaths::canonicalPath(PrivateStoragePath::documentRoot());
         $wordpressRoot = WordPressPaths::canonicalPath(WordPressPaths::root());
         $base = WordPressPaths::normalizeDirectory($base);
-        return WordPressPaths::contains($documentRoot, $base) || WordPressPaths::contains($wordpressRoot, $base);
+
+        return WordPressPaths::contains($documentRoot, $base)
+            || (WordPressPaths::contains($wordpressRoot, $base) && !self::privateCandidate($this->baseDir, WordPressPaths::coreDir(WordPressPaths::root())));
     }
 
     public const AUDIT_LOG_PROTECTION_OPTION = 'shieldx_audit_log_protection_failed';
@@ -614,34 +739,34 @@ final class FileStorage
         return strtolower(str_replace('\\', '/', $this->baseDir));
     }
 
-    private static function outsideWebRootStoragePath(): string
+    /** @return array{0:string,1:string} The folder above the site, and the folder beside WordPress when it has its own folder. */
+    private static function privateLocations(): array
     {
         $root = WordPressPaths::root();
-        if ($root === '') {
-            return '';
-        }
+        $real = $root !== '' ? realpath($root) : false;
+        $parent = dirname(rtrim(is_string($real) ? $real : $root, '/\\'));
 
-        $rootReal = realpath($root);
-        $root = is_string($rootReal) ? $rootReal : $root;
-        $root = rtrim($root, '/\\');
-        if ($root === '') {
-            return '';
-        }
+        return [
+            in_array($parent, ['', '.', $real], true) ? '' : $parent . DIRECTORY_SEPARATOR . 'shield-x-storage',
+            WordPressPaths::corePrefix() !== '' ? $root . DIRECTORY_SEPARATOR . 'shield-x-storage' : '',
+        ];
+    }
 
-        $parent = dirname($root);
-        if ($parent === '' || $parent === '.' || self::pathStartsWith($parent, $root)) {
-            return '';
-        }
+    private static function usablePrivatePath(string $path, string $siteRoot = ''): string
+    {
+        return $path !== '' && self::privateCandidate($path, $siteRoot) && is_writable(is_dir($path) ? $path : dirname($path)) ? $path : '';
+    }
 
-        $candidate = $parent . DIRECTORY_SEPARATOR . 'shield-x-storage';
-        if (!self::privateCandidate($candidate)) {
-            return '';
-        }
-        if (is_dir($candidate)) {
-            return is_writable($candidate) ? $candidate : '';
-        }
+    /**
+     * Older versions looked beside the WordPress folder. When WordPress has its own folder, that place is inside the
+     * site, and it is private only when the web server serves another folder. Existing storage there stays in use. New
+     * storage may start there only in a web request.
+     */
+    private static function storageBesideWordPress(): string
+    {
+        $path = self::usablePrivatePath(self::privateLocations()[1], WordPressPaths::coreDir(WordPressPaths::root()));
 
-        return is_writable($parent) ? $candidate : '';
+        return $path !== '' && (self::isWebRequest() || self::isRecognizedStorageRootAt($path)) ? $path : '';
     }
 
     private static function uploadsStoragePath(): string
@@ -816,7 +941,8 @@ final class FileStorage
             return '';
         }
 
-        return self::privateCandidate($path) ? $path : '';
+        // A folder beside WordPress is private when the web server serves another folder.
+        return self::privateCandidate($path, WordPressPaths::coreDir(WordPressPaths::root())) ? $path : '';
     }
 
     private static function ownSiteConfigDirectory(string $siteRoot): string
@@ -848,14 +974,14 @@ final class FileStorage
             return false;
         }
         $target = $canonical . ($missing ? '/' . implode('/', $missing) : '');
-        $documentRoot = PrivateStoragePath::documentRoot();
-        foreach (array_filter([$documentRoot, WordPressPaths::root()]) as $root) {
+        $siteRoot = $siteRoot !== '' ? $siteRoot : WordPressPaths::root();
+        foreach (array_filter([PrivateStoragePath::documentRoot(), $siteRoot]) as $root) {
             $realRoot = realpath($root);
             if ($realRoot === false || self::pathStartsWith($target, $realRoot)) {
                 return false;
             }
         }
-        $ownConfig = self::ownSiteConfigDirectory($siteRoot !== '' ? $siteRoot : WordPressPaths::root());
+        $ownConfig = self::ownSiteConfigDirectory($siteRoot);
         for ($dir = $canonical; ; $dir = dirname($dir)) {
             if ((is_file($dir . '/wp-config.php') && ($ownConfig === '' || !self::sameNormalizedPath($dir, $ownConfig))) || is_file($dir . '/wp-load.php') || is_dir($dir . '/wp-includes')
                 || (is_file($dir . '/index.php') && !($dir === $canonical && !$missing && self::isRecognizedStorageRootAt($dir)))) {

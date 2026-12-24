@@ -118,9 +118,10 @@ final class NativePackageCapture
         }
         PrivateStoragePath::assertOutsideServedRoot($distribution);
         $runtime = $runtime ?? NativeCoreUpdateScope::runtime();
-        $root = WordPressPaths::root();
+        // The release goes into the WordPress folder, which can be below the site root.
+        $root = WordPressPaths::coreDir(WordPressPaths::root());
         $plan = NativeCoreUpdateScope::fromWordPress($distribution, $runtime);
-        $scope = ['base' => '', 'parent' => ScopedLocalFile::parentIdentity($root . '/.package-scope'),
+        $scope = ['base' => WordPressPaths::corePrefix(), 'parent' => ScopedLocalFile::parentIdentity($root . '/.package-scope'),
             'label' => 'core/' . $plan['version'], 'action' => 'update', 'archive_sha256' => $archiveHash,
             'runtime_sha256' => hash('sha256', serialize($runtime))];
         $lock = PackageUpdateBackup::lock(ScopedLocalFile::stagingDirectory(), $scope);
@@ -458,7 +459,7 @@ final class NativePackageCapture
                 }
                 if ($before !== null) {
                     $saved = $snapshots->inspect($record['snapshot']);
-                    if ($saved['relative'] !== $record['path'] || $saved['sha256'] !== $record['before_sha256']
+                    if ($saved['relative'] !== PackageUpdateBackup::relative($scope, $record['path']) || $saved['sha256'] !== $record['before_sha256']
                         || $saved['backup_verification_status'] !== 'verified' || !in_array($id, $saved['manifest_pins'], true)
                         || self::fileHash($live, $before, $deadline) !== $record['before_sha256']) {
                         throw new \RuntimeException('A core file no longer matches its verified backup.');

@@ -4124,7 +4124,7 @@ final class Plugin
             'php_sapi' => $sapi,
             'web_deny_rules_honored' => $webDenyRulesHonored,
             'web_deny_rules_supported' => $webDenyRulesSupported,
-            'warning' => $warning,
+            'warning' => trim($warning . ' ' . $this->storage()->locationWarning()),
         ];
     }
 

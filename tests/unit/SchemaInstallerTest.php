@@ -99,6 +99,14 @@ namespace ShieldX\Tests {
         self::assertSame([], $wpdb->queries);
     }
 
+    public function testIssue1365UpgradeFileComesFromTheWordPressFolderWhenTheHomePageIsAboveIt(): void
+    {
+        $core = rtrim(str_replace('\\', '/', ABSPATH), '/');
+        $GLOBALS['shieldx_test_options'] = ['home' => 'http://example.test', 'siteurl' => 'http://example.test/' . basename($core)];
+        self::assertSame(dirname($core), \ShieldX\Support\WordPressPaths::root());
+        self::assertSame($core . '/wp-admin/includes/upgrade.php', \ShieldX\Support\WordPressPaths::adminIncludesPath('upgrade.php'));
+    }
+
     public function testInstallSetsActivationTimestampOnlyWhenMissing(): void
     {
         $installer = new SchemaInstaller(new SchemaInstallerFakeWpdb());

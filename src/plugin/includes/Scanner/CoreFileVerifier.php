@@ -330,6 +330,17 @@ final class CoreFileVerifier
 
     public function isCorePath(string $path): bool
     {
+        return $this->isReleasePath($this->releasePath($path));
+    }
+
+    /** The name of a site file inside the WordPress release. WordPress can have its own folder below the site root. */
+    private function releasePath(string $path): string
+    {
+        return WordPressPaths::normalizeDirectory($this->rootDir) === WordPressPaths::root() ? WordPressPaths::corePath($path) : $path;
+    }
+
+    private function isReleasePath(string $path): bool
+    {
         try {
             $path = $this->sanitizeRelativePath($path);
         } catch (\Throwable $error) {
@@ -400,7 +411,7 @@ final class CoreFileVerifier
 
         $localHash = $localHash !== '' ? $localHash : (string) hash_file('sha256', $localPath);
         $hashes = $this->officialHashes();
-        $cleanHash = (string) ($hashes[$path] ?? '');
+        $cleanHash = (string) ($hashes[$this->releasePath($path)] ?? '');
 
         return $localHash !== '' && $cleanHash !== '' && hash_equals($cleanHash, $localHash);
     }
@@ -416,9 +427,9 @@ final class CoreFileVerifier
         $localExists = is_file($localPath);
         $localHash = $localExists ? (string) hash_file('sha256', $localPath) : '';
         $hashes = $eligible ? $this->officialHashes() : [];
-        $cleanHash = isset($hashes[$path]) ? (string) $hashes[$path] : '';
+        $cleanHash = (string) ($hashes[$this->releasePath($path)] ?? '');
         $cleanExists = $eligible && preg_match('/^[a-f0-9]{64}$/', $cleanHash) === 1;
-        $cleanPath = $this->preparedSourceDir !== '' ? $this->cleanPath($path) : '';
+        $cleanPath = $this->preparedSourceDir !== '' ? $this->cleanPath($this->releasePath($path)) : '';
         $matches = $localExists && $cleanExists && $localHash !== '' && hash_equals(strtolower($cleanHash), strtolower($localHash));
         $firstChangedLine = null;
         $localExcerpt = [];
@@ -432,9 +443,9 @@ final class CoreFileVerifier
         if ($this->isTextCandidate($path) && $localExists && $cleanExists) {
             try {
                 if ($this->preparedSourceDir !== '') {
-                    $textCompare = $this->comparePreparedCoreSource($path, $localPath, $cleanHash);
+                    $textCompare = $this->comparePreparedCoreSource($this->releasePath($path), $localPath, $cleanHash);
                 } else {
-                    $textCompare = $this->compareWithTransientCoreSource($path, $localPath, $cleanHash);
+                    $textCompare = $this->compareWithTransientCoreSource($this->releasePath($path), $localPath, $cleanHash);
                 }
 
                 if (!empty($textCompare)) {
@@ -498,7 +509,7 @@ final class CoreFileVerifier
         $localPath = $this->localPath($path);
         $hashes = $this->officialHashes();
 
-        if (empty($hashes[$path])) {
+        if (empty($hashes[$this->releasePath($path)])) {
             throw new \RuntimeException('The official WordPress release copy is not available for this file.');
         }
 
@@ -596,12 +607,13 @@ final class CoreFileVerifier
      */
     private function replaceCoreFileFromSource(string $path, string $localPath, string $sourceDir, array $hashes, ?int $userId): array
     {
-        $cleanPath = rtrim($sourceDir, '/\\') . '/' . $path;
+        $release = $this->releasePath($path);
+        $cleanPath = rtrim($sourceDir, '/\\') . '/' . $release;
         if (!is_file($cleanPath)) {
             throw new \RuntimeException('The official WordPress release copy is not available for this file.');
         }
 
-        $this->assertReplacementSourceIntegrity($path, $cleanPath, $sourceDir, $hashes);
+        $this->assertReplacementSourceIntegrity($release, $cleanPath, $sourceDir, $hashes);
         $capture = [];
         if ($userId === null) {
             $this->replaceFileAtomically($cleanPath, $localPath);
@@ -610,13 +622,13 @@ final class CoreFileVerifier
                 throw new \RuntimeException('The verified core repair target does not match the active WordPress root.');
             }
             if (filesize($cleanPath) > ScopedLocalFile::MAX_INLINE_BYTES) {
-                $capture = CoreFileRepairBackup::save($path, '', $hashes[$path], $userId, $cleanPath);
+                $capture = CoreFileRepairBackup::save($path, '', $hashes[$release], $userId, $cleanPath);
             } else {
                 $bytes = file_get_contents($cleanPath, false, null, 0, ScopedLocalFile::MAX_INLINE_BYTES + 1);
                 if (!is_string($bytes)) {
                     throw new \RuntimeException('The verified WordPress source file could not be read.');
                 }
-                $capture = CoreFileRepairBackup::save($path, $bytes, $hashes[$path], $userId);
+                $capture = CoreFileRepairBackup::save($path, $bytes, $hashes[$release], $userId);
             }
         }
         if (!empty($capture['backup_job_id'])) {
@@ -907,7 +919,7 @@ final class CoreFileVerifier
 
             $filePath = $item->getPathname();
             $relative = ScanRuleEngine::normalizePath(substr($filePath, strlen(rtrim($sourceDir, '/\\')) + 1));
-            if (!$this->isCorePath($relative)) {
+            if (!$this->isReleasePath($relative)) {
                 continue;
             }
 
@@ -1237,7 +1249,7 @@ final class CoreFileVerifier
         $checked = 0;
 
         foreach ($checksums as $path => $expectedMd5) {
-            if (!$this->isCorePath($path)) {
+            if (!$this->isReleasePath($path)) {
                 continue;
             }
 
@@ -1462,7 +1474,7 @@ final class CoreFileVerifier
 
             $filePath = $item->getPathname();
             $relative = ScanRuleEngine::normalizePath(substr($filePath, strlen(rtrim($sourceDir, '/\\')) + 1));
-            if ($this->isCorePath($relative)) {
+            if ($this->isReleasePath($relative)) {
                 $files[] = $relative;
             }
         }

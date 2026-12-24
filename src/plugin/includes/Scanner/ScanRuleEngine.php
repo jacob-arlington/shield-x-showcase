@@ -14,7 +14,7 @@ final class ScanRuleEngine
 {
     private const DECODER = '(?:base64_decode|gzinflate|str_rot13|gzuncompress|gzdecode|hex2bin|strrev|convert_uudecode|rawurldecode)';
     private const DANGEROUS_CALLABLE = '(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|include|require|create_function|preg_replace)';
-    public const ENGINE_VERSION = 'shieldx-scanner-0.6.1';
+    public const ENGINE_VERSION = 'shieldx-scanner-0.6.2';
     private const FILE_EVALUATION_BUDGET_SECONDS = 0.1;
     /** Error suppression, brackets and short quoted text that may precede an evaluated expression. */
     private const EVAL_PREFIX = '\s*+(?:(?:[@(]|\'[^\'\r\n]{0,32}\'\s*\.|"[^"\r\n]{0,32}"\s*\.)\s*+){0,8}+';
@@ -22,7 +22,11 @@ final class ScanRuleEngine
     private const MAX_EVALUATED_ASSIGNMENTS = 5000;
     /** More command-named calls than any ordinary file has. They are reported without a closer look. */
     private const MAX_COMMAND_CALLS = 500;
+    private const CRAWLER = 'googlebot|bingbot|slurp|baiduspider|yandexbot|duckduckbot|crawler|spider';
     private const DATABASE_NAME = 'pdo|sql|db|database|conn|redis|curl';
+
+    /** @var array{0:string,1:bool} The text that isReadable() checked last, and its answer. */
+    private $lastRead = ['', true];
 
     /** @var bool */
     private $outOfTime = false;
@@ -200,12 +204,12 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasObfuscationPattern($contents)) {
+        if ($phpLike && !$trustedCompatibilityFile && $this->hasObfuscationPattern($contents, $completeFile)) {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-003',
                 'suspicious_php',
                 'medium',
-                'Obfuscation pattern commonly used by webshells or malware was detected.',
+                'Obfuscation pattern commonly used by webshells or malware was detected. Ordinary PDF, font or image code can contain similar text. Compare the file with the original plugin or check it before you quarantine it.',
                 $path,
                 'obfuscation heuristic'
             );
@@ -251,12 +255,14 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasSeoSpamInjection($contents)) {
+        $severity = $phpLike && !$trustedCompatibilityFile ? $this->seoSpamSeverity($contents, $completeFile) : '';
+        if ($severity !== '') {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-006',
                 'seo_spam_injector',
-                'high',
-                'PHP code appears to inject hidden SEO spam links or keyword content.',
+                $severity,
+                $severity === 'high' ? 'PHP code appears to inject hidden SEO spam links or keyword content.'
+                    : 'PHP code uses a word that is also used in SEO spam. Ordinary booking or course code can look like this. Compare the file with the original plugin or check it before you quarantine it.',
                 $path,
                 'SEO spam injection marker'
             );
@@ -266,12 +272,14 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasSeoCloaking($contents)) {
+        $severity = $phpLike && !$trustedCompatibilityFile ? $this->seoCloakingSeverity($contents, $completeFile) : '';
+        if ($severity !== '') {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-007',
                 'seo_cloaking',
-                'high',
-                'PHP code appears to serve different content or redirects to search crawlers.',
+                $severity,
+                $severity === 'high' ? 'PHP code appears to serve different content or redirects to search crawlers.'
+                    : 'PHP code treats search crawlers differently from people. Ordinary statistics code can look like this. Compare the file with the original plugin or check it before you quarantine it.',
                 $path,
                 'crawler cloaking marker'
             );
@@ -538,7 +546,7 @@ final class ScanRuleEngine
             // Backticks in documentation and quoted SQL are not PHP operators.
             // Retain the conservative match when lexical context is incomplete.
             if ($key === 'shell interpolation' && $completeFile && strlen($contents) <= 262144
-                && preg_match('~\A<\?php\s~i', $contents) && function_exists('token_get_all')
+                && preg_match('~\A<\?php\s~i', $contents) && $this->isReadable($contents)
                 && !in_array(chr(96), token_get_all($contents), true)) {
                 continue;
             }
@@ -797,7 +805,7 @@ final class ScanRuleEngine
             return true;
         }
 
-        return strpos($path, '/') === false && in_array($basename, ['readme.html', 'license.txt'], true);
+        return strpos(WordPressPaths::corePath($path) ?: $path, '/') === false && in_array($basename, ['readme.html', 'license.txt'], true);
     }
 
     private function isInertUploadIndex(string $path, string $contents): bool
@@ -1044,7 +1052,7 @@ final class ScanRuleEngine
 
     private function hasWpConfigCodeExecution(string $path, string $contents): bool
     {
-        if (strtolower($path) !== 'wp-config.php') {
+        if (strtolower(WordPressPaths::corePath($path) ?: $path) !== 'wp-config.php') {
             return false;
         }
 
@@ -1053,7 +1061,7 @@ final class ScanRuleEngine
 
     private function isUnexpectedAdminAssetPhp(string $path): bool
     {
-        return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|phar|inc)$~i', $path);
+        return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|phar|inc)$~i', WordPressPaths::corePath($path));
     }
 
     private function hasRequestDrivenCommandExecution(string $contents, bool $completeFile): bool
@@ -1077,7 +1085,7 @@ final class ScanRuleEngine
     }
 
     /**
-     * Find command functions. A method or JavaScript call with the same name, such as $pdo->exec() or /a/.exec(), is
+     * Find command functions. A method or JavaScript call with the same name, such as $pdo->exec or /a/.exec, is
      * left out only when it is recognisably ordinary. Everything else counts as a command.
      */
     private function findSystemCommand(string $contents, bool $completeFile): bool
@@ -1091,14 +1099,14 @@ final class ScanRuleEngine
             $from = $offset + strlen($call[0][0]);
             // A line break stops the match: "->" could then be the end of a comment.
             $before = rtrim(substr($contents, max(0, $offset - 64), min(64, $offset)), " \t");
-            // "$i-->system()" is a comparison, not a method.
+            // "$i-->system" is a comparison, not a method.
             if (empty($call[1][0]) && preg_match('~(?:(?<!-)->|::|\bfunction[ \t]*&?)$~iD', $before, $kind)) {
                 $named = true;
                 if (stripos($kind[0], 'function') !== 0) {
                     $methods[] = $offset;
                 }
             } elseif (substr($before, -1) !== '.' || !empty($call[1][0]) || stripos($call[0][0], 'exec') !== 0) {
-                // JavaScript has a method named exec(), but no $_GET and none of the other names.
+                // JavaScript has a method named exec, but no $_GET and none of the other names.
                 return true;
             } elseif (!preg_match('~[^*\s]/\.$~D', $before)) {
                 $scriptCalls[$offset] = true;
@@ -1172,8 +1180,8 @@ final class ScanRuleEngine
     }
 
     /**
-     * Database classes have a method named exec() that runs SQL. A call counts as such only when its argument is fixed
-     * text, or when the object or the text is recognisably a database and the file's own exec() only passes it on.
+     * Database classes have a method named exec that runs SQL. A call counts as such only when its argument is fixed
+     * text, or when the object or the text is recognisably a database and the file's own exec only passes it on.
      *
      * @param array<int,int> $offsets
      */
@@ -1239,13 +1247,13 @@ final class ScanRuleEngine
     }
 
     /**
-     * Check that exec(), __call() and similar methods written in this file only pass the call on to another object.
+     * Check that exec, __call and similar methods written in this file only pass the call on to another object.
      *
      * @param array<int,string> $names
      */
     private function ownMethodsPassOn(string $contents, array $names): bool
     {
-        // A trait can give any method the name exec().
+        // A trait can give any method the name exec.
         if (preg_match('~\bas\s++(?:(?:public|protected|private)\s++)?(?:exec|__call|__callStatic)\s*;~i', $contents)) {
             return false;
         }
@@ -1288,7 +1296,7 @@ final class ScanRuleEngine
      */
     private function ordinaryCalls(string $code, bool &$stores): ?array
     {
-        if (!function_exists('token_get_all')) {
+        if (!$this->isReadable('<?php ' . $code)) {
             return null;
         }
         $texts = [];
@@ -1386,13 +1394,13 @@ final class ScanRuleEngine
     }
 
     /**
-     * Check with the PHP tokenizer that every given .exec() call is page script, also when PHP prints it from quoted text.
+     * Check with the PHP tokenizer that every given .exec call is page script, also when PHP prints it from quoted text.
      *
      * @param array<int,bool> $offsets
      */
     private function areScriptCalls(string $contents, array $offsets): bool
     {
-        if (strlen($contents) > 262144 || !function_exists('token_get_all') || preg_match('~\b(?:eval|assert|create_function|__halt_compiler)\s*\(~i', $contents)) {
+        if (strlen($contents) > 262144 || preg_match('~\b(?:eval|assert|create_function|__halt_compiler)\s*\(~i', $contents) || !$this->isReadable($contents)) {
             return false;
         }
         $offsets = array_keys($offsets);
@@ -1412,7 +1420,7 @@ final class ScanRuleEngine
                 if (!$quoted && (!is_array($token) || $token[0] !== T_INLINE_HTML || strpos($text, '<?') !== false)) {
                     return false;
                 }
-                // 'a'.exec() is PHP: text in JavaScript has no exec() method.
+                // 'a'.exec is PHP: text in JavaScript has no exec method.
                 if ($quoted && (preg_match('~.[\'"]\s*\.\s*$~sD', substr($text, max(0, $inside - 64), min(64, $inside)))
                     || !$this->hasScriptArgument($text, $inside))) {
                     return false;
@@ -1425,7 +1433,7 @@ final class ScanRuleEngine
         return $next === count($offsets) && !($quotedCall && $quotedPhp);
     }
 
-    /** Quoted .exec() is page script when it reads a script value, such as exec(location.href) or exec($(this).val()). */
+    /** Quoted .exec is page script when it reads a script value, such as location.href or $(this).val(). */
     private function hasScriptArgument(string $text, int $offset): bool
     {
         $value = '(?:(?:\$|jQuery)\s*\(\s*(?:this|[a-z]\w*|\\\\?[\'"][^\'"$\\\\]*\\\\?[\'"])\s*\)|[a-z_]\w*)'
@@ -1440,7 +1448,7 @@ final class ScanRuleEngine
             && !preg_match('~\b(?:echo|print)\b~i', $text);
     }
 
-    private function hasObfuscationPattern(string $contents): bool
+    private function hasObfuscationPattern(string $contents, bool $completeFile): bool
     {
         if (preg_match('~preg_replace\s*\([^;]{0,180}/[a-df-z]*+e[a-z]*+[\'"]~is', $contents)) {
             return true;
@@ -1450,9 +1458,37 @@ final class ScanRuleEngine
             return true;
         }
 
-        preg_match_all('~\bchr\s*\(\s*\d+\s*\)~i', $contents, $matches);
+        if (preg_match_all('~\bchr\s*\(\s*\d+\s*\)~i', $contents) < 8) {
+            return false;
+        }
+        if (!$completeFile || !$this->isReadable($contents)) {
+            return true;
+        }
+        $started = microtime(true);
+        $found = $this->canUseHiddenText($contents);
+        $this->extraTime += microtime(true) - $started;
 
-        return count($matches[0]) >= 8;
+        return $found;
+    }
+
+    /**
+     * PDF and image code writes bytes as chr(10). That is ordinary only when no byte is a letter or a sign of a tag or
+     * address, and when the file calls nothing outside a short list of harmless functions.
+     */
+    private function canUseHiddenText(string $contents): bool
+    {
+        // A printed script can decode text in the browser.
+        if (preg_match('~<\s*(?:script|iframe)\b|[\s"\'/]on[a-z]+\s*=|\b(?:eval|atob|unescape|fromCharCode)\b~i', $contents) !== 0) {
+            return true;
+        }
+        $code = $this->withoutComments($contents, true);
+        $calls = preg_replace('~(?<![\w\x80-\xff$\\\\])\\\\?(?:chr|ord|strlen|substr|str_pad|str_repeat|str_replace|implode|count|min|max|round|floor|ceil|abs|in_array|defined'
+            . '|if|elseif|while|for|foreach|switch|array|isset|empty|unset|exit|die|echo|print|return|and|or|function\s+&?\s*\w+)\s*\(~i', ';(', $code);
+
+        return $calls === null
+            || preg_match('~[\w\x80-\xff)\]}"\'`]\s*\(~', $calls) !== 0
+            || preg_match('~\bchr\s*\((?!\s*(?:[12]?\d|3\d|12[89]|1[3-9]\d|2[0-4]\d|25[0-5])\s*\))|(?:->|::)\s*\w+\s*\(|[`\~^]|(?<!\|)\|(?!\|)|(?:[)\]}"\'\x80-\xff]|\b(?!(?:as|array|callable|function|fn)\b)\w+)\s*&(?!&)|\$\s*[${]|\$(?:GLOBALS|_|wp_|shortcode_tags)|<\?(?!php|=)'
+                . '|\b(?:eval|include|include_once|require|require_once|new|use|extends|implements|global|goto)\b~i', $code) !== 0;
     }
 
     private function hasWebshellIndicator(string $contents, bool $completeFile): bool
@@ -1550,7 +1586,7 @@ final class ScanRuleEngine
     {
         $basename = strtolower(basename($path));
 
-        return strpos($path, 'wp-content/mu-plugins/') === 0
+        return strpos(WordPressPaths::corePath($path), 'wp-content/mu-plugins/') === 0
             || in_array($basename, ['advanced-cache.php', 'db.php', 'object-cache.php', 'sunrise.php'], true);
     }
 
@@ -1592,14 +1628,248 @@ final class ScanRuleEngine
             || (bool) preg_match('~(?:<a\s+href=|display\s*:\s*none|visibility\s*:\s*hidden|left\s*:\s*-9999|font-size\s*:\s*0)[^;]{0,240}\b(?:casino|viagra|cialis|payday|betting|poker|slots|pharma|porn|replica|essay)\b~is', $contents);
     }
 
+    /** High, medium when an ordinary booking or course plugin can look the same, or an empty text when there is no finding. */
+    private function seoSpamSeverity(string $contents, bool $completeFile): string
+    {
+        if (!$this->hasSeoSpamInjection($contents)) {
+            return '';
+        }
+        if (!$completeFile || !$this->isReadable($contents) || preg_match('~\b(?:casino|viagra|cialis|levitra|payday|betting|poker|pharma|porn|cheap\s+jerseys|seo\s+spam)\b~i', $contents) !== 0) {
+            return 'high';
+        }
+        $started = microtime(true);
+        $severity = '';
+        if (preg_match('~\b(?:slots|replica|essay)\b~i', $this->withoutComments($contents)) !== 0) {
+            $severity = $this->hasSuspiciousOutput($contents) ? 'high' : 'medium';
+        }
+        $this->extraTime += microtime(true) - $started;
+
+        return $severity;
+    }
+
+    /**
+     * PHP can need minutes to read a file that was made for this, for example one with many errors. The reason does not
+     * matter here: read longer and longer parts, and stop when that costs far more time than for any ordinary file.
+     */
+    private function isReadable(string $contents): bool
+    {
+        if (!function_exists('token_get_all')) {
+            return false;
+        }
+        if ($contents === $this->lastRead[0]) {
+            return $this->lastRead[1];
+        }
+        // Processor time does not grow when the server is busy with other work.
+        $clock = static function (): float {
+            $usage = function_exists('getrusage') ? getrusage() : false;
+
+            return is_array($usage) ? $usage['ru_utime.tv_sec'] + $usage['ru_utime.tv_usec'] / 1000000 : microtime(true);
+        };
+        $started = microtime(true);
+        $begin = $clock();
+        $readable = true;
+        // The last part is the whole text, because the callers read it again.
+        for ($length = 0; $readable && $length < strlen($contents);) {
+            $length = min(strlen($contents), $length + max(2048, min($length, 8192)));
+            $before = $clock();
+            @token_get_all(substr($contents, 0, $length));
+            $now = $clock();
+            $readable = $now - $before < 0.1 && $now - $begin < 1.0;
+        }
+        $this->lastRead = [$contents, $readable];
+        $this->extraTime += microtime(true) - $started;
+
+        return $readable;
+    }
+
+    /** With $short, texts keep only a single word, or CRAWLER for a text with a crawler name. */
+    private function withoutComments(string $contents, bool $short = false): string
+    {
+        $code = '';
+        foreach (@token_get_all($contents) as $token) {
+            [$type, $text] = is_array($token) ? $token : [0, $token];
+            if (in_array($type, [T_COMMENT, T_DOC_COMMENT, T_WHITESPACE], true)) {
+                $text = ' ';
+            } elseif ($short && in_array($type, [T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE, T_INLINE_HTML], true)) {
+                $word = preg_match('~\b(?:' . self::CRAWLER . ')\b~i', $text) === 1 ? 'CRAWLER' : (preg_match('~^["\']?(\w+)["\']?$~D', $text, $match) === 1 ? $match[1] : '');
+                // An expression that can match everything except a name is marked as turned. The name can be in another text.
+                // So is one that also names browsers: it separates visitors, not only crawlers.
+                $word .= preg_match('~\(\?(?![:i])|\(\*|\[\^~', $text) === 1
+                    || ($word === 'CRAWLER' && preg_match('~\b(?:chrome|firefox|safari|mozilla|windows|macintosh)\b~i', $text) === 1) ? '!' : '';
+                // Page text with a short tag can hold PHP that this server does not run but another one does.
+                $text = $type === T_CONSTANT_ENCAPSED_STRING ? '"' . $word . '"' : ($type === T_INLINE_HTML && strpos($text, '<?') !== false ? '<? ' : '') . $word;
+            }
+            $code .= $text;
+        }
+
+        return $code;
+    }
+
+    /**
+     * An outside or unknown address, own styling, printed scripts, other files, code that hides what it does, and any
+     * output that is not fixed or escaped text.
+     */
+    private function hasSuspiciousOutput(string $contents): bool
+    {
+        // Join split texts. Names of markup standards are no links, and these links stay on this site.
+        $code = preg_replace([
+            '~(["\'])\s*\.\s*\1~',
+            '~\bhttps?://(?:www\.)?(?:w3|schema)\.org(?![\w.@:-])~i',
+            '~\bhref\s*=\s*(?:(["\'])\#[\w-]*\1|\\\\?["\']?\s*(?:["\']\s*\.|<\?(?:php\s+echo|=))\s*(?:esc_url\s*\(\s*)?(?:admin_url|home_url|get_permalink|get_the_permalink|get_edit_post_link)\s*\()~i',
+            // Loading a code file of the same plugin by a fixed name is ordinary.
+            '~\b(?:include|require)_once\s*\(?\s*(?:(?:__DIR__|(?:dirname|plugin_dir_path)\s*\(\s*__FILE__\s*\)|[A-Z][A-Z_]{3,})\s*\.\s*)?(["\'])/?(?:[\w-]+/)*[\w.-]+\.php\1~',
+        ], ['', '', 'local-link', ''], $this->withoutComments($contents));
+        // The parts of a list, or of echo with commas, can also form one text.
+        $code = $code === null ? null : $code . "\n" . preg_replace('~(["\'])\s*,\s*\1~', '', $code);
+        $patterns = [
+            '\bhttps?\b(?!/\d)|\b(?:php:|www\.)|["\'=(]:?\\\\?/\\\\?/|\bhref\b|<\s*a(?![\w-])(?![^<>]{0,300}local-link)|["\']a["\']|redirect\s*\(',
+            '\\\\x[0-9a-f]{2}|\\\\u\{|%(?:\d+\$)?[-+\d]*c|\\\\[0-7]{2,3}|&\#x?0*[0-9a-f]{2,3};|\bchr\s*\(',
+            '\bstyle\b|_inline_style|display\s*:\s*none|visibility\s*:\s*hidden|<\w[^<>]*\shidden(?=[\s>=/])',
+            '\b(?:' . self::DECODER . '|' . self::REMOTE_FETCH . '|\w*(?:decode|decrypt|unserialize)|atob|unescape|decodeURI(?:Component)?|(?:String\.)?fromCharCode|file|(?>\w*?gz)\w++|highlight_file|show_source|virtual|simplexml_load_\w+|SplFileObject|wp_(?:safe_)?remote_\w+|curl_\w+|\w*sockopen|strtr|pack|mb_chr|mb_convert_encoding|iconv|sodium_\w+|str_i?replace|preg_replace\w*)\s*\(',
+            '\b(?:eval|assert|create_function|call_user_func\w*)\s*\(|\barray_(?:map|walk\w*)\s*\(\s*["\']|\bDOMDocument\b',
+            '\b(?:include|require)(?:_once)?\b|template(?!_redirect)|<\s*(?:script|iframe|meta)\b|<\s*(?:s|scr?|scri|scrip|i|ifr?|ifra|ifram)?["\']|[\s"\'/]on[a-z]+\s*=|\bwp_(?!(?:enqueue|register|localize)_script\s*\()\w*script|\bdefine\s*\((?:[^;dg$]++|(?!\bdefine\s*\()d|g(?!et_))*+(?:get_|\$)|\bdocument\.write'
+                // A script of this plugin or one that WordPress knows by name is ordinary.
+                . '|\bwp_(?:enqueue|register)_script\s*\((?!\s*["\'][\w-]+["\']\s*(?:\)|,\s*(?:(?:plugins_url|plugin_dir_url)\s*\(|[A-Z][A-Z_]{3,}\s*\.)))',
+            '\b(?:file_put_contents|fwrite|fputs|copy|rename)\s*\(|\bheader\s*\((?!\s*["\'](?:X-|Content-|Cache-))',
+        ];
+        $short = $this->withoutComments($contents, true);
+        $safe = '(?:esc_(?:html|attr)(?:__|_[ex])?|esc_textarea|esc_url|absint|intval|count|number_format(?:_i18n)?)';
+        $arguments = '\([^()]*+(?:\([^()]*+\)[^()]*+)*+\)';
+        // Fixed, escaped and numeric values.
+        $output = preg_replace([
+            '~(?<![\w\x80-\xff$>:\\\\])(?<![>:]\s)(?:__|_[ex])\s*\((?:[\s,]|"\w*")*+\)~',
+            '~(?<![\w\x80-\xff$>:\\\\])(?<![>:]\s)' . $safe . '\s*' . $arguments . '~i',
+            '~\(\s*(?:int|float|bool)\s*\)\s*\$?\w+(?:->\w+)*+\s*(?:' . $arguments . ')?~i',
+            '~"\w+"~',
+        ], '""', $short);
+        $print = 'echo|print(?:f|_r)?|vprintf|exit|die|wp_die|var_dump|var_export|_ex?';
+        $prints = static function (string $words) use ($output): bool {
+            return preg_match('~(?:\b(?:' . $words . ')\b|<\?=)(?:[^;?<$a-z_\x80-\xff]|\?(?!>)|<(?!\?=))*+(?!(?:true|false|null|new)\b)[$a-z_\x80-\xff]~i', (string) $output) !== 0;
+        };
+
+        return $code === null || $output === null
+            || preg_match('~' . implode('|', $patterns) . '~i', $code) !== 0
+            // $name(), $list[0](), (...)(), "name"(), PHP after a short tag, and own functions with the name of a safe one.
+            || preg_match('~(?:\$\w+|["\]}]|(?<!int|bool|float|array|string)\))\s*\(|<\?(?!php|=)|\b(?:function|as)\s+&?\s*' . $safe . '\b~i', $short) !== 0
+            || $prints($print)
+            || (preg_match('~(?<![a-z])(?!get_(?:the_)?(?:permalink|id|instance|current_user_id|edit_post_link)\b)(?:get|fetch)(?:\w|\s*\()|alloptions|last_result|\$_(?!SERVER)|GLOBALS|\bglobal\s(?!\s*\$(?:post|wpdb)\b)~i', $output) !== 0 && $prints($print . '|return'));
+    }
+
     private function hasSeoCloaking(string $contents): bool
     {
         if (!preg_match('~\$_SERVER\s*\[\s*["\'](?:HTTP_USER_AGENT|HTTP_REFERER|REMOTE_ADDR)["\']\s*\]~i', $contents)) {
             return false;
         }
 
-        return (bool) preg_match('~\b(?:googlebot|bingbot|slurp|baiduspider|yandexbot|duckduckbot|crawler|spider)\b~i', $contents)
+        return (bool) preg_match('~\b(?:' . self::CRAWLER . ')\b~i', $contents)
             && (bool) preg_match('~\b(?:wp_redirect|header|include|include_once|require|require_once|readfile|file_get_contents|echo|print)\s*\(~i', $contents);
+    }
+
+    /** High, medium when an ordinary visitor counter can look the same, or an empty text when there is no finding. */
+    private function seoCloakingSeverity(string $contents, bool $completeFile): string
+    {
+        if (!$this->hasSeoCloaking($contents)) {
+            return '';
+        }
+        if (!$completeFile || !$this->isReadable($contents)) {
+            return 'high';
+        }
+        $started = microtime(true);
+        $weak = $this->onlySkipsCrawlers($this->withoutComments($contents, true)) && !$this->hasSuspiciousOutput($contents)
+            && preg_match('~\bwp_\w*script~i', $contents) === 0;
+        $this->extraTime += microtime(true) - $started;
+
+        return $weak ? 'medium' : 'high';
+    }
+
+    /**
+     * True when crawler names occur only in a check that is directly followed by a bare return, exit or continue, or in a
+     * function that only answers true for crawlers. Any other form, also a turned check, counts as different content.
+     */
+    private function onlySkipsCrawlers(string $code): bool
+    {
+        // The searches below look for the end of each block, which takes long when blocks never end.
+        foreach (['(' => ')', '{' => '}'] as $first => $last) {
+            $open = 0;
+            preg_match_all('~[' . $first . $last . ']~', $code, $brackets);
+            foreach ($brackets[0] as $bracket) {
+                $open += $bracket === $first ? 1 : -1;
+                if ($open < 0) {
+                    return false;
+                }
+            }
+            if ($open !== 0) {
+                return false;
+            }
+        }
+        $names = 'CRAWLER|' . self::CRAWLER;
+        $isName = static function (string $text) use (&$names): bool {
+            return preg_match('~\b(?:' . $names . ')\b~i', $text) === 1;
+        };
+        // Reading the browser name and comparing with false do not turn a check.
+        $reader = '~\b(?:strtolower|sanitize_text_field|wp_unslash)\s*\(([^()]*)\)~i';
+        $code = (string) preg_replace(
+            ['~\$_SERVER\s*\[\s*"\w+"\s*\]~', '~\?\?\s*""~', '~!==?\s*false\b|\bfalse\s*!==?|===?\s*true\b|(?<=\$ua)\s*===?\s*""~i', $reader, $reader, $reader],
+            ['$ua', '', '', '$1', '$1', '$1'],
+            $code
+        );
+        $isPlain = static function (string $check) use (&$names, $isName): bool {
+            $check = (string) preg_replace_callback('~!\s*(?:empty|isset|is_\w+)\s*\([^()]*\)~i', static function (array $part) use ($isName): string {
+                return $isName($part[0]) ? $part[0] : '';
+            }, str_replace('->', ' ', $check));
+
+            return $isName($check) && preg_match('~[!?=<>^+*%\~\[-]|\bxor\b|\b(?:empty|isset|is_\w+)\s*\([^()]*\b(?:' . $names . ')\b'
+                // A call inside another call, and calls that are not known.
+                . '|\b(?!(?:and|or|return)\b)\w+\s*\([^()]*\(|\b(?!(?:and|or|return|isset|empty|preg_match|in_array|strr?i?pos|str_contains|is_\w+|wp_doing_\w+|current_user_can|' . $names . ')\s*\()\w+\s*\(~i', $check) === 0;
+        };
+        $if = '~\bif\s*(\((?:[^()]++|(?1))*+\))\s*\{?\s*';
+        $checks = 0;
+        // Each step removes harmless code. What it defines counts as a crawler name in the next step.
+        $steps = [
+            // Lists of crawler names, and loops over them.
+            '~(?:\$|\bconst\s+)(\w+)\s*=\s*(?:(?:\[|array\s*\()(?:"\w*"|[\s,])*[\])]|"CRAWLER")\s*;~i' => null,
+            '~\bforeach\s*\([^()]*\bas\s*(?:\$\w+\s*=>\s*)?\$(\w+)\s*\)~i' => null,
+            '~\bfunction\s+(\w+)\s*\([^{};&]*(\{(?:[^{}]++|(?2))*+\})~i' => static function (array $match) use ($if, $isName, $isPlain): bool {
+                $found = false;
+                $body = (string) preg_replace_callback($if . 'return\s+(true|false)\s*;~i', static function (array $part) use ($isName, $isPlain, &$found): string {
+                    if ($isName($part[1]) && (strtolower($part[2]) !== 'true' || !$isPlain($part[1]))) {
+                        return $part[0];
+                    }
+                    $found = $found || $isName($part[1]);
+
+                    return '';
+                }, $match[2]);
+
+                return preg_match('~^((?:[\s{}]++|\$\w+\s*=[^;]*;)*+)return\b([^;]*);[\s}]*$~Di', $body, $end) === 1 && !$isName($end[1])
+                    && (($found && strtolower(trim($end[2])) === 'false') || $isPlain($end[2]));
+            },
+            $if . '(?:return|exit|die|continue)\s*(?:\(\s*\))?\s*;~i' => static function (array $match) use ($isPlain): bool {
+                return $isPlain($match[1]);
+            },
+        ];
+        foreach ($steps as $pattern => $harmless) {
+            $code = (string) preg_replace_callback($pattern, static function (array $match) use (&$names, &$checks, $isName, $harmless): string {
+                // An ordinary file has a few such names. Each one makes the search slower.
+                if (substr_count($names, '|') > 40 || !$isName($match[0]) || ($harmless !== null && !$harmless($match))) {
+                    return $match[0];
+                }
+                $checks += (int) ($harmless !== null);
+                $named = preg_match('~^\w+$~D', $match[1]) === 1;
+                $names .= $named ? '|' . $match[1] : '';
+
+                return $named ? '' : ' SKIPPED; ';
+            }, $code);
+        }
+
+        // A function that leaves for crawlers and otherwise returns a value can pass the answer on.
+        preg_match_all('~\bfunction\b[^{};]*(\{(?:[^{}]++|(?1))*+\})~i', $code, $functions);
+        foreach ($functions[1] as $body) {
+            if (strpos($body, 'SKIPPED') !== false && preg_match('~\breturn\b\s*+[^;]~i', $body) !== 0) {
+                return false;
+            }
+        }
+
+        return $checks > 0 && $code !== '' && !$isName($code);
     }
 
     private function hasFakePluginHeader(string $path, string $contents): bool
@@ -1617,7 +1887,7 @@ final class ScanRuleEngine
         }
         $root = self::normalizePath(WordPressPaths::root());
         foreach ([WordPressPaths::pluginParentDir(), defined('WPMU_PLUGIN_DIR') ? (string) WPMU_PLUGIN_DIR : ''] as $folder) {
-            $folder = rtrim(self::normalizePath($folder), '/');
+            $folder = rtrim(self::normalizePath(WordPressPaths::belowRoot($folder)), '/');
             if ($root !== '' && strpos($folder, $root . '/') === 0) {
                 $folder = substr($folder, strlen($root) + 1);
             }
@@ -1680,8 +1950,8 @@ final class ScanRuleEngine
      */
     private function evaluatedVariables(string $contents): array
     {
-        // An assertion that compares the variable is an ordinary check. Only text that assert() would run counts.
-        if (!preg_match_all('~\b(?:eval|assert(?=\s*\(' . self::EVAL_PREFIX . '\$\w{1,64}\s*[),.]))\s*\(' . self::EVAL_PREFIX . '(\$\w{1,64})~i', $contents, $sinks, PREG_OFFSET_CAPTURE)
+        // An assertion that compares the variable is an ordinary check. Only text that assert would run counts.
+        if (!preg_match_all('~\b(?:eval|(?:assert)(?=\s*\(' . self::EVAL_PREFIX . '\$\w{1,64}\s*[),.]))\s*\(' . self::EVAL_PREFIX . '(\$\w{1,64})~i', $contents, $sinks, PREG_OFFSET_CAPTURE)
             || !preg_match('~\b(?:' . self::DECODER . '|' . self::REMOTE_FETCH . ')\s*\(~i', $contents)) {
             return [];
         }
@@ -1791,7 +2061,7 @@ final class ScanRuleEngine
 
     private function isTrustedWordPressCompatibilityFile(string $path): bool
     {
-        return in_array($path, [
+        return in_array(WordPressPaths::corePath($path), [
             'wp-includes/class-snoopy.php',
         ], true);
     }
@@ -1810,11 +2080,11 @@ final class ScanRuleEngine
             'description' => $description,
             'affected_path' => $path,
             'evidence' => $evidence,
-            'threat_id' => $this->threatId($ruleId, $path),
+            'threat_id' => self::threatId($ruleId, $path),
         ];
     }
 
-    private function threatId(string $ruleId, string $path): string
+    public static function threatId(string $ruleId, string $path): string
     {
         return 'sx-' . substr(sha1($ruleId . '|' . self::normalizePath($path)), 0, 29);
     }

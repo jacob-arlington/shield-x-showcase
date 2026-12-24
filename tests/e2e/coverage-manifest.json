@@ -59,7 +59,7 @@
     "tests/unit/ManualRestoreConfirmationTest.php": ["shieldx_restore_manual_db_backup"],
     "tests/unit/ScannerRemediationTest.php": ["shieldx_save_compared_plugin_file"],
     "tests/unit/UpdatesAddonTest.php": ["shieldx_updates_run", "shieldx_updates_run_product"],
-    "tests/unit/RecoveryAddonTest.php": ["shieldx_recovery_approve_restore"],
+    "tests/unit/RecoveryAddonTest.php": ["shieldx_recovery_approve_restore", "shieldx_recovery_continue_full_restore"],
     "tests/unit/LoginSecurityResetTest.php": ["shieldx_confirm_2fa_reset"],
     "tests/integration/IsolatedRestoreDatabaseTest.php": ["shieldx_recovery_continue_restore_point"],
     "tests/unit/AiAddonTest.php": [

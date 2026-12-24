@@ -840,7 +840,8 @@ final class LocalScanner
         foreach ($scopes as $scope) {
             $folder = rtrim(str_replace('\\', '/', (string) $scope['absolute_path']), '/');
             $topOnly = !empty($scope['root_only']) && !$wholeSite;
-            if (strpos($absolute, $folder . '/') !== 0 || ($topOnly && dirname($absolute) !== $folder)) {
+            $core = rtrim(str_replace('\\', '/', $this->coreDir()), '/');
+            if (strpos($absolute, $folder . '/') !== 0 || ($topOnly && !in_array(dirname($absolute), [$folder, $core], true))) {
                 continue;
             }
             $excluded = false;
@@ -1075,7 +1076,11 @@ final class LocalScanner
                     continue;
                 }
                 if (!$wholeSite && !empty($scope['root_only'])) {
-                    foreach ($this->topLevelFiles($scanDir) as $path) {
+                    $topFiles = $this->topLevelFiles($scanDir);
+                    if ($this->coreDir() !== $this->rootDir) {
+                        $topFiles = array_merge($topFiles, $this->topLevelFiles($this->coreDir()));
+                    }
+                    foreach ($topFiles as $path) {
                         if ($this->shouldSkipPath($path, $scope) || !$this->fileTypeAllowed($path, $fileTypeContext)) {
                             $excluded++;
                             continue;
@@ -1194,8 +1199,10 @@ final class LocalScanner
         ];
         $files = [];
 
-        foreach ($names as $name) {
-            $files[] = $this->rootDir . '/' . $name;
+        foreach (array_unique([$this->rootDir, $this->coreDir()]) as $directory) {
+            foreach ($names as $name) {
+                $files[] = $directory . '/' . $name;
+            }
         }
 
         return $files;
@@ -1272,8 +1279,9 @@ final class LocalScanner
             $skipPrefixes[] = $storagePrefix;
         }
 
+        $corePath = $this->corePath($relative);
         foreach ($skipPrefixes as $prefix) {
-            if ($this->relativePathHasPrefix($relative, $prefix)) {
+            if ($this->relativePathHasPrefix($relative, $prefix) || ($corePath !== '' && $this->relativePathHasPrefix($corePath, $prefix))) {
                 return true;
             }
         }
@@ -1287,6 +1295,18 @@ final class LocalScanner
         }
 
         return false;
+    }
+
+    /** The WordPress folder. It can be below the site root. */
+    private function coreDir(): string
+    {
+        return WordPressPaths::coreDir($this->rootDir);
+    }
+
+    /** A file name relative to the WordPress folder. Empty for a file outside that folder. */
+    private function corePath(string $relative): string
+    {
+        return $this->coreDir() === $this->rootDir ? $relative : WordPressPaths::corePath($relative);
     }
 
     private function managedStoragePrefix(): string
@@ -1371,7 +1391,8 @@ final class LocalScanner
         if (!$isLink && !$this->withinScanRoots($resolvedPath)) {
             return null;
         }
-        if (preg_match('~^wp-content/plugins/([^/]+)/~', $relative, $matches)) {
+        $corePath = $this->corePath($relative);
+        if (preg_match('~^wp-content/plugins/([^/]+)/~', $corePath, $matches)) {
             $pluginSlug = (string) $matches[1];
         }
 
@@ -1382,7 +1403,7 @@ final class LocalScanner
             'modified_at' => $modified > 0 ? gmdate('Y-m-d H:i:s', $modified) : current_time('mysql', true),
             'metadata_changed_at' => $changed > 0 ? gmdate('Y-m-d H:i:s', $changed) : ($modified > 0 ? gmdate('Y-m-d H:i:s', $modified) : current_time('mysql', true)),
             'plugin_slug' => $pluginSlug,
-            'is_core' => strpos($relative, 'wp-admin/') === 0 || strpos($relative, 'wp-includes/') === 0,
+            'is_core' => strpos($corePath, 'wp-admin/') === 0 || strpos($corePath, 'wp-includes/') === 0,
             'is_symlink' => $isLink,
             'directory_link' => $isLink && is_dir($filePath),
             'real_path' => $resolvedPath,
@@ -1457,14 +1478,14 @@ final class LocalScanner
         $scopes = explode(',', (string) ($job['scope'] ?? ''));
         if (($job['scan_mode'] ?? '') !== 'scan' || !empty($job['truncated']) || !empty($job['unreadable_directories'])
             || !in_array('root', $scopes, true) || !in_array('plugins', $scopes, true)
-            || $this->contentDir !== $this->rootDir . '/wp-content' || is_link($this->contentDir)) {
+            || $this->contentDir !== $this->coreDir() . '/wp-content' || is_link($this->contentDir)) {
             return [];
         }
         $backup = $this->contentDir . '/upgrade-temp-backup';
         if (is_link($backup) || !is_dir($backup) || !is_readable($backup) || @scandir($backup) !== ['.', '..']) {
             return [];
         }
-        return ['wp-content/upgrade-temp-backup/plugins/'];
+        return [$this->relativePath($backup . '/plugins') . '/'];
     }
 
     private function metadataMatchesBaseline(string $knownModified, string $currentModified, int $knownSize, int $currentSize, string $knownChanged = '', string $currentChanged = ''): bool
@@ -1643,7 +1664,7 @@ final class LocalScanner
                 'id' => 'core-admin',
                 'label' => 'Core admin',
                 'relative_path' => 'wp-admin',
-                'absolute_path' => $this->rootDir . '/wp-admin',
+                'absolute_path' => $this->coreDir() . '/wp-admin',
                 'root_probes' => false,
                 'description' => 'WordPress admin core files.',
             ],
@@ -1651,7 +1672,7 @@ final class LocalScanner
                 'id' => 'core-includes',
                 'label' => 'Core includes',
                 'relative_path' => 'wp-includes',
-                'absolute_path' => $this->rootDir . '/wp-includes',
+                'absolute_path' => $this->coreDir() . '/wp-includes',
                 'root_probes' => false,
                 'description' => 'WordPress core libraries and assets.',
             ],
@@ -2009,7 +2030,11 @@ final class LocalScanner
                         $state['found'] += $this->appendDiscoveryList($lists['found'], [$folder]);
                         ++$state['found_count'];
                     } elseif ($this->withinScanRoots($folder) && is_dir($folder)) {
-                        $state['folders'] += $this->appendDiscoveryList($lists['folders'], [$index . ':' . $folder]);
+                        $folders = [$index . ':' . $folder];
+                        if (!$wholeSite && !empty($scope['root_only']) && $this->coreDir() !== $this->rootDir) {
+                            $folders[] = $index . ':' . $this->coreDir();
+                        }
+                        $state['folders'] += $this->appendDiscoveryList($lists['folders'], $folders);
                     }
                 }
             }
@@ -2264,6 +2289,19 @@ final class LocalScanner
             $bytesScanned += max(0, (int) ($file['size'] ?? 0));
         };
 
+        $reportChange = function (array $file, string $knownHash) use (&$issues, &$activeThreatIds, &$shadowChangedItems, &$shadowChangesPending, $scanId, $scanStartedAt): void {
+            $integrityIssue = $this->fileModifiedIssue($file, $knownHash);
+            $issues[] = $integrityIssue;
+            $activeThreatIds[] = (string) ($integrityIssue['threat_id'] ?? '');
+            $this->persistIssue($integrityIssue);
+
+            $shadowChange = $this->markShadowChange($file, $knownHash, $scanId, $scanStartedAt);
+            if (is_array($shadowChange)) {
+                $shadowChangedItems[] = $shadowChange;
+                $shadowChangesPending++;
+            }
+        };
+
         $shadowIndexBatch = $this->beginShadowIndexBatch();
         try {
         foreach ($metadataList as $fileIndex => $file) {
@@ -2303,6 +2341,8 @@ final class LocalScanner
             $currentChanged = (string) ($file['metadata_changed_at'] ?? '');
             $currentSize = (int) ($file['size'] ?? 0);
             $preserveExistingBaseline = false;
+            $changedUnlessClean = false;
+            $earlierFindings = false;
             $copyMissing = $catchUp && $this->shadowCopyMissing($path, $knownHash, !$hasActiveIssue && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION);
 
             if (!$copyMissing && is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !$hasActiveIssue && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)) {
@@ -2382,18 +2422,11 @@ final class LocalScanner
 
                     $filesChanged++;
                     // A guarded data log still goes through the entire content scan below.
-                    if (!ScanFile::isExpectedChange($file, $hash, $knownHash, $knownSize)) {
+                    if (ScanFile::isExpectedWhenClean($path)) {
+                        $changedUnlessClean = true;
+                    } elseif (!ScanFile::isExpectedChange($file, $hash, $knownHash, $knownSize)) {
                         $preserveExistingBaseline = true;
-                        $integrityIssue = $this->fileModifiedIssue($file, $knownHash);
-                        $issues[] = $integrityIssue;
-                        $activeThreatIds[] = (string) ($integrityIssue['threat_id'] ?? '');
-                        $this->persistIssue($integrityIssue);
-
-                        $shadowChange = $this->markShadowChange($file, $knownHash, $scanId, $scanStartedAt);
-                        if (is_array($shadowChange)) {
-                            $shadowChangedItems[] = $shadowChange;
-                            $shadowChangesPending++;
-                        }
+                        $reportChange($file, $knownHash);
                     }
                 }
             } else {
@@ -2431,6 +2464,7 @@ final class LocalScanner
                 $valid = ($saved['hash'] ?? '') === $hash && ($saved['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION;
                 $streamOffset = $valid ? max(0, (int) ($saved['offset'] ?? 0)) : 0;
                 $stored = !$valid || empty($saved['unsaved']);
+                $earlierFindings = $valid && !empty($saved['findings']);
                 $payload['scan_indicators'] = $valid ? (array) ($saved['scan_indicators'] ?? []) : [];
                 $stream = $this->engine->evaluateFileStreamProgress($payload, $deadline, $streamOffset);
                 if (!empty($stream['read_failed'])) {
@@ -2470,10 +2504,15 @@ final class LocalScanner
             if (!$streamComplete) {
                 $streamResume['unsaved'] = !$stored;
                 $streamResume['out_of_time'] = $outOfTime;
+                $streamResume['findings'] = $earlierFindings || $evaluatedIssues;
                 $timeLimited = true;
                 break;
             }
 
+            if ($changedUnlessClean && ($outOfTime || $earlierFindings || $evaluatedIssues)) {
+                $preserveExistingBaseline = true;
+                $reportChange($file, $knownHash);
+            }
             if (!$stored) {
                 // A trusted baseline would hide the finding that could not be saved from the next scan.
                 $preserveExistingBaseline = true;
@@ -3880,6 +3919,14 @@ final class LocalScanner
         $path = (string) ($file['path'] ?? '');
         $unverified = $this->coreVerificationUnavailable && $this->coreVerifier && $this->coreVerifier->isCorePath($path)
             ? '; the official WordPress files were unavailable for comparison, so a WordPress update can also cause this change' : '';
+        $outdated = $this->pluginVerifier ? $this->pluginVerifier->outdatedHashVersions($path) : [];
+        if ($outdated !== []) {
+            $unverified = sprintf(
+                '; the plugin was updated from version %1$s to %2$s and the saved file hashes are still for %1$s, so the update can also cause this change. Use Refresh official plugins on the Scan page and scan again',
+                $outdated[0],
+                $outdated[1]
+            );
+        }
 
         return ScanFile::modifiedIssue($file, $knownHash, $unverified);
     }

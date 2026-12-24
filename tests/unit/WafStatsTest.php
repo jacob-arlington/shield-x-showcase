@@ -328,4 +328,38 @@ final class WafStatsTest extends TestCase
 
         return [];
     }
+
+    /** Issue 1364: one blocked request writes a match event and a block event, but is one hit. */
+    public function testIssue1364BlockedRequestCountsOnce(): void
+    {
+        $storage = new FileStorage($this->baseDir);
+        $storage->ensure();
+        $line = static function (string $event, array $context): string {
+            return wp_json_encode(['time' => gmdate('c'), 'event' => $event, 'context' => $context]) . "\n";
+        };
+        $match = ['ip' => '203.0.113.9', 'uri' => '/a', 'rules' => ['SX-WAF-CRS-001'], 'action' => 'block', 'would_block' => true, 'score' => 60];
+        $stats = new WafStats($storage);
+        $requests = 0;
+        foreach (['rule_match', 'temporary_rule_match', 'body_inspection_limit', 'challenge_unavailable'] as $reason) {
+            file_put_contents($storage->logFile(), $line('waf.match', $match), FILE_APPEND);
+            // A report can be built between the two events.
+            $stats->summary();
+            file_put_contents($storage->logFile(), $line('waf.block', $match + ['reason' => $reason, 'temporary_id' => 'tmp-' . $reason, 'expires_at' => 99]), FILE_APPEND);
+            $summary = $stats->summary();
+            ++$requests;
+            self::assertSame([$requests, $requests, $requests, $requests], [$summary['total_hits'], $summary['window_hits'], $summary['blocked_hits'], $summary['would_block_hits']], $reason);
+            self::assertSame(['SX-WAF-CRS-001' => $requests], $summary['rule_hits'], $reason);
+            self::assertCount(min(3, $requests), $summary['last_events'], $reason);
+            self::assertSame($reason, $summary['last_events'][0]['reason']);
+            self::assertSame('tmp-' . $reason, $summary['last_events'][0]['temporary_id']);
+            self::assertSame(99, $summary['last_events'][0]['expires_at']);
+            self::assertSame($reason, $summary['recent_clients'][0]['reason']);
+        }
+
+        // A block from an address list has no match event before it, so it counts.
+        file_put_contents($storage->logFile(), $line('waf.block', ['ip' => '203.0.113.10', 'uri' => '/b', 'rules' => [], 'action' => 'block', 'reason' => 'ip_blocklist']), FILE_APPEND);
+        $summary = $stats->summary();
+        self::assertSame([$requests + 1, $requests + 1], [$summary['total_hits'], $summary['blocked_hits']]);
+        self::assertSame('ip_blocklist', $summary['last_events'][0]['reason']);
+    }
 }

@@ -153,6 +153,7 @@ final class AdminPage
         'shieldx_restore_file_page',
         'shieldx_targeted_before',
     ];
+    private const SCAN_ISSUES_PER_PAGE = 250;
     private const TOAST_QUERY_KEYS = [
         'shieldx_saved',
         'shieldx_targeted_status',
@@ -1763,13 +1764,11 @@ final class AdminPage
         $status = $this->statusForPage();
         $scanner = isset($status['scanner']) && is_array($status['scanner']) ? $status['scanner'] : [];
         $scanRepository = ScanRepository::fromWordPress();
-        $issues = $scanRepository->activeIssues(250);
-        if (empty($issues) && isset($scanner['issues']) && is_array($scanner['issues'])) {
-            $issues = $scanner['issues'];
-        }
-        $fileIssues = $this->filterScanIssuesForSection($issues, ScheduledScanSettings::TYPE_FILE);
-        $databaseIssues = $this->filterScanIssuesForSection($issues, ScheduledScanSettings::TYPE_DATABASE);
-        $vulnerabilityIssues = $this->filterScanIssuesForSection($issues, ScheduledScanSettings::TYPE_VULNERABILITY);
+        $summaryIssues = isset($scanner['issues']) && is_array($scanner['issues']) ? $scanner['issues'] : [];
+        $fileIssues = $this->activeIssuesForPanel($scanRepository, ScheduledScanSettings::TYPE_FILE, $summaryIssues);
+        $databaseIssues = $this->activeIssuesForPanel($scanRepository, ScheduledScanSettings::TYPE_DATABASE, $summaryIssues);
+        $vulnerabilityIssues = $this->activeIssuesForPanel($scanRepository, ScheduledScanSettings::TYPE_VULNERABILITY, $summaryIssues);
+        $lastDatabaseScan = $scanRepository->latestDatabaseScan();
         $quarantinedIssues = isset($scanner['quarantined_issues']) && is_array($scanner['quarantined_issues']) ? $scanner['quarantined_issues'] : [];
         $ignored = isset($scanner['ignored']) && is_array($scanner['ignored']) ? $scanner['ignored'] : ['paths' => [], 'rules' => []];
         $scanRuns = isset($scanner['scan_runs']) && is_array($scanner['scan_runs']) ? $scanner['scan_runs'] : [];
@@ -1870,7 +1869,7 @@ final class AdminPage
             ?>
         </section>
 
-        <?php $this->renderScanTypeSelector($scanner, $lastScan, $vulnerability); ?>
+        <?php $this->renderScanTypeSelector($scanner, $lastScan, $lastDatabaseScan, $vulnerability); ?>
 
         <div class="shieldx-layout shieldx-layout--single">
             <section id="shieldx-file-scanner" class="shieldx-panel shieldx-panel--full" data-shieldx-scan-panel="file" role="tabpanel" aria-labelledby="shieldx-scan-tab-file">
@@ -1965,9 +1964,9 @@ final class AdminPage
                 <div class="shieldx-scan-actions">
                     <dl class="shieldx-detail-list">
                         <?php $this->renderDetail(__('Mode', 'xerotact-shield-x-security'), __('Database content checks', 'xerotact-shield-x-security')); ?>
-                        <?php $this->renderDetail(__('Last checked', 'xerotact-shield-x-security'), ($lastScan && !empty($lastScan['database_selected'])) ? $this->formatTime((string) ($lastScan['started_at'] ?? '')) : __('No database scan has run yet.', 'xerotact-shield-x-security')); ?>
+                        <?php $this->renderDetail(__('Last checked', 'xerotact-shield-x-security'), $lastDatabaseScan ? $this->formatTime((string) ($lastDatabaseScan['started_at'] ?? '')) : __('No database scan has run yet.', 'xerotact-shield-x-security')); ?>
                         <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
-                        <?php $this->renderDetail(__('Last result', 'xerotact-shield-x-security'), ($lastScan && !empty($lastScan['database_selected'])) ? sprintf(__('%1$s rows/hooks checked, %2$s database issues in run', 'xerotact-shield-x-security'), (string) ($lastScan['database_items_scanned'] ?? 0), (string) ($lastScan['database_issues_found'] ?? 0)) : __('Pending first database run', 'xerotact-shield-x-security')); ?>
+                        <?php $this->renderDetail(__('Last result', 'xerotact-shield-x-security'), $lastDatabaseScan ? sprintf(__('%1$s rows/hooks checked, %2$s database issues in run', 'xerotact-shield-x-security'), (string) ($lastDatabaseScan['database_items_scanned'] ?? 0), (string) ($lastDatabaseScan['database_issues_found'] ?? 0)) : __('Pending first database run', 'xerotact-shield-x-security')); ?>
                         <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
                         <?php $this->renderDetail(__('Backups', 'xerotact-shield-x-security'), sprintf(__('%d database repair backups stored', 'xerotact-shield-x-security'), count($databaseBackups))); ?>
                     </dl>
@@ -2007,7 +2006,7 @@ final class AdminPage
                     <h2><?php echo esc_html__('Vulnerability Scanner', 'xerotact-shield-x-security'); ?></h2>
                     <span><?php echo esc_html__('Core, plugin, theme update and advisory checks', 'xerotact-shield-x-security'); ?></span>
                 </div>
-                <?php $this->renderVulnerabilityScannerPanel($vulnerability, $vulnerabilitySchedule, $vulnerabilityIssues); ?>
+                <?php $this->renderVulnerabilityScannerPanel($vulnerability, $vulnerabilitySchedule, $vulnerabilityIssues['issues']); ?>
             </section>
 
             <?php if ($virtualReview !== null) : ?>
@@ -2603,13 +2602,36 @@ final class AdminPage
     }
 
     /**
-     * @param array<int,array<string,mixed>> $issues
+     * The requested page of one section, with its real total. Falls back to the scanner summary when the findings cannot be read.
+     *
+     * @param array<int,mixed> $summaryIssues
+     * @return array{issues:array<int,array<string,mixed>>,total:int,page:int,pages:int,available:bool}
      */
-    private function renderActiveIssuePanel(string $section, string $title, array $issues, CoreFileVerifier $coreVerifier, PluginFileVerifier $pluginVerifier, ScannerRemediation $scannerRemediation, string $formId, bool $showBulkActions): void
+    private function activeIssuesForPanel(ScanRepository $repository, string $section, array $summaryIssues): array
+    {
+        $list = $repository->activeIssuesForSection($section, $this->queryInt('shieldx_' . $section . '_issue_page', 1), self::SCAN_ISSUES_PER_PAGE);
+        if (!$list['available']) {
+            $list['issues'] = $this->filterScanIssuesForSection($summaryIssues, $section);
+            $list['total'] = max($list['total'], count($list['issues']));
+        }
+
+        return $list;
+    }
+
+    /**
+     * @param array{issues:array<int,array<string,mixed>>,total:int,page:int,pages:int,available:bool} $list
+     */
+    private function renderActiveIssuePanel(string $section, string $title, array $list, CoreFileVerifier $coreVerifier, PluginFileVerifier $pluginVerifier, ScannerRemediation $scannerRemediation, string $formId, bool $showBulkActions): void
     {
         $section = ScheduledScanSettings::sanitizeType($section);
+        $issues = $list['issues'];
+        $total = max($list['total'], count($issues));
+        $pageKey = 'shieldx_' . $section . '_issue_page';
+        $panelId = 'shieldx-' . $section . '-issues';
         $emptyMessage = __('No active issues for this scanner section.', 'xerotact-shield-x-security');
-        if ($section === ScheduledScanSettings::TYPE_DATABASE) {
+        if (!$list['available']) {
+            $emptyMessage = __('The findings of this section could not be read. Reload this page to try again.', 'xerotact-shield-x-security');
+        } elseif ($section === ScheduledScanSettings::TYPE_DATABASE) {
             $emptyMessage = __('No active database scanner issues. Run a database scan to check options, posts, users, widgets, and cron hooks.', 'xerotact-shield-x-security');
         } elseif ($section === ScheduledScanSettings::TYPE_VULNERABILITY) {
             $emptyMessage = __('No active vulnerability advisories. Run a vulnerability scan to check installed components.', 'xerotact-shield-x-security');
@@ -2617,13 +2639,32 @@ final class AdminPage
             $emptyMessage = __('No active file scanner issues. Run a file scan to check changed or suspicious files.', 'xerotact-shield-x-security');
         }
         ?>
-        <details class="shieldx-panel shieldx-panel--full shieldx-accordion-panel" data-shieldx-scan-panel="<?php echo esc_attr($section); ?>">
+        <details id="<?php echo esc_attr($panelId); ?>" class="shieldx-panel shieldx-panel--full shieldx-accordion-panel" data-shieldx-scan-panel="<?php echo esc_attr($section); ?>"<?php if ($this->queryInt($pageKey, 0) > 0) : ?> data-shieldx-accordion-open="1" open<?php endif; ?>>
             <summary>
                 <span><?php echo esc_html($title); ?></span>
                 <?php /* translators: %d: number of unresolved scanner issues in the current scan section. */ ?>
-                <small><?php echo esc_html(sprintf(__('%d unresolved', 'xerotact-shield-x-security'), count($issues))); ?></small>
+                <small><?php echo esc_html(!$list['available'] && $total === 0 ? __('Not available', 'xerotact-shield-x-security') : sprintf(__('%d unresolved', 'xerotact-shield-x-security'), $total)); ?></small>
             </summary>
             <div class="shieldx-accordion-body">
+            <?php if ($list['available'] && $list['pages'] > 1) : ?>
+                <?php $first = ($list['page'] - 1) * self::SCAN_ISSUES_PER_PAGE + 1; ?>
+                <p>
+                    <?php
+                    echo esc_html(sprintf(
+                        /* translators: 1: first finding shown, 2: last finding shown, 3: total number of findings. */
+                        __('Showing %1$d to %2$d of %3$d findings, most severe first.', 'xerotact-shield-x-security'),
+                        $first,
+                        $first + max(0, count($issues) - 1),
+                        $total
+                    ));
+                    ?>
+                    <?php foreach ([$list['page'] - 1 => __('Previous findings', 'xerotact-shield-x-security'), $list['page'] + 1 => __('Next findings', 'xerotact-shield-x-security')] as $targetPage => $label) : ?>
+                        <?php if ($targetPage >= 1 && $targetPage <= $list['pages']) : ?>
+                            <a class="button button-small" href="<?php echo esc_url(add_query_arg(['page' => 'shield-x-scan', $pageKey => $targetPage], admin_url('admin.php')) . '#' . $panelId); ?>"><?php echo esc_html($label); ?></a>
+                        <?php endif; ?>
+                    <?php endforeach; ?>
+                </p>
+            <?php endif; ?>
             <?php if (empty($issues)) : ?>
                 <p class="shieldx-empty"><?php echo esc_html($emptyMessage); ?></p>
             <?php else : ?>
@@ -3195,13 +3236,7 @@ final class AdminPage
                     <span><?php echo esc_html__('Review blocked, whitelisted, temporary, reputation, and recent WAF entries.', 'xerotact-shield-x-security'); ?></span>
                 </div>
                 <div class="shieldx-section-head-actions">
-                    <form class="shieldx-inline-action-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
-                        <input type="hidden" name="action" value="shieldx_clear_waf_access_table">
-                        <?php wp_nonce_field('shieldx_clear_waf_access_table'); ?>
-                        <button type="submit" class="button shieldx-button-danger">
-                            <?php echo esc_html__('Clear all', 'xerotact-shield-x-security'); ?>
-                        </button>
-                    </form>
+                    <?php $this->renderClearWafAccessForm(count($rows), count($filteredRows)); ?>
                     <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=shield-x-waf')); ?>">
                         <?php echo esc_html__('Firewall settings', 'xerotact-shield-x-security'); ?>
                     </a>
@@ -3221,6 +3256,39 @@ final class AdminPage
         <?php $this->renderWafAccessControlSection($filteredRows, true); ?>
         <?php
         $this->closePage();
+    }
+
+    /** Clearing is offered only while the table lists every entry, so nothing disappears unseen. */
+    private function renderClearWafAccessForm(int $total, int $shown): void
+    {
+        if ($total === 0) {
+            return;
+        }
+        if ($shown !== $total) {
+            ?>
+            <span class="shieldx-muted"><?php echo esc_html__('Reset the filter to clear all entries.', 'xerotact-shield-x-security'); ?></span>
+            <?php
+            return;
+        }
+        $confirm = sprintf(
+            /* translators: %d: number of entries in the WAF access table. */
+            _n(
+                'Remove the %d entry in this table? This covers blocked and whitelisted IPs, temporary blocks, the reputation allowlist, cached reputation IPs and recent hits. Country, browser, referrer and hostname blocks are kept.',
+                'Remove all %d entries in this table? This covers blocked and whitelisted IPs, temporary blocks, the reputation allowlist, cached reputation IPs and recent hits. Country, browser, referrer and hostname blocks are kept.',
+                $total,
+                'xerotact-shield-x-security'
+            ),
+            $total
+        );
+        ?>
+        <form class="shieldx-inline-action-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+            <input type="hidden" name="action" value="shieldx_clear_waf_access_table">
+            <?php wp_nonce_field('shieldx_clear_waf_access_table'); ?>
+            <button type="submit" class="button shieldx-button-danger" data-shieldx-confirm="<?php echo esc_attr($confirm); ?>">
+                <?php echo esc_html__('Clear all', 'xerotact-shield-x-security'); ?>
+            </button>
+        </form>
+        <?php
     }
 
     /**
@@ -3963,12 +4031,57 @@ final class AdminPage
     }
 
     /**
-     * @param array<int,mixed> $blocks
+     * The whitelist is checked before every block. Returns the entry that still lets this whole address or range in, or ''.
      */
-    private function applyWafAccessAction(string $encodedAction, string &$ipAllowlist, string &$ipBlocklist, string &$reputationAllowlist, array &$blocks): void
+    private function wafAllowlistEntryCovering(string $value, string $allowlist): string
+    {
+        $range = ClientIpResolver::sanitizeIpRange($value);
+        if ($range === '') {
+            return '';
+        }
+
+        [$ip, $prefix] = array_pad(explode('/', $range, 2), 2, strpos($range, ':') !== false ? '128' : '32');
+        foreach ($this->lineListArray($allowlist) as $entry) {
+            $allowed = ClientIpResolver::sanitizeIpRange($entry);
+            if ($allowed === '') {
+                continue;
+            }
+            [$base, $allowedPrefix] = array_pad(explode('/', $allowed, 2), 2, strpos($allowed, ':') !== false ? '128' : '32');
+            if ((int) $allowedPrefix <= (int) $prefix && ClientIpResolver::ipInCidr($ip, $base . '/' . $allowedPrefix)) {
+                return $entry;
+            }
+        }
+
+        return '';
+    }
+
+    private function wafBlockOwnAddressMessage(string $value): string
+    {
+        return sprintf(
+            /* translators: %s: IP address. */
+            __('%s was not blocked, because it is your own current address.', 'xerotact-shield-x-security'),
+            $value
+        );
+    }
+
+    private function wafBlockOverriddenMessage(string $value, string $entry): string
+    {
+        return sprintf(
+            /* translators: 1: IP address or range, 2: whitelist entry that contains it. */
+            __('%1$s was not blocked, because the whitelist entry %2$s still allows it. Change or remove that whitelist entry first, then block the address again.', 'xerotact-shield-x-security'),
+            $value,
+            $entry
+        );
+    }
+
+    /**
+     * @param array<int,mixed> $blocks
+     * @return string Why the requested block was not added, or '' when there is nothing to report.
+     */
+    private function applyWafAccessAction(string $encodedAction, string &$ipAllowlist, string &$ipBlocklist, string &$reputationAllowlist, array &$blocks): string
     {
         if ($encodedAction === '') {
-            return;
+            return '';
         }
 
         $parts = explode('|', $encodedAction, 2);
@@ -3976,7 +4089,7 @@ final class AdminPage
         $value = trim($this->wafAccessDecodeActionValue((string) ($parts[1] ?? '')));
 
         if ($action === '' || $value === '') {
-            return;
+            return '';
         }
 
         switch ($action) {
@@ -3988,10 +4101,16 @@ final class AdminPage
 
             case 'block_ip':
                 if ($this->isCurrentWafClientIp($value)) {
-                    break;
+                    return $this->wafBlockOwnAddressMessage($value);
                 }
 
-                $ipAllowlist = $this->removeLineListValue($ipAllowlist, $value);
+                $remaining = $this->removeLineListValue($ipAllowlist, $value);
+                $allowedBy = $this->wafAllowlistEntryCovering($value, $remaining);
+                if ($allowedBy !== '') {
+                    return $this->wafBlockOverriddenMessage($value, $allowedBy);
+                }
+
+                $ipAllowlist = $remaining;
                 $ipBlocklist = $this->appendLineListValue($ipBlocklist, $value);
                 $blocks = $this->removeTemporaryIpBlocks($blocks, $value);
                 break;
@@ -4047,6 +4166,8 @@ final class AdminPage
                 $reputationAllowlist = $this->removeLineListValue($reputationAllowlist, $value);
                 break;
         }
+
+        return '';
     }
 
     /**
@@ -6151,6 +6272,11 @@ final class AdminPage
                 $this->redirectActivityBlock(['shieldx_block_error' => 'current_client']);
             }
 
+            $allowedBy = $this->wafAllowlistEntryCovering($value, $this->lineListValue($current['ip_allowlist'] ?? []));
+            if ($allowedBy !== '') {
+                $this->redirectActivityBlock(['shieldx_waf_error' => $this->wafBlockOverriddenMessage($value, $allowedBy)]);
+            }
+
             $current['ip_blocklist'] = $this->appendLineListValue($this->lineListValue($current['ip_blocklist'] ?? []), $value);
         } else {
             if ($this->isCurrentWafClientUserAgent($value)) {
@@ -6191,10 +6317,15 @@ final class AdminPage
 
         if ($hitAction === 'block') {
             if ($this->isCurrentWafClientIp($ip)) {
-                $this->redirectWafHitAction(['shieldx_saved' => '1']);
+                $this->redirectWafHitAction(['shieldx_waf_error' => $this->wafBlockOwnAddressMessage($ip)]);
             }
 
             $current['ip_allowlist'] = $this->removeLineListValue($this->lineListValue($current['ip_allowlist'] ?? []), $ip);
+            $allowedBy = $this->wafAllowlistEntryCovering($ip, $current['ip_allowlist']);
+            if ($allowedBy !== '') {
+                $this->redirectWafHitAction(['shieldx_waf_error' => $this->wafBlockOverriddenMessage($ip, $allowedBy)]);
+            }
+
             $current['ip_blocklist'] = $this->appendLineListValue($this->lineListValue($current['ip_blocklist'] ?? []), $ip);
         } else {
             $current['ip_allowlist'] = $this->appendLineListValue($this->lineListValue($current['ip_allowlist'] ?? []), $ip);
@@ -6384,6 +6515,13 @@ final class AdminPage
         if ($status !== 'unverified' || $slug === '' || !in_array($type, ['plugin', 'theme'], true)) {
             ?>
             <span class="shieldx-muted"><?php echo esc_html__('No action', 'xerotact-shield-x-security'); ?></span>
+            <?php
+            return;
+        }
+
+        if ($type === 'plugin' && $slug === PluginFileVerifier::OWN_SLUG) {
+            ?>
+            <span class="shieldx-muted"><?php echo esc_html(PluginFileVerifier::ownTrustMessage()); ?></span>
             <?php
             return;
         }
@@ -6912,7 +7050,8 @@ final class AdminPage
             'shieldx_temp_cleanup_files' => (string) ((int) ($result['deleted_files'] ?? 0)),
             'shieldx_temp_cleanup_dirs' => (string) ((int) ($result['deleted_directories'] ?? 0)),
             'shieldx_temp_cleanup_bytes' => (string) ((int) ($result['deleted_bytes'] ?? 0)),
-            'shieldx_temp_cleanup_failed' => (string) ((int) ($result['failed_files'] ?? 0) + (int) ($result['failed_directories'] ?? 0)),
+            'shieldx_temp_cleanup_failed' => (string) ((int) ($result['failed_files'] ?? 0) + (int) ($result['failed_directories'] ?? 0)
+                + (int) ($result['unreadable_directories'] ?? 0)),
         ];
 
         if (!empty($result['truncated'])) {
@@ -7022,9 +7161,24 @@ final class AdminPage
         }
 
         $currentClient = $this->currentClientForWafPanel();
+        $notBlocked = '';
 
         if ($quickBlockIp !== '' && !$this->isCurrentWafClientIp($quickBlockIp, $currentClient)) {
-            $ipBlocklist = $this->appendLineListValue($ipBlocklist, $quickBlockIp);
+            $allowedBy = $this->wafAllowlistEntryCovering($quickBlockIp, $ipAllowlist);
+            if ($allowedBy === '') {
+                $ipBlocklist = $this->appendLineListValue($ipBlocklist, $quickBlockIp);
+            } else {
+                $notBlocked = $this->wafBlockOverriddenMessage($quickBlockIp, $allowedBy);
+            }
+        }
+        if ($temporaryType === 'ip' && $temporaryValue !== '' && $temporaryMinutes > 0) {
+            $allowedBy = $this->wafAllowlistEntryCovering($temporaryValue, $ipAllowlist);
+            if ($allowedBy !== '') {
+                $temporaryBlocks = array_filter($temporaryBlocks, static function ($block) use ($temporaryId): bool {
+                    return ($block['id'] ?? '') !== $temporaryId;
+                });
+                $notBlocked = $this->wafBlockOverriddenMessage($temporaryValue, $allowedBy);
+            }
         }
         $ipBlocklist = $this->removeCurrentWafClientIpMatchesFromList($ipBlocklist, $currentClient);
 
@@ -7035,7 +7189,7 @@ final class AdminPage
             $userAgentBlocklist = $this->withoutIncompleteUserAgents($userAgentBlocklist);
         }
 
-        $this->applyWafAccessAction($wafAccessAction, $ipAllowlist, $ipBlocklist, $reputationAllowlist, $temporaryBlocks);
+        $notBlocked = $this->applyWafAccessAction($wafAccessAction, $ipAllowlist, $ipBlocklist, $reputationAllowlist, $temporaryBlocks) ?: $notBlocked;
         $ipBlocklist = $this->removeCurrentWafClientIpMatchesFromList($ipBlocklist, $currentClient);
         $reputationSettings['reputation_allowlist'] = $reputationAllowlist;
         $postedRuleActions = $this->postedKeyedArray('rule_actions');
@@ -7066,6 +7220,10 @@ final class AdminPage
             $this->redirectWafSettingsError($failure->getMessage(), false);
         }
 
+        if ($notBlocked !== '') {
+            $this->redirectWafSettingsError($notBlocked . ' ' . __('Your other changes were saved.', 'xerotact-shield-x-security'), false);
+        }
+
         $this->redirectAfterSave('shield-x-waf');
     }
 
@@ -7080,13 +7238,20 @@ final class AdminPage
         $reputationAllowlist = $this->lineListValue($current['reputation_allowlist'] ?? []);
         $temporaryBlocks = isset($current['temporary_blocks']) && is_array($current['temporary_blocks']) ? $current['temporary_blocks'] : [];
 
-        $this->applyWafAccessAction(
+        $notBlocked = $this->applyWafAccessAction(
             $this->postedText('waf_access_action', ''),
             $ipAllowlist,
             $ipBlocklist,
             $reputationAllowlist,
             $temporaryBlocks
         );
+        if ($notBlocked !== '') {
+            $query = $this->wafAccessRedirectQuery();
+            unset($query['shieldx_waf_access_updated']);
+            $query['shieldx_waf_error'] = $notBlocked;
+            wp_safe_redirect(add_query_arg($this->protectRedirectQuery($query), admin_url('admin.php')));
+            exit;
+        }
 
         $current['ip_allowlist'] = $ipAllowlist;
         $current['ip_blocklist'] = $ipBlocklist;
@@ -7111,17 +7276,10 @@ final class AdminPage
 
         $wafSettings = WafSettings::fromWordPress();
         $current = $wafSettings->all();
-        $current['ip_allowlist'] = [];
-        $current['ip_blocklist'] = [];
-        $current['country_blocklist'] = [];
-        $current['user_agent_blocklist'] = [];
-        $current['referrer_blocklist'] = [];
-        $current['hostname_blocklist'] = [];
-        $current['reputation_allowlist'] = [];
-        $current['reputation_ip_blocklist'] = [];
-        $current['reputation_hostname_blocklist'] = [];
-        $current['reputation_user_agent_blocklist'] = [];
-        $current['temporary_blocks'] = [];
+        // Only the lists that wafAccessControlRows() shows. The other block lists are not in this table.
+        foreach (['ip_allowlist', 'ip_blocklist', 'reputation_allowlist', 'reputation_ip_blocklist', 'temporary_blocks'] as $list) {
+            $current[$list] = [];
+        }
 
         $wafSettings->save(
             isset($current['disabled_rules']) && is_array($current['disabled_rules']) ? $current['disabled_rules'] : [],
@@ -18220,12 +18378,18 @@ final class AdminPage
                 <?php $this->renderDetail(__('Scanned entries', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? (string) ((int) ($lastResult['scanned_entries'] ?? 0)) : __('Not scanned', 'xerotact-shield-x-security')); ?>
                 <?php /* translators: %d: number of failed temporary file or directory delete attempts. */ ?>
                 <?php $this->renderDetail(__('Cleanup warnings', 'xerotact-shield-x-security'), $failed > 0 ? sprintf(__('%d failed delete attempts', 'xerotact-shield-x-security'), $failed) : __('None', 'xerotact-shield-x-security')); ?>
+                <?php if (!empty($lastResult['unreadable_directories'])) : ?>
+                    <?php $this->renderDetail(__('Folders skipped', 'xerotact-shield-x-security'), LogRotator::unreadableDirectoriesMessage((int) $lastResult['unreadable_directories'])); ?>
+                <?php endif; ?>
                 <?php if (!empty($lastResult['truncated'])) : ?>
                     <?php $this->renderDetail(__('Cleanup limit', 'xerotact-shield-x-security'), __('Stopped after the safety scan limit. Run again to continue.', 'xerotact-shield-x-security')); ?>
                 <?php endif; ?>
                 <?php /* translators: 1: file count, 2: byte size, 3: empty directory count. */ ?>
                 <?php $this->renderDetail(__('Will clean now', 'xerotact-shield-x-security'), sprintf(__('%1$d files, %2$s, %3$d empty directories', 'xerotact-shield-x-security'), $previewFiles, $this->formatBytes($previewBytes), $previewDirectories)); ?>
                 <?php $this->renderDetail(__('Preview scanned', 'xerotact-shield-x-security'), (string) ((int) ($preview['scanned_entries'] ?? 0))); ?>
+                <?php if (!empty($preview['unreadable_directories'])) : ?>
+                    <?php $this->renderDetail(__('Folders skipped in preview', 'xerotact-shield-x-security'), LogRotator::unreadableDirectoriesMessage((int) $preview['unreadable_directories'])); ?>
+                <?php endif; ?>
                 <?php if (!empty($preview['truncated'])) : ?>
                     <?php $this->renderDetail(__('Preview limit', 'xerotact-shield-x-security'), __('Stopped after the safety scan limit. Clean and run again to continue.', 'xerotact-shield-x-security')); ?>
                 <?php endif; ?>
@@ -18653,9 +18817,10 @@ final class AdminPage
     /**
      * @param array<string,mixed>      $scanner
      * @param array<string,mixed>|null $lastScan
+     * @param array<string,mixed>|null $lastDatabaseScan
      * @param array<string,mixed>      $vulnerability
      */
-    private function renderScanTypeSelector(array $scanner, ?array $lastScan, array $vulnerability): void
+    private function renderScanTypeSelector(array $scanner, ?array $lastScan, ?array $lastDatabaseScan, array $vulnerability): void
     {
         $active = 'file';
         $requestedScopes = $this->queryText('shieldx_scopes');
@@ -18713,13 +18878,13 @@ final class AdminPage
                 'href' => '#shieldx-database-scanner',
                 'icon' => 'database-stats',
                 'label' => __('Database Scanner', 'xerotact-shield-x-security'),
-                'value' => ($lastScan && !empty($lastScan['database_selected']))
+                'value' => $lastDatabaseScan
                     /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */
-                    ? sprintf(__('%d DB checks', 'xerotact-shield-x-security'), (int) ($lastScan['database_items_scanned'] ?? 0))
+                    ? sprintf(__('%d DB checks', 'xerotact-shield-x-security'), (int) ($lastDatabaseScan['database_items_scanned'] ?? 0))
                     : __('Ready', 'xerotact-shield-x-security'),
-                'note' => ($lastScan && !empty($lastScan['database_selected']))
+                'note' => $lastDatabaseScan
                     /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */
-                    ? sprintf(__('%d DB issues last run', 'xerotact-shield-x-security'), (int) ($lastScan['database_issues_found'] ?? 0))
+                    ? sprintf(__('%d DB issues last run', 'xerotact-shield-x-security'), (int) ($lastDatabaseScan['database_issues_found'] ?? 0))
                     : __('Options, users, posts, cron', 'xerotact-shield-x-security'),
             ],
             [
@@ -19707,7 +19872,7 @@ final class AdminPage
                             <li>
                                 <div class="shieldx-package-failure-head">
                                     <span><?php echo esc_html($failedPlugin); ?></span>
-                                    <?php if ($failedSlug !== '') : ?>
+                                    <?php if ($failedSlug !== '' && $failedSlug !== PluginFileVerifier::OWN_SLUG) : ?>
                                         <form class="shieldx-package-upload-form" method="post" enctype="multipart/form-data" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                                             <input type="hidden" name="action" value="shieldx_upload_plugin_package">
                                             <input type="hidden" name="plugin_slug" value="<?php echo esc_attr($failedSlug); ?>">
@@ -19732,6 +19897,9 @@ final class AdminPage
                                     <?php endif; ?>
                                 </div>
                                 <small><?php echo esc_html((string) ($failure['reason'] ?? __('No failure reason was returned.', 'xerotact-shield-x-security'))); ?></small>
+                                <?php if ($failedSlug === PluginFileVerifier::OWN_SLUG) : ?>
+                                    <small><?php echo esc_html(PluginFileVerifier::ownTrustMessage()); ?></small>
+                                <?php endif; ?>
                             </li>
                         <?php endforeach; ?>
                     </ul>
@@ -20567,6 +20735,7 @@ final class AdminPage
     private function buildProtectedFileRepair(string $path, CoreFileVerifier $coreVerifier): array
     {
         $path = $this->normalizeReviewPath($path);
+        $corePath = WordPressPaths::corePath($path);
         $protected = ScannerRemediation::isProtectedQuarantinePath($path);
         $fileReview = $path !== '' ? $this->buildFileReview($path) : [];
 
@@ -20575,9 +20744,9 @@ final class AdminPage
             'protected' => $protected,
             'core_eligible' => $path !== '' && $coreVerifier->isCorePath($path),
             'htaccess' => $path === '.htaccess',
-            'config' => in_array($path, ['wp-config.php', 'wp-config-docker.php'], true),
-            'config_cleanup' => $path === 'wp-config.php' ? ScannerRemediation::fromWordPress()->previewProtectedConfigCleanup($path) : null,
-            'drop_in' => strpos($path, 'wp-content/') === 0,
+            'config' => array_intersect([$path, $corePath], ['wp-config.php', 'wp-config-docker.php']) !== [],
+            'config_cleanup' => $path === WordPressPaths::configPath() ? ScannerRemediation::fromWordPress()->previewProtectedConfigCleanup($path) : null,
+            'drop_in' => strpos($corePath, 'wp-content/') === 0,
             'file_review' => $fileReview,
             'error' => $protected ? '' : __('This file is not in the protected repair list.', 'xerotact-shield-x-security'),
         ];
@@ -20925,7 +21094,7 @@ final class AdminPage
                     </div>
                 </div>
 
-                <?php if ($path === 'wp-config.php') : ?>
+                <?php if ($path === WordPressPaths::configPath()) : ?>
                     <?php $this->renderConfigCleanupPanel($path, ScannerRemediation::fromWordPress()->previewProtectedConfigCleanup($path)); ?>
                 <?php endif; ?>
             <?php endif; ?>
@@ -22248,7 +22417,7 @@ final class AdminPage
                     <?php if ($cleanupBlocker !== '') : ?>
                         <div class="notice notice-warning inline" role="status"><p><?php echo esc_html($cleanupBlocker); ?></p></div>
                     <?php endif; ?>
-                    <p class="shieldx-muted"><?php echo esc_html__('Deletes local restore point files created before the selected date. In-progress restore points and older bases required by newer incrementals are kept. Remote catalog entries and linked database backup files are retained.', 'xerotact-shield-x-security'); ?></p>
+                    <p class="shieldx-muted"><?php echo esc_html__('Deletes local restore point files created before the selected date. In-progress and paused restore points and older bases required by newer incrementals are kept. Partial copies of failed restore points are deleted. Remote catalog entries and linked database backup files are retained.', 'xerotact-shield-x-security'); ?></p>
                     <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions shieldx-database-backup-cleanup-form">
                         <input type="hidden" name="action" value="shieldx_delete_restore_points_before">
                         <?php wp_nonce_field('shieldx_delete_restore_points_before'); ?>
@@ -22263,6 +22432,7 @@ final class AdminPage
                 <div class="shieldx-database-backup-cleanup shieldx-restore-point-cleanup">
                     <h3><?php echo esc_html__('Retention policy', 'xerotact-shield-x-security'); ?></h3>
                     <p class="shieldx-muted"><?php echo esc_html__('Unlimited keeps every restore point until an administrator explicitly cleans it up. Count and days modes are optional policies for sites that want automatic cleanup.', 'xerotact-shield-x-security'); ?></p>
+                    <p class="shieldx-muted"><?php echo esc_html__('Most restore points save only the changes since the one before, so they need the older points. With a count or days limit, SHIELD-X regularly starts a new full restore point and deletes the old group when none of its points must be kept. Until then, up to about twice the number or days you choose can stay on the disk. Linked database backup files are not deleted here. Clean them up in the database backup section.', 'xerotact-shield-x-security'); ?></p>
                     <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="shieldx-form-actions shieldx-restore-retention-form">
                         <input type="hidden" name="action" value="shieldx_save_restore_point_policy">
                         <?php wp_nonce_field('shieldx_save_restore_point_policy'); ?>
@@ -22561,6 +22731,7 @@ final class AdminPage
                 <h2 id="<?php echo esc_attr($titleId); ?>"><?php echo esc_html__('Restore files and database?', 'xerotact-shield-x-security'); ?></h2>
                 <p id="<?php echo esc_attr($descriptionId); ?>" class="shieldx-muted">
                     <?php echo esc_html__('SHIELD-X will enter maintenance mode, verify the backup, and overlay every captured file plus the complete database through the isolated Recovery controller.', 'xerotact-shield-x-security'); ?>
+                    <?php echo esc_html__('Visitors see a maintenance page until you finalize the restore or roll it back.', 'xerotact-shield-x-security'); ?>
                 </p>
                 <div class="shieldx-restore-delete-alert" role="alert">
                     <span class="shieldx-restore-delete-alert-icon"><?php echo wp_kses(Iconoir::svg('warning-triangle'), $this->allowedIconSvg()); ?></span>

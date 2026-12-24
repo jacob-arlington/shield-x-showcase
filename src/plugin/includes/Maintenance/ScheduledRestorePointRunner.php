@@ -22,6 +22,7 @@ final class ScheduledRestorePointRunner
     public const PROGRESS_CONTINUATION_ARG = 'progress';
     private const PROGRESS_CONTINUATION_DELAY = 60;
     private const HANDOFF_RETRIES = 3;
+    private const PAUSE_NOTICE = 'shieldx_restore_point_pause_notice';
     private const PROGRESS_BATCH_FILES = 500;
     private const PROGRESS_MAX_SECONDS = 8;
 
@@ -245,10 +246,12 @@ final class ScheduledRestorePointRunner
                 // administrator can resume the same immutable parts after
                 // capacity or connectivity is restored. Do not schedule a
                 // tight retry loop while the external condition is unchanged.
-                $this->safeRecordRun($result, false);
+                $notified = $this->notifyPause($result);
+                $this->safeRecordRun($result, $notified);
                 $this->safeLog('warning', 'restore_point.scheduled_paused', [
                     'restore_id' => (string) ($result['restore_id'] ?? ''),
                     'reason' => (string) ($result['paused_reason'] ?? $result['message'] ?? ''),
+                    'notified' => $notified,
                 ]);
 
                 return $result;
@@ -296,6 +299,34 @@ final class ScheduledRestorePointRunner
                 $this->safeReleaseOwnedLock();
             }
         }
+    }
+
+    /** Every schedule retries a paused point. Report each cause once a week, not at every retry. */
+    private function notifyPause(array $result): bool
+    {
+        // Another retry is already planned for a delayed upload handoff.
+        if (($result['reason'] ?? '') === 'restore_handoff_retry' || !function_exists('get_transient') || !function_exists('set_transient')) {
+            return false;
+        }
+        $cause = hash('sha256', (string) ($result['restore_id'] ?? '') . '|' . (string) ($result['paused_reason'] ?? ''));
+        try {
+            if (get_transient(self::PAUSE_NOTICE) === $cause) {
+                return false;
+            }
+            // Without a saved marker, every retry would send the same message again.
+            set_transient(self::PAUSE_NOTICE, $cause, 7 * 86400);
+            if (get_transient(self::PAUSE_NOTICE) !== $cause) {
+                return false;
+            }
+        } catch (\Throwable $error) {
+            return false;
+        }
+        $sent = $this->safeSendNotification($result);
+        if (!$sent && function_exists('delete_transient')) {
+            delete_transient(self::PAUSE_NOTICE);
+        }
+
+        return $sent;
     }
 
     /**
@@ -682,7 +713,8 @@ final class ScheduledRestorePointRunner
             return false;
         }
 
-        $failed = (string) ($result['status'] ?? '') === 'failed';
+        $paused = ($result['status'] ?? '') === 'paused';
+        $failed = $paused || ($result['status'] ?? '') === 'failed';
         $warningCount = (int) ($result['warning_count'] ?? 0);
         $critical = $failed;
         $stored = NotificationSettings::stored(ScheduledRestorePointSettings::OPTION_NAME);
@@ -709,7 +741,7 @@ final class ScheduledRestorePointRunner
             $recipients,
             $subject,
             EmailTemplate::render($subject, $this->mailContent($result), 'SHIELD-X scheduled restore point report'),
-            $failed ? 'restore_point.scheduled_failed' : 'restore_point.scheduled_completed'
+            $paused ? 'restore_point.scheduled_paused' : ($failed ? 'restore_point.scheduled_failed' : 'restore_point.scheduled_completed')
         );
     }
 
@@ -722,6 +754,11 @@ final class ScheduledRestorePointRunner
 
         if ((string) ($result['status'] ?? '') === 'failed') {
             return sprintf('[SHIELD-X] Scheduled restore point failed on %s', $siteName);
+        }
+
+        if ((string) ($result['status'] ?? '') === 'paused') {
+            /* translators: %s: site name. */
+            return sprintf(__('[SHIELD-X] Scheduled restore point paused on %s', 'xerotact-shield-x-security'), $siteName);
         }
 
         if ((int) ($result['warning_count'] ?? 0) > 0) {
@@ -746,6 +783,12 @@ final class ScheduledRestorePointRunner
         $message = $failed
             ? 'The scheduled restore point could not complete. Review the error before relying on this restore window.'
             : ($warningCount > 0 ? 'The restore point finished, but SHIELD-X recorded warnings that should be reviewed.' : 'The scheduled restore point completed successfully.');
+
+        if ($status === 'paused') {
+            $failed = true;
+            $title = __('Restore point paused', 'xerotact-shield-x-security');
+            $message = __('The scheduled restore point is not finished. SHIELD-X tries again at each scheduled run. Correct the cause below so new restore points can be completed.', 'xerotact-shield-x-security');
+        }
 
         $html = EmailTemplate::notice($title, $message, $failed ? 'critical' : ($warningCount > 0 ? 'warning' : 'success'));
         $details = [

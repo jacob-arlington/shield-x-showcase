@@ -17,7 +17,11 @@ final class MinimalWaf
     public const TRUNCATED_BODY_RULE = 'SHIELDX-WAF-BODY-TRUNCATED';
     public const MAX_BODY_BYTES = WafSettings::DEFAULT_MAX_BODY_INSPECTION_BYTES;
     private const MAX_HEADER_VALUE_BYTES = 2048;
+    // Allowed pattern checks for each text copy of the body. One value can need several decoded copies, so an
+    // ordinary form can need more than one share. The time limits below apply to every request.
     private const MAX_PATTERN_EVALUATIONS = 512;
+    private const MAX_BODY_COPY_SHARES = 4;
+    // Time for a body of up to 32 KB. A larger body, possible only after the owner raised the size limit, gets more.
     private const MAX_EVALUATION_TIME_MS = 35;
     private const MAX_EVALUATION_WALL_MS = 125;
     private const PCRE_LIMIT_MATCH = 50000;
@@ -28,6 +32,8 @@ final class MinimalWaf
     private const SQL_COLUMN = '[\w$.@\x60"\[\]\\\\\x80-\xff]{1,128}';
     // A table name, but not a word that shows the text is an ordinary sentence.
     private const SQL_TABLE = '(?!(?:is|was|are|were|has|had|have|been|be|and|or|it|its|them|all|my|the|your|our|this|that|now|then|to|not)\b)[\w$.@\x60"\[\]()\\\\\x80-\xff]{1,128}';
+    // The start of a number that is written as a text in a JSON object or list: {"id":"5 or 1=1"} and ["5 or 1=1"].
+    private const JSON_NUMBER_TEXT = '(?:[{,]\s*"[^"\\\\]{1,64}"\s*:|\[\s*(?:(?:"[^"\\\\]{0,64}"|[\w.-]{1,20})\s*,\s*){0,20}?)\s*"\d+';
     private const SQL_DELETE = 'delete\b' . self::SQL_GAP . '(?:(?:low_priority|quick|ignore|top' . self::SQL_GAP . '\([^()]{1,40}\))' . self::SQL_GAP . ')*+';
     // Event attributes of HTML, SVG, and older browsers. A field with one of these names is still inspected.
     private const EVENT_NAMES = '(?:(?:after|animation|before|cell|content|context|data|device|drag|error|focus|fullscreen|gamepad|gesture|key|layout|load|media|message|mouse|move|moz|ms|page(?:hide|reveal|show|swap)|play|pointer|property|row|scroll|seek|select|touch|transition|webkit)[a-z]*'
@@ -38,6 +44,18 @@ final class MinimalWaf
     // name itself, so known event names, values with a script call and very long values still count.
     private const EVENT_ATTRIBUTE = '~[?&][\w.-]*(?<!\w)on(?!' . self::EVENT_NAMES . '\s*=)[a-z]{3,40}\s*=(?=[^&\s]{0,256}+(?:[&\s]|\z))(?![^&\s]{0,256}(?:[\w$\]]\(|\x60))(*SKIP)(*FAIL)'
         . '|\bon(?!line\s*=\s*(?:true|false|0|1)\b)[a-z]{3,40}\s*=~i';
+    // The separator between two object keys in a path, form field name or JSON body.
+    private const PROTOTYPE_KEY = '["\'\]\\\\\s]{0,6}[.\[:][{\["\'\\\\\s]{0,6}';
+    // Placeholders for known harmless data, such as {{name}}, {{first name}} and {{order.total}}.
+    private const PLAIN_PLACEHOLDER = '(?:(?:user|customer|client|contact|author|recipient|subscriber|passenger|guest|order|invoice|product|item|event|booking|company|shop|store|site|blog|post|page|data|billing|shipping|your)[_. +-])?'
+        . '(?:(?:first|last|full|display)[_ +-]?)?(?:name|title|email|phone|address|city|country|date|time|amount|total|price|quantity|number|link|url)';
+    private const CHAINED_COMMAND = '(?:cat|wget|curl|bash|sh|zsh|php|python[23]?|perl|ruby|nc|netcat|nmap|chmod|chown|whoami|uname|id)\b';
+    // Labels of buttons and menus. No system has a program with one of these names.
+    private const PLAIN_LABEL = '(?:Settings|Save|Submit|Send|Cancel|Delete|Search|Publish|Update|Preview|Next|Back|Continue|Register|Download|Upload|Checkout|Cart|Menu|Home|Profile|Account|Dashboard|Plugins|Themes|Pages|Posts|Media|Appearance|Tools|General|Privacy|Contact|Orders|Products)';
+    // Every keyword of MySQL 8.4 and MariaDB 11.4 (information_schema.KEYWORDS), also the ones that can be a name, and words
+    // of older and newer versions. Any other word in a statement must be the name of a column, table or alias. Not here:
+    // no, new, old, one, some and work, which never stand before a number or between names in a query.
+    private const SQL_WORDS = 'absent|accessible|account|action|active|add|admin|after|against|aggregate|algorithm|all|alter|always|analyse|analyze|and|any|array|as|asc|ascii|asensitive|at|atomic|attribute|authentication|authors|auto|avg|backup|before|begin|bernoulli|between|bigint|binary|binlog|bit|blob|block|body|bool|boolean|both|btree|buckets|bulk|by|byte|cache|call|cascade|cascaded|case|cast|chain|change|changed|channel|char|character|charset|check|checkpoint|checksum|cipher|client|clob|clone|close|coalesce|code|collate|collation|column|columns|comment|commit|committed|compact|completion|component|compressed|compression|concurrent|condition|connection|consistent|constraint|contains|context|continue|contributors|conversion|convert|cpu|create|cross|cube|current|cursor|cycle|data|database|databases|datafile|date|datetime|day|deallocate|dec|decimal|declare|default|definer|definition|delayed|delete|desc|describe|description|deterministic|diagnostics|directory|disable|discard|disk|distinct|distinctrow|div|do|double|drop|dual|duality|dumpfile|duplicate|dynamic|each|else|elseif|elsif|empty|enable|enclosed|encryption|end|ends|enforced|engine|engines|enum|error|errors|escape|escaped|event|events|every|examined|except|exception|exchange|exclude|exec|execute|exists|exit|expansion|expire|explain|export|extended|external|factor|false|fast|faults|federated|fetch|fields|file|files|filter|finish|first|fixed|float|flush|following|follows|for|force|foreign|format|found|from|full|fulltext|function|general|generate|generated|geomcollection|geometry|geometrycollection|get|global|goto|grant|grants|group|grouping|groups|gtids|handler|hard|hash|having|header|help|high|histogram|history|host|hosts|hour|id|identified|if|ignore|ignored|immediate|import|in|inactive|increment|index|indexes|infile|initial|initiate|inner|inout|insensitive|insert|install|instance|int|integer|intersect|interval|into|invisible|invoker|io|ipc|is|isolation|isopen|issuer|iterate|join|json|key|keyring|keys|kill|lag|language|last|lastval|lateral|lead|leading|leave|leaves|left|less|level|library|like|limit|linear|lines|linestring|list|load|local|localtime|localtimestamp|lock|locked|locks|log|logfile|logs|long|longblob|longtext|loop|low|manual|master|match|materialized|maxvalue|medium|mediumblob|mediumint|mediumtext|member|memory|merge|microsecond|middleint|migrate|minus|minute|minvalue|mod|mode|modifies|modify|monitor|month|multilinestring|multipoint|multipolygon|mutex|mysql|name|names|national|natural|nchar|ndb|ndbcluster|nested|never|next|nextval|nocache|nocycle|nodegroup|nomaxvalue|nominvalue|none|not|notfound|nowait|ntile|null|nulls|number|numeric|nvarchar|of|off|offset|oj|on|online|only|open|optimize|option|optional|optionally|options|or|order|ordinality|organization|others|out|outer|outfile|over|overlaps|owner|package|page|parallel|parameters|parser|partial|partition|partitioning|partitions|password|path|period|persist|persistent|phase|plugin|plugins|point|polygon|port|portion|precedes|preceding|precision|prepare|preserve|prev|previous|primary|print|privileges|procedure|process|processlist|profile|profiles|proxy|purge|qualify|quarter|query|quick|raise|random|range|rank|raw|read|reads|real|rebuild|recover|recursive|redofile|redundant|reference|references|regexp|registration|relational|relay|relaylog|release|reload|remove|rename|reorganize|repair|repeat|repeatable|replace|replay|replica|replicas|replication|require|reset|resignal|resource|respect|restart|restore|restrict|resume|retain|return|returning|returns|reuse|reverse|revoke|right|rlike|role|rollback|rollup|rotate|routine|row|rowcount|rownum|rows|rowtype|rtree|savepoint|schedule|schema|schemas|second|secondary|security|select|sensitive|separator|sequence|serial|serializable|server|session|set|setval|share|show|shutdown|signal|signed|simple|skip|slave|slaves|slow|smallint|snapshot|socket|soft|soname|sounds|source|spatial|specific|sql|sqlexception|sqlstate|sqlwarning|srid|ssl|stacked|stage|start|starting|starts|statement|status|stop|storage|stored|straight|stream|strict|string|subject|subpartition|subpartitions|super|suspend|swaps|switches|sysdate|system|table|tables|tablesample|tablespace|temporary|temptable|terminated|text|than|then|threads|ties|time|timestamp|timestampadd|timestampdiff|tinyblob|tinyint|tinytext|tls|to|top|trailing|transaction|transactional|trigger|triggers|true|truncate|type|types|unbounded|uncommitted|undefined|undo|undofile|unicode|uninstall|union|unique|unknown|unlock|unregister|unsigned|until|update|upgrade|uri|url|usage|use|user|using|validate|validation|value|values|varbinary|varchar|varcharacter|variables|varying|vcpu|vector|versioning|via|view|virtual|visible|wait|waitfor|warnings|week|when|where|while|window|with|within|without|wrapper|write|xa|xid|xml|xor|year|zerofill|zone';
     private const SQL_TABLE_REFERENCE = self::SQL_TABLE . '(?:(?=[\s\xA0\xC2+/\\\\\#-])' . self::SQL_GAP . '(?:as\b' . self::SQL_GAP . ')?' . self::SQL_TABLE . ')?';
 
     /**
@@ -152,14 +170,19 @@ final class MinimalWaf
         $pcreErrorEncountered = false;
         $scoreThresholdAction = 'none';
         $jetpackBackupRequest = $this->isSignedJetpackBackupRequest($request);
-        $deadline = $startedAt + (self::MAX_EVALUATION_TIME_MS / 1000);
+        $bodyBytes = min($this->maxBodyBytes, is_scalar($request['body'] ?? null) ? strlen((string) $request['body']) : 0);
+        $timeLimitMs = self::MAX_EVALUATION_TIME_MS * max(1, (int) ceil($bodyBytes / self::MAX_BODY_BYTES));
+        $deadline = $startedAt + ($timeLimitMs / 1000);
         [$surfaces, $bodyRepresentations] = self::buildInspectionSurfaces($request, $this->maxBodyBytes, self::requiredInspectionSurfaces($this->rules));
+        $patternLimit = self::MAX_PATTERN_EVALUATIONS * max(1, min(self::MAX_BODY_COPY_SHARES, count($bodyRepresentations)));
+        $requestPaths = null;
         $editorTrusted = !empty($request['body']) && self::trustedEditorBody($request);
         $aggregateWithoutBody = null;
+        $copiesWithoutPlainText = [];
         $signedInEditor = ($request['signed_in_editor'] ?? false) === true;
 
         foreach ($this->rules as $rule) {
-            $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations, self::elapsedClock(), $cpuStartedAt);
+            $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations, self::elapsedClock(), $cpuStartedAt, $patternLimit, $timeLimitMs);
             if ($budgetExhaustedReason !== '') {
                 $budgetExhausted = true;
                 break;
@@ -169,7 +192,7 @@ final class MinimalWaf
                 continue;
             }
 
-            if (!self::ruleMatchesRequestEnvelope($rule, $request)) {
+            if (!self::ruleMatchesRequestEnvelope($rule, $request, $requestPaths)) {
                 continue;
             }
 
@@ -186,7 +209,7 @@ final class MinimalWaf
                     continue;
                 }
 
-                $omitBody = $editorTrusted && in_array($rule['category'] ?? '', ['SQLi', 'XSS'], true);
+                $omitBody = $editorTrusted && in_array($rule['category'] ?? '', ['SQLi', 'XSS', 'RCE', 'SSTI'], true);
                 if ($field === 'body') {
                     $values = $omitBody ? [] : $bodyRepresentations;
                 } elseif ($field === 'all' && $omitBody) {
@@ -208,8 +231,8 @@ final class MinimalWaf
                         // Authors and users are ordinary editor requests. Install and XML-RPC probes still count.
                         $value = (string) preg_replace('~/wp-json/wp/v2/users|[?&]author=\d+~i', '', $value);
                     }
-                    foreach ((array) ($rule['field_patterns'][$field] ?? $rule['patterns'] ?? []) as $pattern) {
-                        $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations, self::elapsedClock(), $cpuStartedAt);
+                    foreach ((array) ($rule['field_patterns'][$field] ?? $rule['patterns'] ?? []) as $patternName => $pattern) {
+                        $budgetExhaustedReason = self::evaluationBudgetReason($deadline, $patternEvaluations, self::elapsedClock(), $cpuStartedAt, $patternLimit, $timeLimitMs);
                         if ($budgetExhaustedReason !== '') {
                             $budgetExhausted = true;
                             break 4;
@@ -222,6 +245,18 @@ final class MinimalWaf
 
                         $patternEvaluations++;
                         $result = self::safePregMatch($pattern, $value);
+                        if ($result['matched'] && is_string($patternName) && in_array($field, ['query_string', 'body'], true)) {
+                            $kind = explode(' ', $patternName)[0];
+                            if (!isset($copiesWithoutPlainText[$kind . $field])) {
+                                $copiesWithoutPlainText[$kind . $field] = self::copiesWithoutPlainText($kind, $field, $request, $this->maxBodyBytes) ?? $values;
+                            }
+                            foreach ($copiesWithoutPlainText[$kind . $field] as $copy) {
+                                $result = self::safePregMatch($pattern, $copy);
+                                if ($result['matched'] || $result['error'] !== '') {
+                                    break;
+                                }
+                            }
+                        }
                         if ($result['error'] !== '') {
                             $pcreErrorEncountered = true;
                             if (count($pcreErrors) < 5) {
@@ -233,7 +268,7 @@ final class MinimalWaf
                             }
                         }
 
-                        if ($result['matched'] && $ruleId === 'SX-WAF-CRS-003A' && self::onlyPlainFieldNames($request, $field, $this->maxBodyBytes, $deadline, $cpuStartedAt)) {
+                        if ($result['matched'] && $ruleId === 'SX-WAF-CRS-003A' && self::onlyPlainFieldNames($request, $field, $this->maxBodyBytes, $deadline, $cpuStartedAt, $timeLimitMs)) {
                             continue 3;
                         }
 
@@ -408,9 +443,9 @@ final class MinimalWaf
             + ($usage['ru_utime.tv_usec'] + $usage['ru_stime.tv_usec']) / 1e6;
     }
 
-    private static function evaluationBudgetReason(float $deadline, int $patternEvaluations, float $currentTime, ?float $cpuStartedAt = null): string
+    private static function evaluationBudgetReason(float $deadline, int $patternEvaluations, float $currentTime, ?float $cpuStartedAt = null, int $patternLimit = self::MAX_PATTERN_EVALUATIONS, int $timeLimitMs = self::MAX_EVALUATION_TIME_MS): string
     {
-        if ($patternEvaluations >= self::MAX_PATTERN_EVALUATIONS) {
+        if ($patternEvaluations >= $patternLimit) {
             return 'pattern_limit';
         }
         if ($currentTime < $deadline) {
@@ -424,7 +459,7 @@ final class MinimalWaf
             return 'time_limit';
         }
         $cpuNow = self::processCpuSeconds();
-        if ($cpuNow === null || $cpuNow < $cpuStartedAt || $cpuNow - $cpuStartedAt >= self::MAX_EVALUATION_TIME_MS / 1000) {
+        if ($cpuNow === null || $cpuNow < $cpuStartedAt || $cpuNow - $cpuStartedAt >= $timeLimitMs / 1000) {
             return 'time_limit';
         }
 
@@ -437,17 +472,21 @@ final class MinimalWaf
      *
      * @param array<string,mixed> $rule
      * @param array<string,mixed> $request
+     * @param array<int,string>|null $paths Clean paths of this request, filled on first use.
      */
-    private static function ruleMatchesRequestEnvelope(array $rule, array $request): bool
+    private static function ruleMatchesRequestEnvelope(array $rule, array $request, ?array &$paths = null): bool
     {
         if (in_array(($rule['id'] ?? ''), ['SX-WAF-WP-007', 'SX-WAF-WP-008'], true)) {
-            $path = $request['path'] ?? explode('?', (string) ($request['uri'] ?? ''), 2)[0];
-            return strtoupper((string) ($request['method'] ?? '')) === 'POST'
-                && $path === RequestPath::adminEndpointPath('admin-ajax.php');
+            if (strtoupper((string) ($request['method'] ?? '')) !== 'POST') {
+                return false;
+            }
+            $paths = $paths ?? self::requestPaths($request);
+
+            return array_intersect([RequestPath::adminEndpointPath('admin-ajax.php'), '/wp-admin/admin-ajax.php'], $paths) !== [];
         }
 
         $methods = isset($rule['methods']) && is_array($rule['methods']) ? array_map('strtoupper', array_map('strval', $rule['methods'])) : [];
-        if ($methods !== [] && !in_array(strtoupper((string) ($request['method'] ?? '')), $methods, true)) {
+        if ($methods !== [] && array_intersect(self::requestMethods($request), $methods) === []) {
             return false;
         }
 
@@ -456,15 +495,82 @@ final class MinimalWaf
             return true;
         }
 
-        $path = (string) ($request['path'] ?? '');
+        $paths = $paths ?? self::requestPaths($request);
         foreach ($prefixes as $prefix) {
-            $prefix = (string) $prefix;
-            if ($prefix !== '' && strncmp($path, $prefix, strlen($prefix)) === 0) {
-                return true;
+            $prefix = strtolower((string) $prefix);
+            foreach ($paths as $path) {
+                if ($prefix !== '' && strncmp($path, $prefix, strlen($prefix)) === 0) {
+                    return true;
+                }
             }
         }
 
         return false;
+    }
+
+    /**
+     * The methods that WordPress can use for this request. The REST API lets "_method" in the address or a header
+     * replace the real method, and answers HEAD like GET.
+     *
+     * @param array<string,mixed> $request
+     * @return array<int,string>
+     */
+    private static function requestMethods(array $request): array
+    {
+        $headers = isset($request['headers']) && is_array($request['headers']) ? array_change_key_case($request['headers']) : [];
+        $query = (string) ($request['query_string'] ?? '');
+        $fields = [];
+        @parse_str($query !== '' ? $query : (string) (explode('?', (string) ($request['uri'] ?? ''), 2)[1] ?? ''), $fields); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Too many fields only cause a warning; the parsed fields are still used.
+        $methods = [];
+        foreach ([$request['method'] ?? '', $fields['_method'] ?? '', $headers['x-http-method-override'] ?? ''] as $method) {
+            $method = is_string($method) ? strtoupper(trim($method)) : '';
+            $methods[] = $method;
+            if ($method === 'HEAD') {
+                $methods[] = 'GET';
+            }
+        }
+
+        return $methods;
+    }
+
+    /**
+     * Every path that WordPress can use for this request, in one clean lower-case form. WordPress also accepts a REST
+     * route in the "rest_route" field of the address or of a posted form, on any front page.
+     *
+     * @param array<string,mixed> $request
+     * @return array<int,string>
+     */
+    private static function requestPaths(array $request): array
+    {
+        $path = (string) ($request['path'] ?? '');
+        $uri = (string) ($request['uri'] ?? '');
+        $paths = [strtolower($path)];
+        // A parsed path loses the first part of an address such as //wp-admin/admin-ajax.php, so read the address itself.
+        $paths = array_merge($paths, RequestPath::cleanPaths($uri !== '' ? $uri : $path));
+
+        $query = (string) ($request['query_string'] ?? '');
+        $fields = [$query !== '' ? $query : (string) (explode('?', $uri, 2)[1] ?? '')];
+        $routes = [$request['posted_rest_route'] ?? null];
+        if (stripos((string) ($request['content_type'] ?? ''), 'application/x-www-form-urlencoded') !== false) {
+            $fields[] = (string) ($request['body'] ?? '');
+        }
+        foreach ($fields as $text) {
+            // The name can be encoded or written as "rest.route". Most requests do not contain it at all.
+            if (preg_match('~rest|%~i', $text) === 1) {
+                $parsed = [];
+                @parse_str($text, $parsed); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Too many fields only cause a warning; the parsed fields are still used.
+                $routes[] = $parsed['rest_route'] ?? null;
+            }
+        }
+        foreach ($routes as $route) {
+            if (is_string($route) && $route !== '') {
+                // WordPress uses the route as it is, so ".." can also be an ordinary value in it.
+                $paths[] = '/wp-json/' . ltrim(strtolower($route), '/');
+                $paths[] = '/wp-json' . RequestPath::clean('/' . $route);
+            }
+        }
+
+        return array_values(array_unique($paths));
     }
 
     /**
@@ -474,7 +580,7 @@ final class MinimalWaf
      *
      * @param array<string,mixed> $request
      */
-    private static function onlyPlainFieldNames(array $request, string $field, int $limit, float $deadline, ?float $cpuStartedAt): bool
+    private static function onlyPlainFieldNames(array $request, string $field, int $limit, float $deadline, ?float $cpuStartedAt, int $timeLimitMs): bool
     {
         if ($field === 'query_string') {
             $request['query_string'] = '&' . (string) ($request['query_string'] ?? '');
@@ -499,7 +605,7 @@ final class MinimalWaf
 
         [$surfaces, $bodies] = self::buildInspectionSurfaces($request, 2 * $limit + 2, [$field]);
         foreach ($field === 'body' ? $bodies : [$surfaces[$field] ?? ''] as $value) {
-            if (self::evaluationBudgetReason($deadline, 0, self::elapsedClock(), $cpuStartedAt) !== '') {
+            if (self::evaluationBudgetReason($deadline, 0, self::elapsedClock(), $cpuStartedAt, self::MAX_PATTERN_EVALUATIONS, $timeLimitMs) !== '') {
                 return false;
             }
             $result = self::safePregMatch(self::patternWithPcreLimits(self::EVENT_ATTRIBUTE), $value);
@@ -509,6 +615,99 @@ final class MinimalWaf
         }
 
         return true;
+    }
+
+    /**
+     * All decoded copies of a field, without the values that isPlainText() proves harmless for this kind of pattern. The
+     * proof needs the complete value that WordPress receives, so without known field borders the result is null.
+     *
+     * @param array<string,mixed> $request
+     * @return array<int,string>|null
+     */
+    private static function copiesWithoutPlainText(string $kind, string $field, array $request, int $limit): ?array
+    {
+        $text = (string) ($request[$field] ?? '');
+        $type = (string) ($request['content_type'] ?? '');
+        if ($field === 'body' && !empty($request['posted_fields']) && is_array($request['posted_fields'])) {
+            $fields = $request['posted_fields'];
+            array_walk_recursive($fields, static function (&$value) use ($kind, $limit): void {
+                if (is_string($value) && self::isPlainText($kind, self::inspectionText(self::truncate($value, 2 * $limit)), $limit)) {
+                    $value = '';
+                }
+            });
+            $text = (string) ($request['upload_text'] ?? '') . "\n";
+            self::appendParsedFields($text, $fields, strlen($text) + $limit);
+        } elseif ($field === 'query_string' || (stripos($type, 'application/x-www-form-urlencoded') !== false && ($request['body_sources'] ?? ['raw_body']) === ['raw_body'])) {
+            $text = preg_replace_callback('~=([^&]++)~', static function (array $matches) use ($kind, $limit): string {
+                return self::isPlainText($kind, urldecode($matches[1]), $limit) ? '=' : $matches[0];
+            }, $text);
+        } elseif (stripos($type, 'json') !== false && Json::decodeArrayRaw($text, 0) !== null) {
+            // In valid JSON, every quote outside a text starts one.
+            $text = preg_replace_callback('~"(?:[^"\\\\]++|\\\\.)*+"~s', static function (array $matches) use ($kind, $limit): string {
+                return self::isPlainText($kind, (string) (Json::decodeArrayRaw('[' . $matches[0] . ']', 0)[0] ?? $matches[0]), $limit) ? '""' : $matches[0];
+            }, $text);
+        } else {
+            return null;
+        }
+        if (!is_string($text)) {
+            return null;
+        }
+
+        // The address is inspected as one text with all copies.
+        return $field === 'query_string' ? [self::expandedContent($text, $limit)] : self::contentRepresentations($text, 2 * $limit);
+    }
+
+    /** Some patterns also match ordinary text. True when one simple fact proves that the whole value is not such an attack. */
+    private static function isPlainText(string $kind, string $value, int $limit): bool
+    {
+        foreach (self::contentRepresentations($value, $limit) as $copy) {
+            if ($kind === 'sql') {
+                // "We need rooms" or "Room 5": SQL refuses a statement with three names, or a name and a number, in a row.
+                // Without quotes, brackets, comments and SQL words, nothing in the value can change what these words are.
+                // Some SQL words contain an underscore, such as "straight_join", so an underscore also ends the proof.
+                // A sign directly after the number is also part of a name: MySQL accepts 5$ as an alias.
+                // Digits of other scripts, which \d would accept, are letters for MySQL.
+                $isPlainSql = static function (string $copy): bool {
+                    return preg_match('~\A\s*(?!' . self::sqlWords() . '\b)\p{L}++[ \t\r\n]++(?:[0-9]++(?=[ \t\r\n.,:;!?]|\z)|(?!' . self::sqlWords() . '\b)\p{L}++(?:[ \t\r\n]++\w|[.!?]))~iu', $copy) === 1
+                        && preg_match('~["\'`()\[\]{}\\\\@_]|/\*|\*/|%[0-9a-f]{2}|&[\#\w]|\b(?!(?:and|or)\b)' . self::sqlWords() . '\b~iu', $copy) === 0;
+                };
+                // On an old latin1 connection, MySQL reads the last byte of letters such as "à" as a space. Both readings must be plain.
+                $latin1 = (string) preg_replace('~[\xC3-\xF4][\x80-\xBF]*\xA0~', 'x ', $copy);
+                $isPlain = $isPlainSql($copy) && ($latin1 === $copy || $isPlainSql($latin1));
+            } elseif ($kind === 'chain') {
+                // Only words, numbers, "name=5" and single separators, and no part starts with a listed command. "cat" without a file name repeats
+                // its input, "; id=7" sets a variable, and "id like a refund" asks for users with these names.
+                $isPlain = preg_match('~\A(?:[\p{L}\p{M}\d \t\r\n.,:;!?-]|=(?=[0-9]++ *(?:;|\z))|\|(?!\s*\|))*+\z~u', $copy) === 1
+                    && preg_match('~(?:\A|(?!;\s*id=[0-9]++\s*(?:;|\z))[;|\r\n])\s*(?!cat\s*(?:[;|]|\z)|id[ ](?:like|love|need|want|prefer)[ ](?:an?|the|to|some|my|your)[ ][\p{L}\d .,!?]++(?:[;|\r\n]|\z))' . self::CHAINED_COMMAND . '~iu', $copy) === 0;
+            } else {
+                // "the `Save` button": SQL refuses three names in a row, and a shell finds no program with the name of the label.
+                $isPlain = strpos((string) preg_replace('~(?<!\w)(?!(?i:' . self::sqlWords() . ')\b)\p{L}++[ ]`' . self::PLAIN_LABEL . '`(?=[ ](?:page|(?!(?i:' . self::sqlWords() . ')\b)\p{L}++)(?!\w))~u', '', $copy), '`') === false
+                    && preg_match('~~u', $copy) === 1;
+            }
+            if (!$isPlain) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** The SQL words as one pattern. Grouped by first letter, a long text is checked several times faster. */
+    private static function sqlWords(): string
+    {
+        static $pattern = '';
+        if ($pattern === '') {
+            $groups = [];
+            foreach (explode('|', self::SQL_WORDS) as $word) {
+                $groups[$word[0]][] = substr($word, 1);
+            }
+            foreach ($groups as $letter => $ends) {
+                $groups[$letter] = $letter . '(?:' . implode('|', $ends) . ')';
+            }
+            $pattern = '(?:' . implode('|', $groups) . ')';
+        }
+
+        return $pattern;
     }
 
     /**
@@ -588,16 +787,16 @@ final class MinimalWaf
     }
 
     /**
-     * @param array<int,mixed> $patterns
-     * @return array<int,string>
+     * @param array<int|string,mixed> $patterns
+     * @return array<int|string,string>
      */
     private static function preparePatterns(array $patterns): array
     {
         $prepared = [];
-        foreach ($patterns as $pattern) {
+        foreach ($patterns as $name => $pattern) {
             $pattern = (string) $pattern;
             if ($pattern !== '') {
-                $prepared[] = self::patternWithPcreLimits($pattern);
+                $prepared[$name] = self::patternWithPcreLimits($pattern);
             }
         }
 
@@ -724,6 +923,15 @@ final class MinimalWaf
             'body_is_inspection_text' => !empty($body['sources']),
             'content_type' => $contentType,
         ];
+        $route = self::postedFieldsFromGlobals()['rest_route'] ?? null;
+        if (is_string($route)) {
+            $request['posted_rest_route'] = self::inspectionText($route);
+        }
+        if (in_array('parsed_form', $request['body_sources'], true)) {
+            $request['posted_fields'] = self::postedFieldsFromGlobals();
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Upload names become bounded inspection text only.
+            $request['upload_text'] = in_array('upload_metadata', $request['body_sources'], true) ? self::filesMetadataToString($_FILES, $settings->maxBodyInspectionBytes()) : '';
+        }
 
         $posted = in_array('parsed_form', $request['body_sources'], true) && preg_match('~\bon[a-z]{3,24}\s*=~i', $request['body']) === 1
             ? self::postedFieldsFromGlobals()
@@ -1082,10 +1290,10 @@ final class MinimalWaf
                 'critical',
                 ['query_string', 'body', 'headers', 'path'],
                 [
-                    '~\bunion(?:[\s(/]+all)?[\s(/]+select\b~i',
+                    '~\bunion(?:[\s(/]+(?:all|distinct(?:row)?))?[\s(/]+select\b~i',
                     '~(?:^|[=(\'";])\s*select\s+(?:distinct\s+)?(?:\*|[\w.$\x60"\[\]]+)(?:\s*,\s*[\w.$\x60"\[\]]+)*\s+from\b~i',
                     // Require statement shape. Sentences such as "delete a photo from my album" are ordinary text.
-                    '~\binsert\b' . self::SQL_GAP . '(?:(?:low_priority|delayed|high_priority|ignore|overwrite|or' . self::SQL_GAP . '\w+)\b' . self::SQL_GAP . '){0,8}+into\b' . self::SQL_GAP . self::SQL_TABLE . self::SQL_GAP . '(?:\((?:[^()]++|\([^()]*+\))*+\)' . self::SQL_GAP . ')?\(*(?:values?\b|partition\s*\(|with\s+\w+\s+as\s*\(|exec(?:ute)?\b|output\s+(?:inserted|deleted)\.|select\b|table\b|default\b|set\b' . self::SQL_GAP . self::SQL_COLUMN . self::SQL_GAP . '=)~i',
+                    '~\binsert\b' . self::SQL_GAP . '(?:(?:low_priority|delayed|high_priority|ignore|overwrite|or' . self::SQL_GAP . '\w+)\b' . self::SQL_GAP . '){0,8}+into\b' . self::SQL_GAP . self::SQL_TABLE . self::SQL_GAP . '(?:\((?:[^()]++|\([^()]*+\))*+\)' . self::SQL_GAP . ')?\(*(?:values?\b|partition\s*\(|with\s+\w+\s+as\s*\(|(?:exec|execute)\b|output\s+(?:inserted|deleted)\.|select\b|table\b|default\b|set\b' . self::SQL_GAP . self::SQL_COLUMN . self::SQL_GAP . '=)~i',
                     '~\bupdate\b' . self::SQL_GAP . '(?:(?:low_priority|ignore|only|or' . self::SQL_GAP . '\w+)\b' . self::SQL_GAP . '){0,8}+' . self::SQL_TABLE_REFERENCE . '(?:' . self::SQL_GAP . ',' . self::SQL_GAP . self::SQL_TABLE_REFERENCE . '){0,4}' . self::SQL_GAP . '\bset\b' . self::SQL_GAP . '\(?' . self::SQL_COLUMN . self::SQL_GAP . '\)?\s*:?=~i',
                     '~\bupdate\b.{1,160}\bjoin\b.{1,160}\bset\b' . self::SQL_GAP . '\(?' . self::SQL_COLUMN . self::SQL_GAP . '\)?\s*:?=~is',
                     '~\bdelete\b(?:' . self::SQL_COMMENT . '|(?!\bfrom\b)[^;]){0,160}+\bfrom\b' . self::SQL_GAP . self::SQL_TABLE_REFERENCE . self::SQL_GAP . '(?:\b(?:where\b[^;&]{0,160}?(?:[=<>]|\b(?:like|regexp|rlike|between)\b' . self::SQL_GAP . '(?:binary\b' . self::SQL_GAP . ')?(?:[\'"(\d@]|\w+\(|\w*_\w)|\bexists' . self::SQL_GAP . '\(|\bin' . self::SQL_GAP . '\(|\bis\s+(?:not\s+)?null\b)|where\b[\s(\'"]*\d|limit\s+\d|order\s+by\b|using\s+[\w\x60"]+\s+(?:where|join|inner|left)\b|(?:inner|left|right|cross)\s+join\b))~i',
@@ -1097,14 +1305,15 @@ final class MinimalWaf
                         . '|([\w$]++)(?:\.\*)?' . self::SQL_GAP . 'from\b' . self::SQL_GAP . '(?:' . self::SQL_TABLE . self::SQL_GAP . '(?:as\b' . self::SQL_GAP . ')?)?\1\b)~i',
                     // After a value the table may be followed by anything.
                     '~(?:[\'"\x60)\d]|=[^&\s;]{0,100})\s*;' . self::SQL_GAP . self::SQL_DELETE . '(?:[\w$]++(?:\.\*)?' . self::SQL_GAP . 'from\b' . self::SQL_GAP . '(?:\\\\?[\x60"\[]|[\w$]*_)|from\b)~i',
-                    '~(?:[\'"\x60)]|(?:^|[?&,\s])(?:[a-z_][\w.\[\]-]*=)?\d+)\s+(?:or|and)\s+[0-9a-z_\'"]+\s*=\s*[0-9a-z_\'"]+~i',
+                    // The patterns with a name also match some ordinary text. The first word selects the check in isPlainText().
+                    'sql comparison' => '~(?:[\'"\x60)]|(?:^|[?&,\s])(?:[a-z_][\w.\[\]-]*=)?\d+|' . self::JSON_NUMBER_TEXT . ')\s+(?:or|and)\s+[0-9a-z_\'"]+\s*=\s*[0-9a-z_\'"]+~i',
                     '~\b(?:or|and)\s+[\'"][^\'"\r\n]+[\'"]\s*=\s*[\'"]~i',
                     '~\border\s+by\s*\(?\s*case\s+when\b~i',
                     '~(?:^|[?&\s,{"\'])order_?by\s*["\']?\s*[=:]\s*["\']?\s*\(*\s*case\s+when\b~i',
                     '~/\*!\d{0,6}\s*(?:union|select|insert|update|delete|drop)\b~i',
                     // Require SQL context for trailing comments. Markdown headings and rules are ordinary text.
-                    '~\b(?:union|select|insert|update|delete|drop|or|and)\b\s*(?:/\*|--(?!-)|\#)~i',
-                    '~(?:[\'"\x60)]|\b\d+)\s+(?:or|and|union|select)\b[^\r\n]{0,240}(?:--|/\*|\*/|\#)~i',
+                    'sql comment' => '~\b(?:union|select|insert|update|delete|drop|or|and)\b\s*(?:/\*|--(?!-)|\#)~i',
+                    'sql later comment' => '~(?:[\'"\x60)]|\b\d+)\s+(?:or|and|union|select)\b[^\r\n]{0,240}(?:--|/\*|\*/|\#)~i',
                     '~\b(?:sleep|benchmark)\s*\(|\bwaitfor\s+delay\b~i',
                     '~\b(?:information_schema|sysobjects|systables)\b~i',
                 ],
@@ -1141,7 +1350,7 @@ final class MinimalWaf
                     '~<\s*script(?:\s+[^>\s][^>]*+>|/[^>]*+>|\s*>[^<]*+(?:<(?!\s*/\s*script\b)[^<]*+)*+<\s*/\s*script\b)~i',
                     '~\bjavascript\s*:~i',
                     '~<\s*(?:iframe|object|embed|svg|img)\b[^>]*(?:onload|onerror|srcdoc|javascript:)~is',
-                    '~(?:<[^>]+|\b(?:href|src|data|style)\s*=|["\'`;])\s*(?:alert|confirm|prompt|eval|settimeout|setinterval)\s*\(~i',
+                    '~(?:<[^>]+|\b(?:href|src|data|style)\s*=|["\'`;])\s*(?:alert|confirm|prompt|eval|settimeout|setinterval)(?:\s*\(|\x60)~i',
                     '~data\s*:\s*text/html~i',
                 ],
                 45,
@@ -1173,8 +1382,9 @@ final class MinimalWaf
                 'critical',
                 ['query_string', 'body'],
                 [
-                    '~(?:;|\||&&|\|\|)\s*(?:cat|wget|curl|bash|sh|zsh|php|python[23]?|perl|ruby|nc|netcat|nmap|chmod|chown|whoami|uname|id)\b~i',
-                    '~`[^`]+`~',
+                    // The patterns with a name also match some ordinary text. The first word selects the check in isPlainText().
+                    'chain' => '~(?:;|\||&&|\|\|)\s*' . self::CHAINED_COMMAND . '~i',
+                    'backticks' => '~`[^`]+`~',
                     '~\$\([^)]+\)~',
                     '~\b(?:cmd|exec|system|passthru|shell_exec)\s*=~i',
                     '~(?:^|[?&\s,{"\'])(?:fn|func(?:tion)?|callback|callable)\s*["\']?\s*[=:]\s*["\']?(?:system|exec|passthru|shell_exec|popen|proc_open)(?=$|[&\s,"\'}\]])~i',
@@ -1246,7 +1456,10 @@ final class MinimalWaf
                 'medium',
                 ['query_string', 'body'],
                 [
-                    '~(?:\{\{.*?\}\}|\{%.*?%\})~s',
+                    // {{name}} and {{first name}} are ordinary placeholders. Every other expression counts. When one "{{" has no
+                    // "}}" after it, no later one has, so the search stops.
+                    '~\{\{(?!\{?\s*' . self::PLAIN_PLACEHOLDER . '\s*\}\})(?:[^}]++|\}(?!\}))*+(?:\}\}|(*COMMIT)(*FAIL))~i',
+                    '~\{%.*?%\}~s',
                     // Plain dotted placeholders are common in editor copy. Still check executable expressions.
                     '~\$\{(?![a-z_]\w{0,63}(?:\.[a-z_]\w{0,63}){1,8}\})[^}]++\}~i',
                 ],
@@ -1262,7 +1475,10 @@ final class MinimalWaf
                 'medium',
                 ['query_string', 'body'],
                 [
-                    '~(?:__proto__|constructor\.prototype|object\.prototype)~i',
+                    // Between two words of a sentence these names are ordinary text.
+                    '~(?:(?<=[a-z]{2}[ +])|(?<=[a-z]{2}%20))(?:__proto__|(?:constructor|object)\.prototype)(?=[.,!?]?(?:(?:[ +]|%20)[a-z]|\z|[\r\n&]|\\\\[nr]|"[}\],]))(*SKIP)(*FAIL)|__proto__|(?:constructor|object)\.prototype~i',
+                    // The same names as nested form fields or JSON objects.
+                    '~(?!\w+\.prototype)(?:constructor|object)(?=[^\w]{0,13}[{\["\'])' . self::PROTOTYPE_KEY . 'prototype(?:' . self::PROTOTYPE_KEY . '[\w$-]{1,64}){0,8}["\'\]\\\\\s]{0,6}[=:]~i',
                 ],
                 30,
                 'CWE-1321',
@@ -1734,7 +1950,7 @@ final class MinimalWaf
             self::rehydratePostedFields(self::parseUrlEncodedBody($body), $method);
         }
 
-        return self::bodyInfo(self::truncate($body, $limit), strlen($body) > $limit, ['raw_body']);
+        return self::bodyInfo(self::truncate($body, $limit), strlen($body) > $limit, ['raw_body'], $limit);
     }
 
     /**
@@ -1891,8 +2107,9 @@ final class MinimalWaf
         }
 
         if (strpos($current, '\\') !== false) {
-            $unicodeDecoded = self::decodeJsonUnicodeEscapes($current);
-            self::appendUnique($values, $seen, self::truncate($unicodeDecoded, $limit));
+            // Also look at the text with line breaks as they are. An attack can depend on the end of a comment line.
+            self::appendUnique($values, $seen, self::truncate(self::decodeJsonEscapes($current, false), $limit));
+            self::appendUnique($values, $seen, self::truncate(self::decodeJsonEscapes($current, true), $limit));
         }
 
         // Keep Base64 expansion token-scoped: encoded payloads need not contain
@@ -2122,18 +2339,42 @@ final class MinimalWaf
         return function_exists('wp_unslash') ? (string) wp_unslash($value) : $value;
     }
 
-    private static function decodeJsonUnicodeEscapes(string $content): string
+    /** Decodes \u codes, and with $all also the short escapes. */
+    private static function decodeJsonEscapes(string $content, bool $all): string
     {
-        $decoded = preg_replace_callback('/\\\\u([0-9a-fA-F]{4})/', static function (array $matches): string {
+        $short = ['t' => "\t", 'f' => "\f", 'b' => '', '/' => '/'];
+        $decoded = preg_replace_callback($all ? '~\\\\(?:u([0-9a-fA-F]{4})|([tfb/]))~' : '~\\\\u([0-9a-fA-F]{4})~', static function (array $matches) use ($short): string {
+            if (isset($matches[2])) {
+                return $short[$matches[2]];
+            }
             $codepoint = hexdec((string) $matches[1]);
-            if ($codepoint < 32 && !in_array($codepoint, [9, 10, 13], true)) {
+            // MySQL reads the control characters 9 to 13 as spaces.
+            if ($codepoint < 32 && ($codepoint < 9 || $codepoint > 13)) {
                 return '';
+            }
+            if ($codepoint < 32) {
+                return chr((int) $codepoint);
             }
 
             return html_entity_decode('&#x' . (string) $matches[1] . ';', ENT_NOQUOTES, 'UTF-8');
         }, $content);
+        if (!is_string($decoded) || !$all) {
+            return is_string($decoded) ? $decoded : $content;
+        }
 
-        return is_string($decoded) ? $decoded : $content;
+        // A line break counts as a space only next to an SQL word. Elsewhere it stays as it is, because other patterns
+        // would take the lines of an ordinary text for a header, a command or an SQL comment. Before "--", as above the
+        // name in a mail, a real line break follows, because a search for a comment ends there.
+        static $sqlWords = [];
+        // A line that starts with "ID" or "system" is ordinary, and both are also commands.
+        $sqlWords = $sqlWords ?: array_diff_key(array_flip(explode('|', self::SQL_WORDS)), ['id' => 0, 'system' => 0, 'exec' => 0]);
+        $joined = preg_replace_callback('~(?:\G|(?<!\w))(\w*+)(\s*+)((?:\\\\[nr]\s*+)++)(?=(--|\#)|(\w*+))~', static function (array $matches) use ($sqlWords): string {
+            $isSql = isset($sqlWords[strtolower($matches[5] ?? '')]) || (($matches[4] ?? '') === '' && isset($sqlWords[strtolower($matches[1])]));
+
+            return $isSql ? $matches[1] . ' ' : $matches[0] . (($matches[4] ?? '') === '' ? '' : "\n");
+        }, $decoded);
+
+        return is_string($joined) ? $joined : $decoded;
     }
 
     /**

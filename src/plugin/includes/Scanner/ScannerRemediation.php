@@ -128,14 +128,15 @@ final class ScannerRemediation
             return false;
         }
 
-        $path = strtolower($path);
-        if (in_array($path, self::PROTECTED_QUARANTINE_PATHS, true) || in_array($path, self::PROTECTED_QUARANTINE_DROP_INS, true)) {
-            return true;
-        }
-
-        foreach (self::PROTECTED_QUARANTINE_PREFIXES as $prefix) {
-            if (strpos($path, $prefix) === 0) {
+        // WordPress in its own folder needs the same protection as WordPress in the site root.
+        foreach (array_unique([strtolower($path), strtolower(WordPressPaths::corePath($path))]) as $name) {
+            if (in_array($name, self::PROTECTED_QUARANTINE_PATHS, true) || in_array($name, self::PROTECTED_QUARANTINE_DROP_INS, true)) {
                 return true;
+            }
+            foreach (self::PROTECTED_QUARANTINE_PREFIXES as $prefix) {
+                if (strpos($name, $prefix) === 0) {
+                    return true;
+                }
             }
         }
 
@@ -155,7 +156,7 @@ final class ScannerRemediation
             return true;
         }
 
-        return in_array(strtolower($path), [
+        return in_array(strtolower(WordPressPaths::corePath($path) ?: $path), [
             '.env',
             'wp-config-docker.php',
             'wp-config-sample.php',
@@ -191,7 +192,15 @@ final class ScannerRemediation
             return $this->result(false, $this->text('Scanner issue was not found.'));
         }
 
-        $path = $this->normalizeRelativePath((string) ($issue['affected_path'] ?? ''));
+        $stored = (string) ($issue['affected_path'] ?? '');
+        $path = ($issue['status'] ?? '') === 'active' ? $this->currentPath($stored) : $this->normalizeRelativePath($stored);
+        if ($path !== $this->normalizeRelativePath($stored)) {
+            $threatId = ScanRuleEngine::threatId((string) ($issue['rule_id'] ?? ''), $path);
+            $issue = $this->repository->issueByThreatId($threatId);
+            if (!$issue) {
+                return $this->result(false, $this->text('Scanner issue was not found.'));
+            }
+        }
         if (self::isProtectedQuarantinePath($path)) {
             return $this->result(false, $this->text('This critical WordPress file is protected from quarantine. Use review, compare, or manual repair instead.'), $path);
         }
@@ -588,7 +597,7 @@ final class ScannerRemediation
             return $this->result(false, $guardError, $path);
         }
 
-        $path = $this->normalizeRelativePath($path);
+        $path = $this->currentPath($path);
         $source = $this->existingFilePath($path);
         if ($path === '' || $source === '') {
             return $this->result(false, $this->text('The selected file could not be found or trusted.'), $path);
@@ -630,6 +639,7 @@ final class ScannerRemediation
             return $this->result(false, $guardError, $path);
         }
 
+        $path = $this->currentPath($path) ?: $path;
         if ($this->wordpressTrust && RestorePointSettings::fromWordPress()->enabled()) {
             return $this->protectedMissingAcknowledgement($path, $userId);
         }
@@ -660,7 +670,16 @@ final class ScannerRemediation
             ]);
         }
 
-        $paths = array_values(array_unique(array_map('strval', $paths)));
+        $names = [];
+        foreach (array_map('strval', $paths) as $path) {
+            $name = $this->currentPath($path);
+            $names[] = $name = $name === $this->normalizeRelativePath($path) ? $path : $name;
+            if ($name !== $path && !isset($reviewedHashes[$name], $reviewedStates[$name])) {
+                $reviewedHashes += array_intersect_key([$name => $reviewedHashes[$path] ?? ''], isset($reviewedHashes[$path]) ? [$name => true] : []);
+                $reviewedStates += isset($reviewedStates[$path]) ? [$name => $reviewedStates[$path]] : [];
+            }
+        }
+        $paths = array_values(array_unique($names));
         $confirmedPaths = [];
         $missingPaths = [];
         $failedPaths = [];
@@ -860,7 +879,7 @@ final class ScannerRemediation
             ];
         }
 
-        $path = $this->normalizeRelativePath($path);
+        $path = $this->currentPath($path);
         if (!$this->isConfigCleanupPath($path)) {
             return [
                 'ok' => false,
@@ -919,7 +938,7 @@ final class ScannerRemediation
             return $this->result(false, $this->text('Configuration cleanup requires a targeted file and scanner-metadata workflow that is not yet available.'), $path);
         }
 
-        $path = $this->normalizeRelativePath($path);
+        $path = $this->currentPath($path);
         if (!$this->isConfigCleanupPath($path)) {
             return $this->result(false, $this->text('Guided cleanup is available for the active wp-config.php file only.'), $path);
         }
@@ -1023,7 +1042,7 @@ final class ScannerRemediation
             return $this->result(false, $this->text('Reviewed file edits require the targeted file workflow, which is not yet available on this server.'), $path);
         }
 
-        $path = $this->normalizeRelativePath($path);
+        $path = $this->currentPath($path);
         $source = $this->existingFilePath($path);
         if ($path === '' || $source === '') {
             return $this->result(false, $this->text('The selected file could not be found for editing.'), $path);
@@ -1093,7 +1112,50 @@ final class ScannerRemediation
             ];
         }
 
-        return $this->recheckFileAfterGuard($path, $persist);
+        $path = $persist ? $this->currentPath($path) : $this->normalizeRelativePath($path);
+        $other = $persist && $path !== '' && $this->usesSiteRoot() && $this->repository->activeIssueCountForPath($path) > 0 ? ScanFile::otherPath($path) : '';
+        if ($other === '') {
+            return $this->recheckFileAfterGuard($path, $persist);
+        }
+
+        // Older scans could use this name for a file below the WordPress folder. Close the finding only after that file was inspected too.
+        $below = $this->recheckFileAfterGuard($other, $persist);
+        if (empty($below['ok'])) {
+            return $below;
+        }
+        if (ScanFile::isGone($path, $this->rootDir)) {
+            foreach ($this->repository->issuesForPath($path, 50) as $issue) {
+                if (($issue['affected_path'] ?? '') === $path && strpos((string) ($issue['rule_id'] ?? ''), 'SX-SCAN-') === 0) {
+                    $this->repository->resolveAbsentFile($path, (string) ($issue['threat_id'] ?? ''));
+                }
+            }
+
+            return $below;
+        }
+        $result = $this->recheckFileAfterGuard($path, $persist);
+        if (!empty($below['remaining_count'])) {
+            $result['remaining_count'] += $below['remaining_count'];
+            $result['issues'] = array_merge($result['issues'], $below['issues']);
+            if (!empty($result['ok'])) {
+                $result['status'] = 'remaining';
+                $result['message'] = sprintf($this->text('Recheck completed. %d file finding still matches.'), $result['remaining_count']);
+            }
+        }
+
+        return $result;
+    }
+
+    private function usesSiteRoot(): bool
+    {
+        return WordPressPaths::normalizeDirectory($this->rootDir) === WordPressPaths::root();
+    }
+
+    /** The name that is used now for a file that an older scan saved relative to the WordPress folder. */
+    private function currentPath(string $path): string
+    {
+        $path = $this->normalizeRelativePath($path);
+
+        return $path !== '' && $this->usesSiteRoot() ? $this->repository->adoptCurrentPath($path) : $path;
     }
 
     /**
@@ -1127,7 +1189,8 @@ final class ScannerRemediation
         $knownHash = (string) ($known['file_hash'] ?? '');
         $changed = !$acceptChange && $knownHash !== '' && !hash_equals($knownHash, (string) $file['hash'])
             && empty($file['official_core_verified']) && empty($file['official_plugin_verified'])
-            && !ScanFile::isExpectedChange($file, (string) $file['hash'], $knownHash, (int) ($known['file_size'] ?? -1));
+            && (ScanFile::isExpectedWhenClean($path) ? $evaluated !== [] || $engine->ranOutOfTime()
+                : !ScanFile::isExpectedChange($file, (string) $file['hash'], $knownHash, (int) ($known['file_size'] ?? -1)));
         if ($changed) {
             $evaluated[] = ScanFile::modifiedIssue($file, $knownHash);
         }
@@ -1149,6 +1212,8 @@ final class ScannerRemediation
             if ($this->repository->storageFailures() !== $failures) {
                 $this->repository->requireRescan($path);
             } elseif (!$changed) {
+                // The current rules read this whole file just now. Out of time, it must stay due for the next scan.
+                $file['engine_version'] = $engine->ranOutOfTime() ? '' : ScanRuleEngine::ENGINE_VERSION;
                 $this->repository->recordFileBaseline($file);
             }
             $this->repository->resolveScannerIssuesForInspectedPaths($activeThreatIds, [$path]);
@@ -1408,6 +1473,7 @@ final class ScannerRemediation
             'modified_at' => is_file($source) ? gmdate('Y-m-d H:i:s', (int) filemtime($source)) : gmdate('Y-m-d H:i:s'),
             'plugin_slug' => '',
             'is_core' => $this->isLikelyCoreFile($path),
+            'engine_version' => $this->inspectedEngineVersion($path, $hash),
         ];
         if (!self::isProtectedShadowPath($path) && ScanFile::decode($path) === $path) {
             $shadowResult = $this->shadowCopyManager()->confirmCurrent($path, $userId, $reviewedHash);
@@ -1424,6 +1490,21 @@ final class ScannerRemediation
         return true;
     }
 
+    /**
+     * The rules that already read exactly this content. A scan leaves the file record as it was while a change waits for
+     * review, but saves the hash of the content that it read with the finding. Other content must be scanned again.
+     */
+    private function inspectedEngineVersion(string $path, string $hash): string
+    {
+        foreach ($this->repository->issuesForPath($path, 50) as $issue) {
+            if (($issue['affected_path'] ?? '') === $path && $this->repository->quarantineContentHash($issue) === strtolower($hash)) {
+                return (string) ($this->repository->fileRecord($path)['engine_version'] ?? '');
+            }
+        }
+
+        return '';
+    }
+
     private function shadowCopyManager(): FileShadowCopyManager
     {
         if (!$this->shadowCopyManager instanceof FileShadowCopyManager) {
@@ -1435,7 +1516,7 @@ final class ScannerRemediation
 
     private function isConfigCleanupPath(string $path): bool
     {
-        return $path === 'wp-config.php';
+        return $path === ($this->usesSiteRoot() ? WordPressPaths::configPath() : 'wp-config.php');
     }
 
     private function readConfigLines(string $path): ?array
@@ -1623,7 +1704,7 @@ final class ScannerRemediation
 
     private function isOfficialPluginMatch(string $path, string $hash): bool
     {
-        if ($hash === '' || strpos($path, 'wp-content/plugins/') !== 0) {
+        if ($hash === '' || strpos(WordPressPaths::corePath($path), 'wp-content/plugins/') !== 0) {
             return false;
         }
 
@@ -1645,7 +1726,7 @@ final class ScannerRemediation
 
     private function pluginSlug(string $path): string
     {
-        if (preg_match('~^wp-content/plugins/([^/]+)/~', $path, $matches)) {
+        if (preg_match('~^wp-content/plugins/([^/]+)/~', WordPressPaths::corePath($path), $matches)) {
             return (string) $matches[1];
         }
 
@@ -1690,6 +1771,8 @@ HTACCESS;
 
     private function isLikelyCoreFile(string $path): bool
     {
+        $path = WordPressPaths::corePath($path) ?: $path;
+
         return strpos($path, 'wp-admin/') === 0
             || strpos($path, 'wp-includes/') === 0
             || (strpos($path, 'wp-content/') !== 0 && strpos($path, '/') === false);

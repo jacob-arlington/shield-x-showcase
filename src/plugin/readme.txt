@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.7.13
+Stable tag: 2.7.14
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -66,7 +66,7 @@ Some optional scanner features can contact third-party services selected or trig
 * **Google Drive backup storage**: If an administrator enables Google Drive storage, SHIELD-X uses `https://oauth2.googleapis.com/` and `https://www.googleapis.com/drive/v3/` with the `drive.file` scope. The exact request data is listed in the **Privacy** section below. Each administrator supplies their own Google Cloud OAuth client; SHIELD-X does not bundle shared credentials. Service information: https://developers.google.com/drive/api/guides/about-sdk. Privacy information: https://policies.google.com/privacy.
 * **Optional reputation feed**: If the administrator enables Firewall reputation feeds and enters a public HTTPS JSON feed URL, SHIELD-X downloads cached IP, hostname, and user-agent block entries from that URL. Administrators can keep the feature disabled, refresh it manually, and add local allowlist exceptions to control false positives. The site owner is responsible for reviewing the custom feed provider's terms and privacy policy.
 * **Optional human challenge**: SHIELD-X uses Cap.js Challenge (Captcha) with a bundled widget and local WordPress verification endpoint by default. Administrators may instead configure their own Cap-compatible endpoint. When enabled for login, password reset, or selected firewall challenge flows, SHIELD-X sends the visitor `cap-token` to the configured endpoint `/siteverify` URL with the saved site secret. Challenge features are disabled by default. Cap project information and source: https://github.com/tiagozip/cap.
-* **WordPress.org APIs and release archives**: SHIELD-X uses normal WordPress.org plugin/theme/core update metadata through WordPress APIs during vulnerability inventory checks, and downloads official WordPress release archives and official WordPress.org plugin packages only when an administrator requests a core or plugin hash refresh/comparison. These packages are cached locally to build clean file hashes and reduce scanner false positives. WordPress.org privacy policy: https://wordpress.org/about/privacy/.
+* **WordPress.org APIs and release archives**: SHIELD-X uses normal WordPress.org plugin/theme/core update metadata through WordPress APIs during vulnerability inventory checks, and downloads official WordPress release archives and official WordPress.org plugin packages when an administrator requests a core or plugin hash refresh/comparison. After an update, a scan or file review can download the matching official core package, or the package of a plugin whose official hashes the administrator had already prepared. These packages are cached locally to build clean file hashes and reduce scanner false positives. WordPress.org privacy policy: https://wordpress.org/about/privacy/.
 
 The Vulnerability Scanner can be set to **Local cache only** to avoid live advisory feed requests.
 
@@ -151,9 +151,9 @@ SHIELD-X does not replace host-level malware cleanup, a server firewall, CDN edg
 
 = Does SHIELD-X scan vendored libraries inside other plugins? =
 
-No. By default, SHIELD-X skips `wp-content/cache/`, `wp-content/upgrade/`, `wp-content/plugins/xerotact-shield-x-security/`, `node_modules/`, `vendor/` inside plugins and themes, and SHIELD-X private storage under `.shield-x/`.
+Yes. File scans check `vendor/` folders, `wp-content/cache/`, `wp-content/upgrade/`, and SHIELD-X itself with the malware rules, because an attacker can place files there. They skip only `node_modules/` and `.git/` folders and SHIELD-X private storage.
 
-Vendored libraries should be reviewed by their authors. If you want to inspect a specific vendored path, copy it outside `vendor/` first and run a targeted recheck from the SHIELD-X Scan page.
+Files in `wp-content/cache/` and `wp-content/upgrade/` change all the time. SHIELD-X reports a changed file there only when its content matches a malware rule or could not be checked completely. New entries in the PHP error log are not reported as a changed file.
 
 = Which database content does the scanner inspect? =
 
@@ -161,7 +161,7 @@ The database scanner inspects bounded batches from `wp_options`, recent post/pag
 
 = Which files can the scanner skip by design? =
 
-For performance and safe shared-hosting behavior, SHIELD-X skips vendor dependency folders, package caches, generated build folders, upgrade/temp folders, private backup storage, and oversized or unchanged files where metadata proves they did not change since the trusted baseline. This keeps routine scans responsive while focusing deeper checks on new or modified files.
+For performance and safe shared-hosting behavior, SHIELD-X skips `node_modules/` and `.git/` folders, its private storage, and unchanged files where metadata proves they did not change since the trusted baseline. This keeps routine scans responsive while focusing deeper checks on new or modified files.
 
 = Does the User Profiler track visitors automatically? =
 
@@ -201,7 +201,7 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * It does not bundle a GeoIP database. Country blocking relies on proxy-supplied headers from trusted services such as Cloudflare or Sucuri and falls back to allowing traffic when no trusted header is present.
 * It does not include a daemon or long-running background process. Scheduled scans, backups, restore points, and reputation feed refreshes use WordPress cron or the opt-in external runner endpoint.
 * It does not apply Apache `.htaccess` rules on hosts that do not support Apache directives. On Nginx or IIS, SHIELD-X can still run PHP-level protections, but server-level rules must be configured at the server or proxy layer.
-* It does not scan vendored libraries such as `vendor/` or `node_modules/` by default.
+* It does not scan `node_modules/` or `.git/` folders.
 
 == Screenshots ==
 
@@ -213,6 +213,15 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 6. Scheduler controlling recurring SHIELD-X security and maintenance tasks.
 
 == Changelog ==
+
+= 2.7.14 =
+
+* Restore points finish only when every file is saved. An unreadable file is named, and old restore points are removed by your retention settings.
+* The full restore page stays signed in while you use it, and an unfinished restore can be continued from the admin area.
+* The firewall blocks fewer ordinary messages, quote forms and checkouts, and recognises more hidden database attacks.
+* Scans no longer report SHIELD-X's own unchanged files as malware, or ordinary cache changes. Findings have totals and pages.
+* Fix scans, storage and database tables when WordPress is in its own folder.
+* Fix fixed-version advice, "Clear all" for blocked addresses, mail outage reports and Cloudflare drift.
 
 = 2.7.13 =
 
@@ -290,28 +299,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Keep scheduled report times accurate and show incomplete scans and failed database checks more clearly.
 * Fix spacing in the plugin update dialog.
 
-= 2.1.0 =
-
-* Keep scheduled backups, restore points and scans in sync when settings change. Improve recovery after interrupted transfers and prevent duplicate notifications.
-* Preserve newer firewall and threat feed decisions when background jobs overlap.
-
-= 2.0.257 =
-
-* Keep active virtual patch decisions when only the expiry date moves forward.
-
-= 2.0.256 =
-
-* Avoid duplicate scheduled scan emails, report finding severity accurately and preserve digest settings during configuration transfers.
-
-= 2.0.255 =
-
-* Reduce firewall false positives for searches, status flags, Markdown and editor placeholders. Keep separate limits on sensitive endpoints when a visitor IP is unavailable.
-
-= 2.0.254 =
-
-* Review individual Cleanup health checks, database and savings charts, large Elementor layouts and long revision histories. Large selections show a warning. Filter recovery archives by readiness and expiry.
-
 == Upgrade Notice ==
+
+= 2.7.14 =
+
+Fixes restore points that could miss files, false firewall blocks and false scan findings. The first scan after updating takes longer.
 
 = 2.7.13 =
 

@@ -53,6 +53,103 @@ final class ScanRepositoryTest extends TestCase
         self::assertSame(4, $summary['active_issues']);
     }
 
+    /** @return object A database that applies the section filter, paging and the scan search of the real queries. */
+    private function sectionDatabase(array $paths, array $scans = [])
+    {
+        return new class($paths, $scans) {
+            public $prefix = 'wp_';
+            public $last_error = '';
+            public $largestLimit = 0;
+            public $broken = false;
+            private $paths;
+            private $scans;
+            public function __construct(array $paths, array $scans) { $this->paths = $paths; $this->scans = $scans; }
+            public function prepare($sql, ...$args) { return json_encode([$sql, $args]); }
+            private function matching(string $query): array
+            {
+                [$sql, $args] = json_decode($query, true);
+                $prefixes = array_filter($args, static function ($arg): bool { return is_string($arg) && substr($arg, -1) === '%'; });
+                return array_values(array_filter($this->paths, static function (string $path) use ($sql, $prefixes): bool {
+                    $hit = false;
+                    foreach ($prefixes as $prefix) {
+                        $hit = $hit || strpos($path, substr($prefix, 0, -1)) === 0;
+                    }
+                    return strpos($sql, 'NOT (') === false ? $hit : !$hit;
+                }));
+            }
+            public function get_var($query)
+            {
+                if ($this->broken) {
+                    $this->last_error = 'failed';
+                    return null;
+                }
+                return (string) count($this->matching($query));
+            }
+            public function get_results($query)
+            {
+                [, $args] = json_decode($query, true);
+                [$limit, $offset] = array_slice($args, -2);
+                $this->largestLimit = max($this->largestLimit, $limit);
+                return array_map(static function (string $path): array { return ['affected_path' => $path]; }, array_slice($this->matching($query), $offset, $limit));
+            }
+            public function get_row($query)
+            {
+                [$sql, $args] = json_decode($query, true);
+                $needle = str_replace('\\_', '_', trim((string) ($args[0] ?? ''), '%'));
+                foreach (strpos($sql, 'results LIKE') !== false ? $this->scans : [] as $scan) {
+                    if (strpos((string) $scan['results'], $needle) !== false) {
+                        return $scan;
+                    }
+                }
+                return null;
+            }
+        };
+    }
+
+    public function testIssue1358EachSectionHasItsOwnFindingsTotalAndPages(): void
+    {
+        $paths = [];
+        for ($i = 0; $i < 620; ++$i) {
+            $paths[] = 'wp-content/file-' . $i . '.php';
+        }
+        $db = $this->sectionDatabase(array_merge($paths, ['db:posts:1', 'plugin:akismet', 'theme:x', 'core:wordpress', 'php:runtime', 'software:nginx']));
+        $repository = new ScanRepository($db);
+
+        $database = $repository->activeIssuesForSection('database');
+        self::assertSame([1, ['db:posts:1'], true], [$database['total'], array_column($database['issues'], 'affected_path'), $database['available']]);
+        self::assertSame(5, $repository->activeIssuesForSection('vulnerability')['total']);
+
+        $seen = [];
+        foreach ([1, 2, 3] as $page) {
+            $files = $repository->activeIssuesForSection('file', $page);
+            self::assertSame([620, 3, $page], [$files['total'], $files['pages'], $files['page']]);
+            $seen = array_merge($seen, array_column($files['issues'], 'affected_path'));
+        }
+        self::assertSame($paths, $seen);
+        self::assertSame(3, $repository->activeIssuesForSection('file', 99)['page']);
+        $repository->activeIssuesForSection('file', 1, 100000);
+        self::assertSame(250, $db->largestLimit, 'One page stays bounded.');
+
+        $db->broken = true;
+        self::assertFalse($repository->activeIssuesForSection('database')['available'], 'A failed read is not an empty section.');
+    }
+
+    public function testIssue1370TheNewestDatabaseScanIsFoundBehindLaterFileScans(): void
+    {
+        $scan = static function (string $id, array $results): array {
+            return ['scan_id' => $id, 'started_at' => '2026-12-0' . $id . ' 10:00:00', 'results' => json_encode($results)];
+        };
+        $repository = new ScanRepository($this->sectionDatabase([], [
+            $scan('4', ['database_selected' => false, 'error' => 'text "database_selected":true']),
+            $scan('3', ['database_selected' => true, 'database_items_scanned' => 40, 'database_issues_found' => 2]),
+            $scan('2', ['database_selected' => true, 'database_items_scanned' => 9]),
+        ]));
+        $found = $repository->latestDatabaseScan();
+        self::assertIsArray($found);
+        self::assertSame(['3', 40, 2, true], [$found['scan_id'], $found['database_items_scanned'], $found['database_issues_found'], $found['database_selected']]);
+        self::assertNull((new ScanRepository($this->sectionDatabase([], [])))->latestDatabaseScan());
+    }
+
     public function testPathIgnoreIsBoundToCurrentFileHash(): void
     {
         file_put_contents($this->absolutePath, '<?php echo "first";');

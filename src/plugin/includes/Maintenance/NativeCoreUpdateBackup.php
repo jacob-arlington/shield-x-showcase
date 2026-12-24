@@ -7,6 +7,7 @@ namespace ShieldX\Maintenance;
 use ShieldX\Storage\FileStorage;
 use ShieldX\Storage\ResumableJobStore;
 use ShieldX\Support\PrivateStoragePath;
+use ShieldX\Support\WordPressPaths;
 
 defined('ABSPATH') || exit;
 
@@ -89,7 +90,7 @@ final class NativeCoreUpdateBackup
             $componentBases = array_values(array_unique(array_merge([$layout['plugins'], $layout['themes']], $layout['theme_scan'])));
             sort($componentBases, SORT_STRING);
             foreach ($componentBases as $base) {
-                $componentLocks[] = PackageUpdateBackup::lock($root, ['base' => $base]);
+                $componentLocks[] = PackageUpdateBackup::lock($root, ['base' => PackageUpdateBackup::relative(['base' => WordPressPaths::corePrefix()], $base)]);
             }
             $active = (new SetupScopeRestore())->status();
             if (in_array($active['status'] ?? '', ['running', 'paused', 'uncertain'], true)

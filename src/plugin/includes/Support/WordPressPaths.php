@@ -8,19 +8,102 @@ defined('ABSPATH') || exit;
 
 final class WordPressPaths
 {
+    /**
+     * The folder that every scan, file action and storage choice starts from. It must be the same in admin, visitor,
+     * cron, REST and command-line requests, so it never uses the running script. Without a home folder that holds
+     * WordPress and can be read, it is the WordPress folder.
+     */
     public static function root(): string
     {
-        $root = '';
+        return self::layout()[0];
+    }
 
-        if (function_exists('get_home_path')) {
-            $root = (string) get_home_path();
+    /** The WordPress folder below root(), for example wp. Empty when both are the same folder. */
+    public static function corePrefix(): string
+    {
+        return self::layout()[1];
+    }
+
+    /** @return array{0:string,1:string} The site root and the WordPress folder below it. */
+    private static function layout(): array
+    {
+        static $known = [];
+        $core = defined('ABSPATH') ? self::normalizeDirectory((string) ABSPATH) : '';
+        $key = implode('|', $core !== '' && function_exists('get_option') ? self::siteAddresses() : ['', '']);
+        if (isset($known[$key])) {
+            return $known[$key];
+        }
+        $inner = $core !== '' ? self::innerFolder() : '';
+        $suffix = '/' . $inner;
+        $realCore = self::canonicalPath($core);
+        foreach ($inner !== '' ? array_unique([$core, $realCore]) : [] as $folder) {
+            $home = strcasecmp(substr($folder, -strlen($suffix)), $suffix) === 0 ? substr($folder, 0, -strlen($suffix)) : '';
+            $realHome = $home !== '' && @is_dir($home) && @is_readable($home) ? self::canonicalPath($home) : '';
+            // A WordPress folder that is only a link to another place is not inside the home folder.
+            if ($realHome !== '' && $realHome !== $realCore && self::contains($realHome, $realCore)) {
+                return $known[$key] = [$home, substr($realCore, strlen($realHome) + 1)];
+            }
         }
 
-        if ($root === '' && defined('ABSPATH')) {
-            $root = (string) ABSPATH;
+        return $known[$key] = [$core, ''];
+    }
+
+    /** The WordPress folder as seen from the given site root. */
+    public static function coreDir(string $root): string
+    {
+        $prefix = self::normalizeDirectory($root) === self::root() ? self::corePrefix() : '';
+
+        return $prefix !== '' ? self::normalizeDirectory($root) . '/' . $prefix : $root;
+    }
+
+    /**
+     * A name relative to root(), made relative to the WordPress folder. Content files always start with wp-content, also
+     * when the content folder is next to the WordPress folder. Empty for a file outside both folders.
+     */
+    public static function corePath(string $path): string
+    {
+        $prefix = self::corePrefix();
+        if ($prefix === '') {
+            return $path;
         }
 
-        return self::normalizeDirectory($root);
+        if (strncasecmp($path, $prefix . '/', strlen($prefix) + 1) === 0) {
+            return substr($path, strlen($prefix) + 1);
+        }
+        $content = self::separateContentFolder();
+
+        return $content !== '' && strpos($path, $content . '/') === 0 ? 'wp-content' . substr($path, strlen($content)) : '';
+    }
+
+    /** The content folder relative to root() when it is not inside the WordPress folder. Otherwise empty. */
+    private static function separateContentFolder(): string
+    {
+        static $known = [];
+        [$root, $prefix] = self::layout();
+        $key = $root . '|' . $prefix;
+        if (!isset($known[$key])) {
+            $content = self::contentDir();
+            $known[$key] = $content !== $root && self::contains($root, $content) && !self::contains($root . '/' . $prefix, $content)
+                ? substr($content, strlen($root) + 1) : '';
+        }
+
+        return $known[$key];
+    }
+
+    /** The wp-config.php that WordPress loads, relative to root(). WordPress also looks one folder above its own folder. */
+    public static function configPath(): string
+    {
+        $prefix = self::corePrefix();
+        if ($prefix === '') {
+            return 'wp-config.php';
+        }
+        $core = self::root() . '/' . $prefix;
+        $higher = dirname($core);
+        if (is_file($core . '/wp-config.php') || !is_file($higher . '/wp-config.php') || is_file($higher . '/wp-settings.php')) {
+            return $prefix . '/wp-config.php';
+        }
+
+        return ltrim(substr($higher, strlen(self::root())) . '/wp-config.php', '/');
     }
 
     /**
@@ -53,19 +136,33 @@ final class WordPressPaths
     /** The folder of WordPress below the home address, for example wp, or an empty string when both are the same. */
     public static function innerFolder(): string
     {
-        if (!function_exists('get_option')) {
+        if (!function_exists('get_option') || !function_exists('wp_parse_url')) {
             return '';
         }
-        $home = trim((string) wp_parse_url((string) get_option('home'), PHP_URL_PATH), '/');
-        $site = trim((string) wp_parse_url((string) get_option('siteurl'), PHP_URL_PATH), '/');
+        [$home, $site] = self::siteAddresses();
+        $home = trim((string) wp_parse_url($home, PHP_URL_PATH), '/');
+        $site = trim((string) wp_parse_url($site, PHP_URL_PATH), '/');
 
         return $home === '' ? $site : (strpos($site, $home . '/') === 0 ? substr($site, strlen($home) + 1) : '');
+    }
+
+    /** @return array{0:string,1:string} Every site of a network is served from the folder of its main site. */
+    private static function siteAddresses(): array
+    {
+        static $network = [];
+        $main = function_exists('is_multisite') && is_multisite() && function_exists('get_main_site_id') && function_exists('get_blog_option')
+            ? (int) get_main_site_id() : 0;
+        if ($main < 1 || $main === (int) get_current_blog_id()) {
+            return [(string) get_option('home'), (string) get_option('siteurl')];
+        }
+
+        return $network[$main] = $network[$main] ?? [(string) get_blog_option($main, 'home'), (string) get_blog_option($main, 'siteurl')];
     }
 
     public static function contentDir(): string
     {
         if (defined('WP_CONTENT_DIR')) {
-            return self::normalizeDirectory((string) WP_CONTENT_DIR);
+            return self::belowRoot((string) WP_CONTENT_DIR);
         }
         if (defined('SHIELDX_CONTENT_DIR')) {
             return self::authorizedContentDir(self::root(), (string) SHIELDX_CONTENT_DIR);
@@ -78,6 +175,39 @@ final class WordPressPaths
 
         $pluginParent = self::pluginParentDir();
         return $pluginParent !== '' ? self::authorizedContentDir(self::root(), dirname($pluginParent)) : '';
+    }
+
+    /** The content folder exactly as the site names it. Older scans outside the admin area saved this name. */
+    public static function configuredContentDir(): string
+    {
+        return defined('WP_CONTENT_DIR') ? self::normalizeDirectory((string) WP_CONTENT_DIR) : self::contentDir();
+    }
+
+    /**
+     * A configured folder. When its path reaches the site through a link, for example /srv/current for /srv/releases/7,
+     * it is named below root(), so that file names stay relative to the site.
+     */
+    public static function belowRoot(string $folder): string
+    {
+        static $known = [];
+        $folder = self::normalizeDirectory($folder);
+        [$root, $prefix] = self::layout();
+        if ($prefix === '' || self::contains($root, $folder)) {
+            return $folder;
+        }
+        $key = $root . '|' . $folder;
+        if (!isset($known[$key])) {
+            $known[$key] = $folder;
+            $realRoot = self::canonicalPath($root);
+            for ($parent = $folder; $parent !== dirname($parent); $parent = dirname($parent)) {
+                if (self::canonicalPath($parent) === $realRoot) {
+                    $known[$key] = $root . substr($folder, strlen($parent));
+                    break;
+                }
+            }
+        }
+
+        return $known[$key];
     }
 
     public static function pluginParentDir(): string
@@ -111,8 +241,9 @@ final class WordPressPaths
             return '';
         }
 
-        $root = self::root();
-        return $root !== '' ? $root . '/wp-admin/includes/' . $file : '';
+        // wp-admin is always inside the WordPress folder, also when the site address is served from its parent folder.
+        $core = defined('ABSPATH') ? self::normalizeDirectory((string) ABSPATH) : '';
+        return $core !== '' ? $core . '/wp-admin/includes/' . $file : '';
     }
 
     public static function normalizeDirectory(string $path): string

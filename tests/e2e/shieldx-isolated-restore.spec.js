@@ -38,7 +38,8 @@ test('isolated restore browser controller survives failure, refresh, rollback, a
   await openGateway(session.browser_token);
 
   if (session.mode === 'expired') {
-    await expect(page.locator('body')).toContainText('invalid or expired');
+    await expect(page.locator('body')).toContainText('This restore page has expired');
+    await expect(page.locator('body')).toContainText('Continue this restore');
     return;
   }
 

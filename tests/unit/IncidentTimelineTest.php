@@ -894,6 +894,23 @@ final class IncidentTimelineTest extends TestCase
         self::assertStringContainsString('FROM `wp_shieldx_event_summaries`', $wpdb->queries[0]);
         self::assertStringNotContainsString('%i', $wpdb->queries[0]);
     }
+
+    /** Issue 1364: the counters count a request that a rule blocked once. The list still shows both events. */
+    public function testIssue1364CountersCountABlockedRequestOnce(): void
+    {
+        $storage = new FileStorage($this->baseDir);
+        $storage->ensure();
+        $context = ['ip' => '203.0.113.9', 'uri' => '/a', 'rules' => ['SX-WAF-CRS-001'], 'action' => 'block', 'would_block' => true];
+        $lines = '';
+        foreach ([['waf.match', $context], ['waf.block', $context + ['reason' => 'rule_match']], ['waf.block', ['ip' => '203.0.113.10', 'rules' => [], 'reason' => 'ip_blocklist']]] as [$event, $data]) {
+            $lines .= json_encode(['time' => gmdate('c'), 'severity' => 'warning', 'event' => $event, 'context' => $data]) . PHP_EOL;
+        }
+        file_put_contents($storage->logFile(), $lines);
+        $summary = (new IncidentTimeline($storage, null, new WafSettings()))->summary(10);
+        self::assertSame(['blocking' => 2], $summary['category_counts']);
+        self::assertCount(3, $summary['events']);
+        self::assertArrayNotHasKey('followup', $summary['events'][0]);
+    }
 }
 
 final class IncidentTimelineFakeWpdb

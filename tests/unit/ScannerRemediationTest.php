@@ -873,6 +873,39 @@ final class ScannerRemediationTest extends TestCase
         return [$base, $repository, new ScannerRemediation($repository, new FileStorage($base . '/storage'), $base . '/site')];
     }
 
+    public function testIssue1367TrustKeepsTheRulesVersionOnlyForContentThatWasInspected(): void
+    {
+        $options = $GLOBALS['shieldx_test_options'] ?? [];
+        $GLOBALS['shieldx_test_options']['shieldx_restore_point_settings'] = ['enabled' => false];
+        [$base, $repository, $remediation] = $this->findingsSite();
+        $path = 'wp-content/plugins/example/file.php';
+        $version = \ShieldX\Scanner\ScanRuleEngine::ENGINE_VERSION;
+        file_put_contents($base . '/site/' . $path, '<?php eval(base64_decode($_POST["x"]));');
+        $hash = (string) hash_file('sha256', $base . '/site/' . $path);
+        $finding = ['threat_id' => 'sx-1', 'rule_id' => 'SX-SCAN-MALWARE-001', 'status' => 'active', 'affected_path' => $path];
+        try {
+            foreach ([
+                [$hash, $version, $version, 'the scan read this content'],
+                [str_repeat('b', 64), $version, '', 'the scan read other content'],
+                ['', $version, '', 'the inspected content is unknown'],
+                [$hash, '', '', 'the scan did not finish this file'],
+            ] as [$found, $saved, $expected, $reason]) {
+                $repository->issues = ['sx-1' => $finding + ['content_hash' => $found]];
+                $repository->files = [$path => ['file_hash' => str_repeat('a', 64), 'file_size' => 1, 'engine_version' => $saved]];
+                $result = $remediation->trustCurrentFiles([$path], 7, 'shieldx_confirm_shadow_session', 'valid-scanner-nonce', false, [$path => $hash]);
+                self::assertTrue($result['ok'], $reason);
+                self::assertSame($hash, $repository->files[$path]['file_hash'], $reason);
+                self::assertSame($expected, $repository->files[$path]['engine_version'], $reason);
+            }
+            $repository->issues = ['sx-1' => $finding + ['content_hash' => $hash]];
+            self::assertTrue($remediation->trustCurrentFile($path, 7, 'shieldx_trust_scanner_file', 'valid-scanner-nonce', $hash)['ok']);
+            self::assertSame($version, $repository->files[$path]['engine_version'], 'The recheck reads the whole file with the current rules.');
+        } finally {
+            $GLOBALS['shieldx_test_options'] = $options;
+            $this->removePath($base);
+        }
+    }
+
     public function testIssue1306RecheckFindsTheSameMalwareAsTheScan(): void
     {
         [$base, $repository, $remediation] = $this->findingsSite();
@@ -888,6 +921,26 @@ final class ScannerRemediationTest extends TestCase
             }
             file_put_contents($base . '/site/wp-content/uploads/clean.txt', 'Opening hours');
             self::assertSame('clean', $remediation->recheckFile('wp-content/uploads/clean.txt')['status']);
+        } finally {
+            $this->removePath($base);
+        }
+    }
+
+    public function testIssue1362RecheckAcceptsOnlyCleanChangesInTheCacheFolder(): void
+    {
+        [$base, $repository, $remediation] = $this->findingsSite();
+        $path = 'wp-content/cache/page.php';
+        $known = hash('sha256', '<?php return 1;');
+        mkdir($base . '/site/wp-content/cache');
+        try {
+            foreach (['<?php return 2;' => 'clean', '<?php eval(base64_decode($_POST["x"]));' => 'remaining'] as $contents => $status) {
+                $repository->files = [$path => ['file_hash' => $known, 'file_size' => 15]];
+                file_put_contents($base . '/site/' . $path, $contents);
+                $result = $remediation->recheckFile($path);
+                self::assertSame($status, $result['status']);
+                self::assertSame($status === 'remaining', in_array('SX-SCAN-INTEGRITY-001', array_column($result['issues'], 'rule_id'), true));
+                self::assertSame($status === 'clean' ? hash('sha256', $contents) : $known, $repository->files[$path]['file_hash']);
+            }
         } finally {
             $this->removePath($base);
         }
@@ -1166,7 +1219,10 @@ final class ScannerFindingsRepository extends ScanRepository
 
     public function recordFileBaseline(array $file): void
     {
-        $this->files[$file['path']] = ['file_hash' => $file['hash'], 'file_size' => $file['size'] ?? 0];
+        $engine = (string) ($file['engine_version'] ?? '');
+        $known = $this->files[$file['path']] ?? [];
+        $engine = $engine === '' && ($known['file_hash'] ?? '') === $file['hash'] ? (string) ($known['engine_version'] ?? '') : $engine;
+        $this->files[$file['path']] = ['file_hash' => $file['hash'], 'file_size' => $file['size'] ?? 0, 'engine_version' => $engine];
     }
 
     public function resolveScannerIssuesForInspectedPaths(array $activeThreatIds, array $inspectedPaths): void

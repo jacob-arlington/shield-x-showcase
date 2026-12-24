@@ -24,7 +24,7 @@ final class VirtualPatchVersionMatcher
                     break;
                 }
                 $operator = $parts[1] !== '' ? $parts[1] : '=';
-                if (!version_compare($version, $parts[2], $operator)) {
+                if (!self::compare($version, $parts[2], $operator)) {
                     $matches = false;
                     break;
                 }
@@ -35,6 +35,23 @@ final class VirtualPatchVersionMatcher
         }
 
         return false;
+    }
+
+    /** Compare a version with an advisory. PHP reads 2.0.0 as newer than 2.0, so give both the same number of parts first. */
+    public static function compare(string $left, string $right, string $operator): bool
+    {
+        $pattern = '/^[0-9]+(?:[._+-][0-9]+)*/';
+        if (preg_match($pattern, $left, $leftNumbers) === 1 && preg_match($pattern, $right, $rightNumbers) === 1) {
+            $difference = preg_match_all('/[._+-]/', $leftNumbers[0]) - preg_match_all('/[._+-]/', $rightNumbers[0]);
+            $zeros = str_repeat('.0', abs($difference));
+            if ($difference < 0) {
+                $left = $leftNumbers[0] . $zeros . substr($left, strlen($leftNumbers[0]));
+            } elseif ($difference > 0) {
+                $right = $rightNumbers[0] . $zeros . substr($right, strlen($rightNumbers[0]));
+            }
+        }
+
+        return version_compare($left, $right, $operator);
     }
 
     public static function isValidConstraint(string $constraint): bool

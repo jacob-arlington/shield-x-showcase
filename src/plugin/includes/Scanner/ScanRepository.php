@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ShieldX\Scanner;
 
 use ShieldX\Database\SchemaInstaller;
+use ShieldX\Support\WordPressPaths;
 
 defined('ABSPATH') || exit;
 
@@ -21,6 +22,11 @@ class ScanRepository
     private const IGNORED_PATH_HASHES_OPTION = 'shieldx_scanner_ignored_path_hashes';
     private const IGNORED_RULES_OPTION = 'shieldx_scanner_ignored_rules';
     private const TABLES = ['files', 'scans', 'threats'];
+    /** Path prefixes of findings that are not files, by scanner section. Every other path is a file. */
+    private const SECTION_PREFIXES = [
+        'database' => ['db:'],
+        'vulnerability' => ['plugin:', 'theme:', 'core:', 'php:', 'software:'],
+    ];
 
     /** @var object|null */
     private $wpdb;
@@ -158,6 +164,9 @@ class ScanRepository
         if (!$this->available() || get_option('shieldx_schema_version') !== SchemaInstaller::SCHEMA_VERSION) {
             return null;
         }
+        if (WordPressPaths::corePrefix() !== '') {
+            return $this->fileRecords([$path])[$path] ?? null;
+        }
 
         $row = $this->wpdb->get_row($this->wpdb->prepare(
             'SELECT file_hash, file_size, engine_version, last_modified, metadata_changed, scan_time FROM ' . $this->table('files') . ' WHERE path_digest = %s LIMIT 1',
@@ -168,10 +177,99 @@ class ScanRepository
     }
 
     /**
+     * Give the open findings that an older scan saved under another name for the same file its current name. A finding
+     * that both names have is kept once.
+     *
+     * @return string The current name, or the given name when nothing proves that it means another file.
+     */
+    public function adoptCurrentPath(string $path): string
+    {
+        if (!$this->available() || ScanFile::otherPath($path) === '') {
+            return $path;
+        }
+        $current = ScanFile::currentPath($path);
+        $record = $this->storedFileRecords([$path])[$path] ?? [];
+        $rows = $this->rows($this->wpdb->prepare(
+            'SELECT * FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'active' AND affected_path = %s",
+            $path
+        ));
+        foreach ($rows as $row) {
+            $id = (string) ($row['threat_id'] ?? '');
+            $rule = (string) ($row['rule_id'] ?? '');
+            $hash = $this->issueContentHash($row);
+            if ($hash === '' && !empty($record['scan_time']) && $record['scan_time'] === ($row['last_detected'] ?? '')) {
+                $hash = $this->issueContentHash($record);
+            }
+            $name = ScanFile::currentPath($path, $hash);
+            if ($name === $path || ($row['affected_path'] ?? '') !== $path || $id !== ScanRuleEngine::threatId($rule, $path)) {
+                continue;
+            }
+            $current = $name;
+            $newId = ScanRuleEngine::threatId($rule, $name);
+            $existing = $this->issueByThreatId($newId);
+            if ($existing === null) {
+                $this->storageFailures += $this->wpdb->update($this->table('threats'), ['threat_id' => $newId, 'affected_path' => $name], ['threat_id' => $id]) === false ? 1 : 0;
+                continue;
+            }
+            // The same content can already be accepted under the current name. Other content must stay visible.
+            if ($existing['status'] === 'active' || ($hash !== '' && $this->issueContentHash($existing) === $hash) || $this->markIssueStatus($newId, 'active')) {
+                $this->markIssueStatus($id, 'resolved');
+            }
+        }
+
+        return $current;
+    }
+
+    /**
+     * Files below the WordPress folder by the name that older scans outside the admin area could have used for them.
+     *
+     * @param array<int,string> $paths
+     * @return array<string,string>
+     */
+    private function olderNames(array $paths): array
+    {
+        $older = [];
+        foreach (WordPressPaths::corePrefix() !== '' ? $paths : [] as $path) {
+            $name = ScanFile::olderName($path);
+            if ($name !== '') {
+                $older[$name] = $path;
+            }
+        }
+
+        return $older;
+    }
+
+    /**
      * @param array<int,string> $paths
      * @return array<string,array<string,mixed>>
      */
     public function fileRecords(array $paths): array
+    {
+        $records = $this->storedFileRecords($paths);
+        if (WordPressPaths::corePrefix() === '') {
+            return $records;
+        }
+        foreach ($records as $path => $row) {
+            // An older scan can have saved this record for the file with the same name below the WordPress folder.
+            if (ScanFile::currentPath((string) $path, (string) ($row['file_hash'] ?? '')) !== (string) $path) {
+                unset($records[$path]);
+            }
+        }
+        $older = $this->olderNames(array_diff($paths, array_keys($records)));
+        foreach ($older !== [] ? $this->storedFileRecords(array_map('strval', array_keys($older))) : [] as $name => $row) {
+            if (ScanFile::currentPath((string) $name, (string) ($row['file_hash'] ?? '')) === ($older[$name] ?? '')) {
+                $records[$older[$name]] = $row;
+            }
+        }
+
+        return $records;
+    }
+
+    /**
+     * @param array<int,string> $paths
+     * @return array<string,array<string,mixed>>
+     */
+    private function storedFileRecords(array $paths): array
     {
         if (!$this->available() || get_option('shieldx_schema_version') !== SchemaInstaller::SCHEMA_VERSION) {
             return [];
@@ -245,6 +343,14 @@ class ScanRepository
             }
         }
 
+        // A file below the WordPress folder can also have findings under the name that older scheduled scans used.
+        $older = $this->olderNames($paths);
+        foreach ($older !== [] ? $this->activeScannerIssuePaths(array_map('strval', array_keys($older))) : [] as $name) {
+            if (isset($older[$name]) && $this->adoptCurrentPath($name) === $older[$name]) {
+                $active[] = $older[$name];
+            }
+        }
+
         return array_values(array_unique($active));
     }
 
@@ -279,6 +385,9 @@ class ScanRepository
             'UPDATE ' . $this->table('files') . " SET engine_version = '' WHERE path_digest = %s",
             hash('sha256', $path)
         ));
+        foreach (array_keys($this->olderNames([$path])) as $name) {
+            $this->requireRescan((string) $name);
+        }
     }
 
     /** @param array<string,mixed> $file */
@@ -539,6 +648,68 @@ class ScanRepository
         $rows = $this->rows($sql, $available);
 
         return array_map([$this, 'formatIssue'], $rows);
+    }
+
+    /**
+     * One page of the active findings of one scanner section, with the real total of that section.
+     *
+     * @param string $section 'file', 'database' or 'vulnerability'
+     * @return array{issues:array<int,array<string,mixed>>,total:int,page:int,pages:int,available:bool}
+     */
+    public function activeIssuesForSection(string $section, int $page = 1, int $perPage = 250): array
+    {
+        $result = ['issues' => [], 'total' => 0, 'page' => 1, 'pages' => 1, 'available' => false];
+        if (!$this->available()) {
+            return $result;
+        }
+
+        $prefixes = self::SECTION_PREFIXES[$section] ?? array_merge(...array_values(self::SECTION_PREFIXES));
+        $match = '(' . implode(' OR ', array_fill(0, count($prefixes), "COALESCE(affected_path, '') LIKE BINARY %s")) . ')';
+        $where = " FROM %i WHERE source = %s AND status = %s AND " . (isset(self::SECTION_PREFIXES[$section]) ? $match : 'NOT ' . $match);
+        $args = array_merge(['scanner', 'active'], array_map(static function (string $prefix): string {
+            return $prefix . '%';
+        }, $prefixes));
+
+        $countSql = $this->prepareTableSql('SELECT COUNT(*)' . $where, 'threats', $args);
+        // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepareTableSql() allowlists the table and prepares the identifier and every value.
+        $total = $countSql !== '' ? $this->wpdb->get_var($countSql) : null;
+        if (!is_numeric($total) || !empty($this->wpdb->last_error)) {
+            return $result;
+        }
+
+        $perPage = max(1, min(250, $perPage));
+        $result['total'] = (int) $total;
+        $result['pages'] = max(1, (int) ceil($result['total'] / $perPage));
+        $result['page'] = max(1, min($result['pages'], $page));
+        $result['available'] = true;
+        if ($result['total'] > 0) {
+            $rows = $this->rows($this->prepareTableSql(
+                'SELECT *' . $where . " ORDER BY FIELD(severity, 'critical', 'high', 'medium', 'low'), last_detected DESC, id DESC LIMIT %d OFFSET %d",
+                'threats',
+                array_merge($args, [$perPage, ($result['page'] - 1) * $perPage])
+            ), $result['available']);
+            $result['issues'] = array_map([$this, 'formatIssue'], $rows);
+        }
+
+        return $result;
+    }
+
+    /**
+     * The newest scan with a saved result that included the database.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function latestDatabaseScan(): ?array
+    {
+        if (!$this->available()) {
+            return null;
+        }
+
+        return $this->formatScan($this->row($this->prepareTableSql(
+            'SELECT * FROM %i WHERE results LIKE %s ORDER BY started_at DESC, id DESC LIMIT 1',
+            'scans',
+            ['%"database\_selected":true%']
+        )));
     }
 
     public function activeIssueCountForPath(string $path): int
@@ -1302,6 +1473,12 @@ class ScanRepository
         $ruleId = (string) ($issue['rule_id'] ?? '');
         $hash = $this->issueContentHash($issue);
 
+        foreach ($hash !== '' ? array_keys($this->olderNames([$path])) : [] as $name) {
+            if (in_array($this->ignoredPathHashKey((string) $name, $hash), $this->ignoredPathHashes(), true) && ScanFile::currentPath((string) $name, $hash) === $path) {
+                return true;
+            }
+        }
+
         return ($path !== '' && $hash !== '' && in_array($this->ignoredPathHashKey($path, $hash), $this->ignoredPathHashes(), true))
             || ($ruleId !== '' && in_array($ruleId, $this->ignoredRules(), true));
     }
@@ -1380,7 +1557,7 @@ class ScanRepository
             return '';
         }
 
-        $root = realpath((string) ABSPATH);
+        $root = realpath(WordPressPaths::root());
         if (!is_string($root) || $root === '') {
             return '';
         }

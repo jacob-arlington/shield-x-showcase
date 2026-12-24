@@ -172,6 +172,11 @@ final class PrivateStoragePath
             ? (int) get_main_site_id() : 0;
     }
 
+    public static function isCommandLine(): bool
+    {
+        return self::commandLine(PHP_SAPI, $_SERVER);
+    }
+
     /** @param array<string,mixed> $server A CGI or LiteSpeed program can also run from a shell. It then has no request. */
     private static function commandLine(string $sapi, array $server): bool
     {

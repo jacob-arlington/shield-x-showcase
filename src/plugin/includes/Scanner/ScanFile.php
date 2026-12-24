@@ -113,6 +113,64 @@ final class ScanFile
     }
 
     /**
+     * Scans outside the admin area once saved names relative to the WordPress folder, also when the site root is its
+     * parent folder. Returns the name that is used now, or the same name when nothing proves which file was meant:
+     * the site root has no such WordPress folder at all, or only the file below WordPress has the saved content hash.
+     */
+    public static function currentPath(string $stored, string $hash = ''): string
+    {
+        $root = WordPressPaths::root();
+        $other = self::otherPath($stored);
+        if ($other === '') {
+            return $stored;
+        }
+        $folder = self::slashes($stored);
+        $content = ltrim(WordPressPaths::configuredContentDir(), '/');
+        $folder = $content !== '' && strpos($folder, $content . '/') === 0 ? $content
+            : (preg_match('~^wp-(?:content|admin|includes)(?=/)~', $folder, $match) === 1 ? $match[0] : '');
+        if ($folder !== '' && self::pathIsGone($root . '/' . $folder, $root, '')) {
+            return $other;
+        }
+        $own = $root . '/' . self::decode($stored);
+        $proven = $hash !== '' && @hash_file('sha256', $root . '/' . self::decode($other)) === strtolower($hash)
+            && (self::pathIsGone($own, $root, '') || (is_file($own) && !in_array(@hash_file('sha256', $own), [false, strtolower($hash)], true)));
+
+        return $proven ? $other : $stored;
+    }
+
+    /** The name that an older scan could have saved for this current name. Empty when both are the same. */
+    public static function olderName(string $path): string
+    {
+        $root = WordPressPaths::root();
+        $core = WordPressPaths::coreDir($root);
+        if ($core === $root || (WordPressPaths::corePath($path) === '' && strpos($path, self::relative(WordPressPaths::contentDir(), $root) . '/') !== 0)) {
+            return '';
+        }
+
+        return self::relative(self::renameFolder($root . '/' . self::decode($path), WordPressPaths::contentDir(), WordPressPaths::configuredContentDir()), $core);
+    }
+
+    private static function renameFolder(string $path, string $from, string $to): string
+    {
+        return $from !== $to && strpos($path, $from . '/') === 0 ? $to . substr($path, strlen($from)) : $path;
+    }
+
+    /** The existing file that an older scan could have meant with this name, relative to the site root. Otherwise empty. */
+    public static function otherPath(string $stored): string
+    {
+        $root = WordPressPaths::root();
+        $core = WordPressPaths::coreDir($root);
+        $old = $core !== $root && preg_match('~^[a-z][a-z0-9_-]*:~i', $stored) !== 1
+            ? self::renameFolder(self::absolute($stored, $core, WordPressPaths::configuredContentDir()), WordPressPaths::configuredContentDir(), WordPressPaths::contentDir()) : '';
+        if ($old === '' || strpos($old, $root . '/') !== 0) {
+            return '';
+        }
+        clearstatcache(true, $old);
+
+        return is_file($old) ? self::relative($old, $root) : '';
+    }
+
+    /**
      * True only when the file is certainly gone. An unreadable folder, a link, or an empty or missing main content
      * folder (a drive that is not mounted) gives false.
      */
@@ -122,7 +180,7 @@ final class ScanFile
             return false;
         }
         // Admin and cron requests can use different roots when WordPress has its own folder.
-        $roots = array_unique(array_filter([$root, WordPressPaths::siteRoot(), defined('ABSPATH') ? (string) ABSPATH : '']));
+        $roots = array_unique(array_filter([$root, WordPressPaths::root(), WordPressPaths::siteRoot(), defined('ABSPATH') ? (string) ABSPATH : '']));
         foreach ($roots as $candidate) {
             $candidate = rtrim(self::slashes($candidate), '/');
             $path = self::absolute($stored, $candidate, $content);
@@ -132,6 +190,15 @@ final class ScanFile
         }
 
         return true;
+    }
+
+    /** True only when no file with this name exists below this one root. */
+    public static function isGone(string $stored, string $root): bool
+    {
+        $root = rtrim(self::slashes($root), '/');
+        $path = self::absolute($stored, $root);
+
+        return $path !== '' && self::pathIsGone($path, $root, '');
     }
 
     private static function pathIsGone(string $path, string $base, string $content): bool
@@ -229,7 +296,7 @@ final class ScanFile
         $basename = strtolower(basename($path));
         $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
 
-        if ($basename === '.env' || strpos($basename, '.env.') === 0 || in_array($basename, ['.htaccess', '.user.ini', 'web.config'], true)
+        if ($basename === '.env' || strpos($basename, '.env.') === 0 || in_array($basename, ['.htaccess', '.user.ini', 'web.config', 'error_log'], true)
             || ScanRuleEngine::isPhpIniFile($basename)) {
             return true;
         }
@@ -239,7 +306,7 @@ final class ScanFile
     }
 
     /**
-     * A normal change that needs no warning: a data log or an appended PHP error log.
+     * A normal change that needs no warning: a data log or a PHP error log. The content rules still check the whole file.
      *
      * @param array<string,mixed> $file
      */
@@ -249,7 +316,15 @@ final class ScanFile
         $absolute = (string) ($file['absolute_path'] ?? '');
 
         return self::isProtectedJsonLog($path, $absolute, $hash)
-            || self::isPhpErrorLogAppend($path, $absolute, $hash, (int) ($file['size'] ?? 0), $knownHash, $knownSize);
+            || self::isPhpErrorLog($path, $absolute, $hash, (int) ($file['size'] ?? 0), $knownHash, $knownSize);
+    }
+
+    /** Cache and update folders change all the time. Their changes are normal only when every content rule passed. */
+    public static function isExpectedWhenClean(string $path): bool
+    {
+        $path = WordPressPaths::corePath($path);
+
+        return strpos($path, 'wp-content/cache/') === 0 || strpos($path, 'wp-content/upgrade/') === 0;
     }
 
     /**
@@ -274,27 +349,40 @@ final class ScanFile
         ];
     }
 
-    private static function isPhpErrorLogAppend(string $path, string $absolute, string $hash, int $size, string $knownHash, int $knownSize): bool
+    /** New entries after the known part, or a new log after rotation. Every line must have the form that PHP writes. */
+    private static function isPhpErrorLog(string $path, string $absolute, string $hash, int $size, string $knownHash, int $knownSize): bool
     {
-        if (!in_array($path, ['error_log', 'wp-admin/error_log'], true) || $knownSize < 0
-            || $size <= $knownSize || $size > 1048576 || is_link($absolute) || !is_readable($absolute)) {
+        if (!in_array(WordPressPaths::corePath($path) ?: $path, ['error_log', 'wp-admin/error_log', 'wp-content/debug.log'], true) || $size < 1 || is_link($absolute) || !is_readable($absolute)) {
             return false;
         }
-        $bytes = file_get_contents($absolute, false, null, 0, $size + 1);
-        if (!is_string($bytes) || strlen($bytes) !== $size || !hash_equals($hash, hash('sha256', $bytes))
-            || !hash_equals($knownHash, hash('sha256', substr($bytes, 0, $knownSize)))) {
+        $handle = fopen($absolute, 'rb');
+        if (!$handle) {
             return false;
         }
-        $appended = substr($bytes, $knownSize);
-        if (strpos($appended, '<') !== false || substr($appended, -1) !== "\n") {
-            return false;
-        }
-        foreach (explode("\n", rtrim($appended, "\r\n")) as $line) {
-            if (!preg_match('~^\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} [^]]{1,48}\] PHP ~', $line)) {
-                return false;
+        try {
+            $context = hash_init('sha256');
+            $appended = $knownSize >= 0 && $knownSize < $size && hash_update_stream($context, $handle, $knownSize) === $knownSize
+                && hash_equals($knownHash, hash_final(hash_copy($context)));
+            if (!$appended) {
+                $context = hash_init('sha256');
+                rewind($handle);
             }
+            $started = false;
+            while (($line = fgets($handle, 262144)) !== false) {
+                hash_update($context, $line);
+                $entry = preg_match('~^\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} [^]]{1,48}\] (?:PHP|WordPress database error) ~', $line) === 1;
+                // A fatal error continues with its stack trace on the next lines.
+                if (substr($line, -1) !== "\n" || strpos($line, '<?') !== false
+                    || (!$entry && (!$started || !preg_match('~^(?:Stack trace:|\#\d+ |  thrown in |Next )|^\r?$~', $line)))) {
+                    return false;
+                }
+                $started = true;
+            }
+
+            return $started && feof($handle) && hash_equals($hash, hash_final($context));
+        } finally {
+            fclose($handle);
         }
-        return true;
     }
 
     private static function isProtectedJsonLog(string $path, string $absolute, string $hash): bool

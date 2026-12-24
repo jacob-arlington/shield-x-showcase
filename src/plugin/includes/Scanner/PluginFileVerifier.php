@@ -13,6 +13,7 @@ use ShieldX\Support\WordPressPaths;
 
 final class PluginFileVerifier
 {
+    public const OWN_SLUG = 'xerotact-shield-x-security';
     private const EXCERPT_HEAD_LINES = 500;
     private const EXCERPT_CONTEXT_LINES = 20;
     private const EXCERPT_LINE_BYTES = 4096;
@@ -45,6 +46,12 @@ final class PluginFileVerifier
 
     /** @var array<string,array>|null Installed versions for this review only. */
     private $reviewPlugins;
+
+    /** @var array<string,bool> Plugin files whose outdated hashes this object already tried to replace. */
+    private $refreshedPlugins = [];
+
+    /** @var array<string,string> Plugin file => version of a local trust that an update made useless. */
+    private $outdatedTrust = [];
 
     /** @var array<string,bool> */
     private $temporaryWorkspaceRoots;
@@ -484,6 +491,67 @@ final class PluginFileVerifier
             throw new \RuntimeException($guardError);
         }
 
+        return $this->prepareOfficialHashes($slug, $force);
+    }
+
+    /**
+     * After a normal update, prepare the hashes of the new version when the owner had prepared the old one. The package
+     * is downloaded and checked as before, so a changed file still does not match.
+     *
+     * @param array<string,mixed> $entry
+     * @param array<string,mixed> $plugin
+     * @return array<string,mixed>
+     */
+    private function currentEntry(array $entry, array $plugin): array
+    {
+        $file = (string) ($plugin['plugin_file'] ?? '');
+        $version = (string) ($plugin['version'] ?? '');
+        if (($entry['source'] ?? '') !== 'wordpress.org' || empty($entry['hashes']) || $version === ''
+            || (string) ($entry['version'] ?? '') === $version || isset($this->refreshedPlugins[$file])) {
+            return $entry;
+        }
+        // Scheduled and command-line scans have no signed-in administrator.
+        $background = (defined('WP_CLI') && WP_CLI) || (function_exists('wp_doing_cron') && wp_doing_cron());
+        if (!$background && $this->adminReadGuard() !== '') {
+            return $entry;
+        }
+        $this->refreshedPlugins[$file] = true;
+        // A scan runs in many requests. Do not repeat a failed download in each one.
+        $retryKey = 'shieldx_plugin_hashes_retry_' . substr(sha1($file . '|' . $version), 0, 16);
+        if (function_exists('get_transient') && get_transient($retryKey)) {
+            return $entry;
+        }
+        // Set before the download: a server that stops the request must not stop every later scan step in the same way.
+        if (function_exists('set_transient')) {
+            set_transient($retryKey, 1, 900);
+        }
+        try {
+            return $this->prepareOfficialHashes((string) $plugin['slug'], false);
+        } catch (\Throwable $error) {
+            return $entry;
+        }
+    }
+
+    /**
+     * Versions of the saved hashes and of the installed plugin, when an update made the hashes useless.
+     *
+     * @return array{}|array{string,string}
+     */
+    public function outdatedHashVersions(string $path): array
+    {
+        $plugin = $this->installedPluginForPath($this->pluginPath($this->sanitizeRelativePath($path)));
+        $entry = $plugin === [] ? [] : $this->recordFor((array) ($this->readState()['plugins'] ?? []), $plugin);
+        $saved = empty($entry['hashes']) ? ($this->outdatedTrust[(string) ($plugin['plugin_file'] ?? '')] ?? '') : (string) ($entry['version'] ?? '');
+        $installed = (string) ($plugin['version'] ?? '');
+
+        return $saved === '' || $installed === '' || $saved === $installed ? [] : [$saved, $installed];
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function prepareOfficialHashes(string $slug, bool $force): array
+    {
         $slug = $this->sanitizeSlug($slug);
         $plugin = $this->installedPluginBySlug($slug);
         if (empty($plugin)) {
@@ -578,6 +646,7 @@ final class PluginFileVerifier
         if (empty($plugin)) {
             throw new \InvalidArgumentException('The requested plugin is not installed or is not eligible for plugin comparison.');
         }
+        $this->assertLocalTrustAllowed($plugin);
 
         $version = (string) ($plugin['version'] ?? '');
         if ($version === '') {
@@ -672,6 +741,7 @@ final class PluginFileVerifier
         if (empty($plugin)) {
             throw new \InvalidArgumentException('The requested plugin is not installed or is not eligible for plugin comparison.');
         }
+        $this->assertLocalTrustAllowed($plugin);
 
         $version = (string) ($plugin['version'] ?? '');
         if ($version === '') {
@@ -711,6 +781,27 @@ final class PluginFileVerifier
         return $entry;
     }
 
+    /** Why SHIELD-X does not offer local trust for its own files. */
+    public static function ownTrustMessage(): string
+    {
+        return __('SHIELD-X cannot trust its own files this way, because a changed copy could approve itself. Use Refresh official plugins.', 'xerotact-shield-x-security');
+    }
+
+    /** @param array<string,mixed> $plugin */
+    private function isOwnPlugin(array $plugin): bool
+    {
+        return (string) ($plugin['install_dir'] ?? '') === self::OWN_SLUG;
+    }
+
+    /** @param array<string,mixed> $plugin */
+    private function assertLocalTrustAllowed(array $plugin): void
+    {
+        if ($this->isOwnPlugin($plugin)) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The admin page escapes the message.
+            throw new \InvalidArgumentException(self::ownTrustMessage());
+        }
+    }
+
     /**
      * @param array<string,mixed> $file
      */
@@ -724,6 +815,7 @@ final class PluginFileVerifier
     /** Compare the scanned digest with the installed version's prepared official checksums. */
     public function reviewChecksum(string $path, string $hash): string
     {
+        $path = $this->pluginPath($path);
         if (!preg_match('~^wp-content/plugins/([^/]+)(/|$)~D', $path, $match)) {
             return 'unexpected';
         }
@@ -756,8 +848,9 @@ final class PluginFileVerifier
     public function isOfficialPluginMatch(string $path, string $localHash = '', bool $requireWordPressOrg = false): bool
     {
         $path = $this->sanitizeRelativePath($path);
+        $plain = $this->pluginPath($path);
         // Read-only verification is separate from self-repair eligibility.
-        if (strpos($path, 'wp-content/plugins/xerotact-shield-x-security/') === 0) {
+        if (strpos($plain, 'wp-content/plugins/' . self::OWN_SLUG . '/') === 0) {
             $requireWordPressOrg = true;
         } elseif (!$this->isPluginPath($path)) {
             return false;
@@ -773,7 +866,7 @@ final class PluginFileVerifier
             return false;
         }
 
-        $plugin = $this->installedPluginForPath($path);
+        $plugin = $this->installedPluginForPath($plain);
         $slug = (string) ($plugin['slug'] ?? '');
         $version = (string) ($plugin['version'] ?? '');
         if ($slug === '' || $version === '') {
@@ -782,7 +875,7 @@ final class PluginFileVerifier
 
         $state = $this->readState();
         $plugins = isset($state['plugins']) && is_array($state['plugins']) ? $state['plugins'] : [];
-        $entry = $this->recordFor($plugins, $plugin);
+        $entry = $this->currentEntry($this->recordFor($plugins, $plugin), $plugin);
         if ($requireWordPressOrg && ($entry['source'] ?? '') !== 'wordpress.org') {
             return false;
         }
@@ -790,7 +883,7 @@ final class PluginFileVerifier
             return false;
         }
 
-        $expected = isset($entry['hashes'][$path]) && is_string($entry['hashes'][$path]) ? strtolower($entry['hashes'][$path]) : '';
+        $expected = isset($entry['hashes'][$plain]) && is_string($entry['hashes'][$plain]) ? strtolower($entry['hashes'][$plain]) : '';
 
         return $expected !== '' && hash_equals($expected, $localHash);
     }
@@ -802,9 +895,10 @@ final class PluginFileVerifier
     {
         $path = $this->sanitizeRelativePath($path);
         $eligible = $this->isPluginPath($path);
+        $plain = $this->pluginPath($path);
         $localPath = $this->rootDir . '/' . $path;
         $localExists = $path !== '' && is_file($localPath);
-        $plugin = $eligible ? $this->installedPluginForPath($path) : [];
+        $plugin = $eligible ? $this->installedPluginForPath($plain) : [];
         $slug = (string) ($plugin['slug'] ?? '');
         $version = (string) ($plugin['version'] ?? '');
         $entry = [];
@@ -820,7 +914,7 @@ final class PluginFileVerifier
         }
 
         $localHash = $localExists && $includeLocalContent ? (string) hash_file('sha256', $localPath) : '';
-        $cleanHash = isset($entry['hashes'][$path]) && is_string($entry['hashes'][$path]) ? strtolower($entry['hashes'][$path]) : '';
+        $cleanHash = isset($entry['hashes'][$plain]) && is_string($entry['hashes'][$plain]) ? strtolower($entry['hashes'][$plain]) : '';
         $cleanExists = preg_match('/^[a-f0-9]{64}$/', $cleanHash) === 1;
         $matches = $localExists && $cleanExists && $localHash !== '' && hash_equals($cleanHash, strtolower($localHash));
         $firstChangedLine = null;
@@ -834,7 +928,7 @@ final class PluginFileVerifier
 
         if ($includeLocalContent && $this->isTextCandidate($path) && $localExists && $cleanExists) {
             try {
-                $textCompare = $this->compareWithTransientOfficialSource($entry, $plugin, $path, $localPath, $cleanHash);
+                $textCompare = $this->compareWithTransientOfficialSource($entry, $plugin, $plain, $localPath, $cleanHash);
                 if (!empty($textCompare)) {
                     $textComparable = true;
                     $firstChangedLine = $textCompare['first_changed_line'];
@@ -880,12 +974,18 @@ final class PluginFileVerifier
 
     public function isPluginPath(string $path): bool
     {
-        $path = $this->sanitizeRelativePath($path);
+        $path = $this->pluginPath($this->sanitizeRelativePath($path));
         if (strpos($path, 'wp-content/plugins/') !== 0) {
             return false;
         }
 
         return strpos($path, 'wp-content/plugins/xerotact-shield-x-security/') !== 0;
+    }
+
+    /** Plugin records start with wp-content. WordPress can have its own folder below the site root. */
+    private function pluginPath(string $path): string
+    {
+        return WordPressPaths::normalizeDirectory($this->rootDir) === WordPressPaths::root() ? WordPressPaths::corePath($path) : $path;
     }
 
     /**
@@ -1008,6 +1108,12 @@ final class PluginFileVerifier
      */
     private function recordFor(array $records, array $plugin): array
     {
+        if ($this->isOwnPlugin($plugin)) {
+            // An earlier release could save local trust for SHIELD-X itself. It never counted, so it must not block the official hashes.
+            $records = array_filter($records, static function ($record): bool {
+                return is_array($record) && ($record['source'] ?? '') === 'wordpress.org';
+            });
+        }
         $file = (string) ($plugin['plugin_file'] ?? '');
         $record = $records[(string) ($plugin['slug'] ?? '')] ?? null;
         if (is_array($record) && in_array((string) ($record['plugin_file'] ?? ''), ['', $file], true)) {
@@ -2372,7 +2478,13 @@ final class PluginFileVerifier
             // The approval belongs to the plugin file it names, whatever its key was then.
             $file = (string) ($entry['plugin_file'] ?? '');
             $version = $file === '' ? ($versions[$slug] ?? null) : ($byFile[$file]['version'] ?? null);
+            if ($slug === self::OWN_SLUG || strpos($file, self::OWN_SLUG . '/') === 0) {
+                continue;
+            }
             if ($version !== $entry['version']) {
+                if ($file !== '') {
+                    $this->outdatedTrust[$file] = (string) $entry['version'];
+                }
                 continue;
             }
 

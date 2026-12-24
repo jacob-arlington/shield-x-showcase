@@ -71,11 +71,15 @@ final class IncidentTimeline
         usort($events, [self::class, 'newestFirst']);
 
         $totalAvailable = count($events);
-        $categoryCounts = $this->counts($events, 'category');
-        $severityCounts = $this->counts($events, 'severity');
+        // A request that a firewall rule blocked has two events. Count it once.
+        $counted = array_filter($events, static function (array $event): bool {
+            return empty($event['followup']);
+        });
+        $categoryCounts = $this->counts($counted, 'category');
+        $severityCounts = $this->counts($counted, 'severity');
         $events = self::limitWithVisitQuota($events, $limit);
         foreach ($events as $index => $event) {
-            unset($events[$index]['audit_order']);
+            unset($events[$index]['audit_order'], $events[$index]['followup']);
         }
 
         $summary = [
@@ -471,6 +475,7 @@ final class IncidentTimeline
                 $event = $this->auditRecordToEvent($record);
                 if ($event !== null && (!$since || ($event['timestamp'] >= $since && $event['timestamp'] <= $until))) {
                     $event['audit_order'] = count($events);
+                    $event['followup'] = WafTrendClassifier::isFollowupBlock((string) ($record['event'] ?? ''), (array) ($record['context'] ?? []));
                     $events[] = $event;
                 }
             }

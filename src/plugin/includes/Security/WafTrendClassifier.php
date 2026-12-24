@@ -76,7 +76,7 @@ final class WafTrendClassifier
     /**
      * A rule-enforced request records the original match and a follow-up block
      * event. The follow-up remains in the audit log, but must not become a
-     * second hit or action in durable trend counters.
+     * second hit or action in any firewall statistic.
      *
      * @param array<string,mixed> $context
      */
@@ -88,7 +88,7 @@ final class WafTrendClassifier
 
         $reason = strtolower(trim((string) ($context['reason'] ?? '')));
 
-        return in_array($reason, ['rule_match', 'temporary_rule_match'], true)
+        return in_array($reason, ['rule_match', 'temporary_rule_match', 'body_inspection_limit', 'challenge_unavailable'], true)
             && !empty($context['rules']);
     }
 }

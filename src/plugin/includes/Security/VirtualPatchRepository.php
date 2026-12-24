@@ -820,7 +820,7 @@ final class VirtualPatchRepository
         }
         $version = $this->installedVersion((string) ($component['type'] ?? ''), (string) ($component['slug'] ?? ''));
 
-        return $version !== '' && version_compare($version, $fixedIn, '>=');
+        return $version !== '' && VirtualPatchVersionMatcher::compare($version, $fixedIn, '>=');
     }
 
     private function installedVersion(string $type, string $slug): string

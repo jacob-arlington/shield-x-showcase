@@ -2576,12 +2576,15 @@ final class Lockdown
             return [];
         }
 
+        // WordPress can have its own folder below the site root.
+        $core = WordPressPaths::coreDir($this->rootDir);
         $targets = [
-            [$this->rootDir . '/wp-admin', $this->rootDir, true],
-            [$this->rootDir . '/wp-includes', $this->rootDir, true],
+            [$core . '/wp-admin', $this->rootDir, true],
+            [$core . '/wp-includes', $this->rootDir, true],
             [$this->configuredPluginDirectory(), '', true],
             [$this->configuredThemeDirectory(), '', true],
             [$this->contentDir . '/mu-plugins', $this->contentDir, true],
+            [$core . '/wp-config.php', $this->rootDir, false],
             [$this->rootDir . '/wp-config.php', $this->rootDir, false],
         ];
         $clean = [];
@@ -3418,9 +3421,10 @@ final class Lockdown
     private function permissionFixTargets(string $scopeId): array
     {
         $content = $this->contentDir;
+        $core = WordPressPaths::coreDir($this->rootDir);
         $map = [
-            'core-admin' => [$this->rootDir . '/wp-admin'],
-            'core-includes' => [$this->rootDir . '/wp-includes'],
+            'core-admin' => [$core . '/wp-admin'],
+            'core-includes' => [$core . '/wp-includes'],
             'plugins' => [$content . '/plugins'],
             'themes' => [$content . '/themes'],
             'uploads' => [$content . '/uploads'],
@@ -3446,21 +3450,22 @@ final class Lockdown
         $targets = [];
 
         try {
-            $iterator = new \DirectoryIterator($this->rootDir);
-            foreach ($iterator as $item) {
-                if ($item->isDot()) {
-                    continue;
-                }
-
-                if ($item->isFile() || $item->isLink()) {
-                    $path = $this->normalizeAbsolute($item->getPathname());
-                    // wp-config.php is commonly hardened to 0600/0640. The
-                    // default repair scope must never make it world-readable.
-                    if (strtolower(basename($path)) === 'wp-config.php') {
+            foreach (array_unique([$this->rootDir, WordPressPaths::coreDir($this->rootDir)]) as $directory) {
+                foreach (new \DirectoryIterator($directory) as $item) {
+                    if ($item->isDot()) {
                         continue;
                     }
 
-                    $targets[] = $path;
+                    if ($item->isFile() || $item->isLink()) {
+                        $path = $this->normalizeAbsolute($item->getPathname());
+                        // wp-config.php is commonly hardened to 0600/0640. The
+                        // default repair scope must never make it world-readable.
+                        if (strtolower(basename($path)) === 'wp-config.php') {
+                            continue;
+                        }
+
+                        $targets[] = $path;
+                    }
                 }
             }
         } catch (\Throwable $error) {

@@ -10,6 +10,7 @@ defined('ABSPATH') || exit;
 
 use ShieldX\Core\AddonPackageVerifier;
 use ShieldX\Scanner\PluginFileVerifier;
+use ShieldX\Scanner\ScanFile;
 use ShieldX\Scanner\ScanRuleEngine;
 use ShieldX\Scanner\ScannerRemediation;
 use ShieldX\Storage\FileStorage;
@@ -132,7 +133,7 @@ final class FileShadowCopyManager
             return $this->result(false, 'The selected file change could not be tracked.', $path);
         }
 
-        $index = $this->index();
+        $index = $this->withoutOlderName($this->index(), $path);
         $item = isset($index[$path]) && is_array($index[$path]) ? $index[$path] : $this->emptyItem($path);
         $shadowAvailable = !empty($item['shadow_available']) && is_file($this->shadowPath($path));
         if ((string) ($item['trusted_hash'] ?? '') === '') {
@@ -714,7 +715,7 @@ final class FileShadowCopyManager
             return $this->result(false, 'Could not write the shadow copy.', $path);
         }
 
-        $index = $this->index();
+        $index = $this->withoutOlderName($this->index(), $path, false);
         $previous = isset($index[$path]) && is_array($index[$path]) ? $index[$path] : null;
         $item = $this->trustedItem($path, $previous, $hash, $this->fileSize($source),
             (string) ($metadata['modified_at'] ?? $this->fileModifiedAt($source)), $userId, $reason);
@@ -722,6 +723,38 @@ final class FileShadowCopyManager
         $this->writeIndex($index);
 
         return $this->result(true, 'Trusted shadow copy updated.', $path, ['item' => $item]);
+    }
+
+    /**
+     * Older scans outside the admin area could save this file relative to the WordPress folder. Continue that entry.
+     *
+     * @param array<string,array<string,mixed>> $index
+     * @return array<string,array<string,mixed>>
+     */
+    private function withoutOlderName(array $index, string $path, bool $keepCopy = true): array
+    {
+        $older = $this->rootPath() === WordPressPaths::root() ? ScanFile::olderName($path) : '';
+        $item = $older !== '' && $older !== $path ? ($index[$older] ?? null) : null;
+        if (!is_array($item) || ScanFile::currentPath($older, (string) ($item['current_hash'] ?? '')) !== $path) {
+            return $index;
+        }
+        if (!isset($index[$path])) {
+            $trusted = $this->sanitizeHash((string) ($item['trusted_hash'] ?? ''));
+            $copy = $this->shadowPath($older);
+            if ($keepCopy && $trusted !== '' && is_file($copy)) {
+                $target = $this->shadowPath($path, true);
+                $this->ensureDirectory(dirname($target));
+                $item['shadow_available'] = $this->publishShadow($copy, $target, $trusted);
+            } else {
+                $item['shadow_available'] = false;
+            }
+            $item['path'] = $path;
+            $item['shadow_path'] = $this->shadowPath($path);
+            $index[$path] = $item;
+        }
+        unset($index[$older]);
+
+        return $index;
     }
 
     private function publishShadow(string $source, string $shadow, string $hash): bool

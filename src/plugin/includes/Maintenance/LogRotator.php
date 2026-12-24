@@ -1363,9 +1363,25 @@ final class LogRotator
     /**
      * @return \Generator<int,\SplFileInfo>
      */
-    private function cleanupEntries(string $directory, array &$cursor, int $depth = 0): \Generator
+    private function cleanupEntries(string $directory, array &$cursor, int &$unreadable, int $depth = 0): \Generator
     {
-        $entries = new \FilesystemIterator($directory, \FilesystemIterator::SKIP_DOTS);
+        try {
+            // Without search permission, a folder can be listed but its entries cannot be checked.
+            if ($depth > 0 && DIRECTORY_SEPARATOR === '/' && !is_executable($directory)) {
+                throw new \UnexpectedValueException('Directory cannot be searched.');
+            }
+            $entries = new \FilesystemIterator($directory, \FilesystemIterator::SKIP_DOTS);
+        } catch (\UnexpectedValueException $error) {
+            if ($depth === 0) {
+                throw $error;
+            }
+            // One closed folder must not keep the folders after it from being cleaned.
+            if (is_dir($directory)) {
+                ++$unreadable;
+            }
+            unset($cursor[$depth]);
+            return;
+        }
         $offset = max(0, (int) ($cursor[$depth]['offset'] ?? 0));
         if ($offset > 0) {
             $entries->seek($offset);
@@ -1380,7 +1396,12 @@ final class LogRotator
             $entries->next();
             if (!$item->isLink() && (!$item->isDir() || !$this->shouldSkipTemporaryCleanupDirectory($path))) {
                 if ($item->isDir()) {
-                    yield from $this->cleanupEntries($path, $cursor, $depth + 1);
+                    $before = $unreadable;
+                    yield from $this->cleanupEntries($path, $cursor, $unreadable, $depth + 1);
+                    if ($unreadable > $before && !is_readable($path)) {
+                        ++$offset;
+                        continue;
+                    }
                 }
                 yield $item;
             }
@@ -1432,8 +1453,9 @@ final class LogRotator
         $previous = $this->settings ? $this->settings->lastTempCleanup() : [];
         $cursor = ($previous['root'] ?? '') === $root && is_array($previous['cursor'] ?? null)
             ? $previous['cursor'] : [];
+        $unreadable = $cursor !== [] ? max(0, (int) ($previous['unreadable_directories'] ?? 0)) : 0;
         try {
-            foreach ($this->cleanupEntries($root, $cursor) as $item) {
+            foreach ($this->cleanupEntries($root, $cursor, $unreadable) as $item) {
                 if (!$item instanceof \SplFileInfo) {
                     continue;
                 }
@@ -1479,7 +1501,7 @@ final class LogRotator
             $truncated = true;
         }
 
-        $failed = $failedFiles + $failedDirectories;
+        $failed = $failedFiles + $failedDirectories + $unreadable;
         $result = [
             'status' => $truncated ? 'partial' : ($failed > 0 ? 'completed_with_warnings' : 'completed'),
             'cursor' => $truncated ? $cursor : [],
@@ -1492,11 +1514,13 @@ final class LogRotator
             'deleted_directories' => $deletedDirectories,
             'failed_files' => $failedFiles,
             'failed_directories' => $failedDirectories,
+            'unreadable_directories' => $unreadable,
             'truncated' => $truncated,
             'min_age_seconds' => self::TEMP_CLEANUP_MIN_AGE_SECONDS,
             'deleted' => $deleted,
-            'message' => $truncated ? 'Temporary cleanup is incomplete. Run it again to continue.'
-                : ($failed > 0 ? 'Temporary cleanup completed with warnings.' : 'Temporary cleanup completed.'),
+            'message' => trim(($truncated ? 'Temporary cleanup is incomplete. Run it again to continue.'
+                : ($failed > 0 ? 'Temporary cleanup completed with warnings.' : 'Temporary cleanup completed.'))
+                . ' ' . self::unreadableDirectoriesMessage($unreadable)),
         ];
         $this->recordTempCleanup($result);
         $this->logTempCleanupResult($result);
@@ -1537,8 +1561,9 @@ final class LogRotator
         $previous = $this->settings ? $this->settings->lastTempCleanup() : [];
         $cursor = ($previous['root'] ?? '') === $root && is_array($previous['cursor'] ?? null)
             ? $previous['cursor'] : [];
+        $unreadable = $cursor !== [] ? max(0, (int) ($previous['unreadable_directories'] ?? 0)) : 0;
         try {
-            foreach ($this->cleanupEntries($root, $cursor) as $item) {
+            foreach ($this->cleanupEntries($root, $cursor, $unreadable) as $item) {
                 if ($scannedEntries >= self::TEMP_CLEANUP_MAX_ENTRIES) {
                     $truncated = true;
                     break;
@@ -1577,12 +1602,28 @@ final class LogRotator
             'candidate_files' => $candidateFiles,
             'candidate_bytes' => $candidateBytes,
             'candidate_directories' => $candidateDirectories,
+            'unreadable_directories' => $unreadable,
             'truncated' => $truncated,
             'min_age_seconds' => self::TEMP_CLEANUP_MIN_AGE_SECONDS,
             'targets' => $this->temporaryCleanupTargets(),
             'items' => $items,
-            'message' => 'Temporary cleanup preview completed.',
+            'message' => trim('Temporary cleanup preview completed. ' . self::unreadableDirectoriesMessage($unreadable)),
         ];
+    }
+
+    /** The folders are skipped, so cleanup can finish without them. */
+    public static function unreadableDirectoriesMessage(int $count): string
+    {
+        return $count < 1 ? '' : sprintf(
+            /* translators: %d: number of folders that PHP could not open. */
+            _n(
+                '%d folder could not be read and was skipped. Check its permissions or owner.',
+                '%d folders could not be read and were skipped. Check their permissions or owner.',
+                $count,
+                'xerotact-shield-x-security'
+            ),
+            $count
+        );
     }
 
     /**
@@ -2898,10 +2939,11 @@ final class LogRotator
             'deleted_directories' => (int) ($result['deleted_directories'] ?? 0),
             'failed_files' => (int) ($result['failed_files'] ?? 0),
             'failed_directories' => (int) ($result['failed_directories'] ?? 0),
+            'unreadable_directories' => (int) ($result['unreadable_directories'] ?? 0),
             'truncated' => !empty($result['truncated']),
         ];
 
-        $level = ((int) $context['failed_files'] + (int) $context['failed_directories']) > 0 ? 'warning' : 'info';
+        $level = ((int) $context['failed_files'] + (int) $context['failed_directories'] + (int) $context['unreadable_directories']) > 0 ? 'warning' : 'info';
         $event = $level === 'warning' ? 'log_rotation.temp_cleanup_warning' : 'log_rotation.temp_cleanup_completed';
 
         if ($level === 'warning') {

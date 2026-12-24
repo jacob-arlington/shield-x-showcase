@@ -4049,6 +4049,443 @@ final class MaintenanceTest extends TestCase
         return [$manager, $target, $wpdb];
     }
 
+    private function requirePermissionChecks(string $path): void
+    {
+        clearstatcache();
+        if (is_readable($path)) {
+            self::markTestSkipped('Requires file permissions to be enforced.');
+        }
+    }
+
+    public function testUnreadableFileIsNamedAndTheSamePointCompletesAfterPermissionsAreFixed(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        file_put_contents($target . '/one.php', 'one');
+        file_put_contents($target . '/storage-write.php', 'locked');
+        chmod($target . '/storage-write.php', 0000);
+        try {
+            $this->requirePermissionChecks($target . '/storage-write.php');
+            $job = $manager->create('manual', [], 7, true, true);
+            self::assertSame('paused', $job['status']);
+            foreach (['message', 'paused_reason'] as $field) {
+                self::assertStringContainsString('cannot read wp-content/plugins/demo/storage-write.php', $job[$field]);
+                self::assertStringContainsString('permissions', $job[$field]);
+                self::assertStringNotContainsString('storage becomes available', $job[$field]);
+            }
+            self::assertSame([], $manager->completedLocalManifest($job['restore_id']));
+        } finally {
+            chmod($target . '/storage-write.php', 0600);
+        }
+        self::assertSame('running', $manager->resumeProgressiveCreate($job['restore_id'])['status']);
+        $done = $manager->runProgressiveCreateBatch($job['restore_id']);
+        self::assertSame('completed', $done['status']);
+        self::assertSame(2, $done['files']);
+        file_put_contents($target . '/storage-write.php', 'changed');
+        self::assertTrue($manager->restore($job['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('locked', file_get_contents($target . '/storage-write.php'));
+    }
+
+    public function testStoppedBatchFromTheDiskQueueLosesNoFilesWhenItResumes(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        // The disk queue is read from the end of the listing. The PHP files are reached in the second batch.
+        for ($i = 0; $i < 10010; ++$i) {
+            touch($target . '/' . ($i < 2600 ? 'z' : 'a') . $i . '.jpg');
+        }
+        foreach (['x', 'y', 'yy'] as $name) {
+            file_put_contents($target . '/' . $name . '.php', $name);
+        }
+        mkdir($target . '/yyy');
+        file_put_contents($target . '/yyy/deep.php', 'deep');
+        $previous = $GLOBALS['wp_filesystem'] ?? null;
+        $GLOBALS['wp_filesystem'] = new class {
+            public $full = true;
+            public function copy($source, $destination, $overwrite, $mode): bool
+            {
+                return !($this->full && basename($source) === 'y.php')
+                    && (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
+            }
+            public function put_contents($path, $contents, $mode = false): bool
+            {
+                return (new \ShieldX_Test_Filesystem())->put_contents($path, $contents, $mode);
+            }
+        };
+        try {
+            $job = $manager->startProgressiveCreate('manual', [], 7, false, true);
+            while ($job['status'] === 'running') {
+                $job = $manager->runProgressiveCreateBatch($job['restore_id'], 2500, 20);
+            }
+            self::assertSame('paused', $job['status'], $job['message']);
+            $GLOBALS['wp_filesystem']->full = false;
+            $job = $manager->resumeProgressiveCreate($job['restore_id']);
+            while ($job['status'] === 'running') {
+                $job = $manager->runProgressiveCreateBatch($job['restore_id'], 2500, 20);
+            }
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previous;
+        }
+        self::assertSame('completed', $job['status']);
+        $files = array_column($manager->completedLocalManifest($job['restore_id'])['files'], 'relative_path');
+        sort($files);
+        self::assertSame([
+            'wp-content/plugins/demo/x.php', 'wp-content/plugins/demo/y.php',
+            'wp-content/plugins/demo/yy.php', 'wp-content/plugins/demo/yyy/deep.php',
+        ], $files);
+    }
+
+    public function testDiskQueuePausedByAnEarlierVersionFailsInsteadOfLosingFiles(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        file_put_contents($target . '/one.php', 'one');
+        $job = $manager->startProgressiveCreate('manual', [], 7, false, true);
+        $id = $job['restore_id'];
+        $read = new \ReflectionMethod($manager, 'readRestoreJob');
+        $write = new \ReflectionMethod($manager, 'writeRestoreJob');
+        if (PHP_VERSION_ID < 80100) {
+            $read->setAccessible(true);
+            $write->setAccessible(true);
+        }
+        // Version 2.7.13 saved the queue without its size.
+        $state = ['status' => 'paused', 'phase' => 'files', 'pending_paths' => [], 'pending_paths_external' => true,
+            'pending_queue_path' => $job['path'] . '/pending.paths.jsonl', 'pending_queue_entries' => 1] + $read->invoke($manager, $id);
+        file_put_contents($state['pending_queue_path'], json_encode($target . '/one.php') . "\n");
+        self::assertTrue($write->invoke($manager, $id, $state));
+
+        $resumed = $manager->resumeProgressiveCreate($id);
+        self::assertSame('failed', $resumed['status']);
+        self::assertStringContainsString('Start a new restore point', $resumed['message']);
+        self::assertSame('failed', $manager->runProgressiveCreateBatch($id)['status']);
+        self::assertSame([], $manager->completedLocalManifest($id));
+
+        // The same job with a recorded size is complete and continues.
+        clearstatcache();
+        self::assertTrue($write->invoke($manager, $id, ['pending_queue_size' => filesize($state['pending_queue_path'])] + $state));
+        self::assertSame('running', $manager->resumeProgressiveCreate($id)['status']);
+        self::assertSame('completed', $manager->runProgressiveCreateBatch($id)['status']);
+    }
+
+    public function testResumedPointUsesTheCurrentStorageFolder(): void
+    {
+        [$manager, $target, $wpdb] = $this->restorePlanFixture();
+        // A base with more than 1,000 files uses an index on disk.
+        for ($i = 0; $i < 1010; ++$i) {
+            file_put_contents($target . '/base' . $i . '.php', (string) $i);
+        }
+        self::assertSame('completed', $manager->create('manual', [], 7, false)['status']);
+        for ($i = 0; $i < 600; ++$i) {
+            file_put_contents($target . '/more' . $i . '.php', (string) $i);
+        }
+        $job = $manager->startProgressiveCreate('manual', [], 7, false);
+        for ($batch = 0; $batch < 300 && $job['status'] === 'running' && $job['files'] === 0; ++$batch) {
+            $job = $manager->runProgressiveCreateBatch($job['restore_id'], 100, 20);
+        }
+        self::assertSame('running', $job['status']);
+        self::assertGreaterThan(0, $job['files']);
+        self::assertStringContainsString('/backups/', $this->restoreJob($manager, $job['restore_id'])['base_file_index_path']);
+
+        rename($this->baseDir . '/backups', $this->baseDir . '/moved');
+        $storage = new FileStorage($this->baseDir . '/moved');
+        $storage->ensure();
+        $policy = new RestorePointSettings(['default_paths' => [$target], 'retention_count' => 10]);
+        $manager = new RestorePointManager($storage, new DatabaseBackupManager($wpdb, $storage), $this->baseDir . '/site', $policy);
+        for ($batch = 0; $batch < 300 && $job['status'] === 'running'; ++$batch) {
+            $job = $manager->runProgressiveCreateBatch($job['restore_id'], 100, 20);
+        }
+        self::assertSame('completed', $job['status'], $job['message']);
+        self::assertDirectoryDoesNotExist($this->baseDir . '/backups');
+        file_put_contents($target . '/more5.php', 'changed');
+        self::assertTrue($manager->restore($job['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('5', file_get_contents($target . '/more5.php'));
+    }
+
+    private function restoreJob(RestorePointManager $manager, string $id): array
+    {
+        $read = new \ReflectionMethod($manager, 'readRestoreJob');
+        if (PHP_VERSION_ID < 80100) {
+            $read->setAccessible(true);
+        }
+
+        return $read->invoke($manager, $id);
+    }
+
+    public function testFileDeletedDuringCopyIsRecordedAsAbsentAndDoesNotStopTheBackup(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        file_put_contents($target . '/gone.php', 'old');
+        file_put_contents($target . '/kept.php', 'kept');
+        $previous = $GLOBALS['wp_filesystem'] ?? null;
+        $GLOBALS['wp_filesystem'] = new class {
+            public function copy($source, $destination, $overwrite, $mode): bool
+            {
+                if (basename($source) === 'gone.php') {
+                    file_put_contents($destination, 'ol');
+                    unlink($source);
+                    return false;
+                }
+                return (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
+            }
+            public function put_contents($path, $contents, $mode = false): bool
+            {
+                return (new \ShieldX_Test_Filesystem())->put_contents($path, $contents, $mode);
+            }
+        };
+        try {
+            $point = $manager->create('manual', [], 7, true, true);
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previous;
+        }
+        self::assertSame('completed', $point['status'], $point['message']);
+        $existed = array_column($manager->completedLocalManifest($point['restore_id'])['files'], 'existed', 'relative_path');
+        self::assertFalse($existed['wp-content/plugins/demo/gone.php']);
+        self::assertTrue($existed['wp-content/plugins/demo/kept.php']);
+        self::assertFileDoesNotExist($point['path'] . '/files/wp-content/plugins/demo/gone.php.shieldx-snapshot');
+        self::assertTrue($manager->recoveryReady($point['restore_id']));
+    }
+
+    private function createLatinName(string $path, bool $directory = false): void
+    {
+        if (!($directory ? @mkdir($path) : @file_put_contents($path, 'latin') !== false)
+            || !in_array(basename($path), (array) scandir(dirname($path)), true)) {
+            self::markTestSkipped('Requires a filesystem that keeps names as bytes.');
+        }
+    }
+
+    public function testNameThatIsNotUtf8IsReportedInsteadOfSavedWrong(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        for ($i = 0; $i < 25; ++$i) {
+            file_put_contents($target . '/a' . $i . '.php', 'x');
+        }
+        $this->createLatinName($target . "/r\xE9sum\xE9", true);
+        file_put_contents($target . "/r\xE9sum\xE9/index.php", 'deep');
+        // The name is carried over between small batches here.
+        $job = $manager->startProgressiveCreate('manual', [], 7, false, true);
+        while ($job['status'] === 'running') {
+            $job = $manager->runProgressiveCreateBatch($job['restore_id'], 10, 5);
+        }
+        self::assertSame('failed', $job['status']);
+        self::assertStringContainsString('wp-content/plugins/demo/r\\xE9sum\\xE9/index.php', $job['message']);
+        self::assertStringContainsString('Rename', $job['message']);
+        self::assertSame([], $manager->completedLocalManifest($job['restore_id']));
+        self::assertNotFalse(json_encode($job));
+    }
+
+    public function testExcludedFilesWithOldNamesDoNotStopTheBackup(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        for ($i = 0; $i < 25; ++$i) {
+            file_put_contents($target . '/a' . $i . '.php', 'x');
+        }
+        $this->createLatinName($target . "/r\xE9sum\xE9", true);
+        file_put_contents($target . "/r\xE9sum\xE9/caf\xE9.jpg", 'image');
+        file_put_contents($target . "/caf\u{e9}.php", 'utf8');
+        $job = $manager->startProgressiveCreate('manual', [], 7, false, true);
+        while ($job['status'] === 'running') {
+            $job = $manager->runProgressiveCreateBatch($job['restore_id'], 10, 5);
+        }
+        self::assertSame('completed', $job['status'], $job['message']);
+        $files = $manager->completedLocalManifest($job['restore_id'])['files'];
+        self::assertCount(26, $files);
+        self::assertSame([true], array_values(array_unique(array_column($files, 'existed'))));
+        self::assertTrue($manager->restore($job['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('image', file_get_contents($target . "/r\xE9sum\xE9/caf\xE9.jpg"));
+    }
+
+    /** @return array<int,array<string,mixed>> */
+    private function storedPoints(RestorePointManager $manager): array
+    {
+        $points = [];
+        foreach (FileStorage::restoreManifests($manager->restoreDirectory()) as $file) {
+            $points[basename(dirname($file))] = json_decode((string) file_get_contents($file), true);
+        }
+        return $points;
+    }
+
+    public function testCountRetentionStartsNewChainsSoOldPointsExpire(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(3);
+        $modes = [];
+        for ($i = 1; $i <= 10; ++$i) {
+            file_put_contents($target . '/one.php', 'version ' . $i);
+            $last = $manager->create('scheduled_restore_point');
+            self::assertTrue($last['ok']);
+            $points = $this->storedPoints($manager);
+            $modes[] = $points[$last['restore_id']]['snapshot_mode'];
+            self::assertGreaterThanOrEqual(min($i, 3), count($points));
+            self::assertLessThanOrEqual(5, count($points));
+            foreach ($points as $point) {
+                self::assertTrue($point['base_restore_id'] === '' || isset($points[$point['base_restore_id']]));
+            }
+        }
+        self::assertSame(['full', 'incremental', 'incremental', 'full'], array_slice($modes, 0, 4));
+        self::assertCount(4, $points);
+        file_put_contents($target . '/one.php', 'live');
+        $ids = array_keys($points);
+        self::assertTrue($manager->restore($manager->recent(3)[2]['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('version 8', file_get_contents($target . '/one.php'));
+        self::assertContains($last['restore_id'], $ids);
+    }
+
+    public function testNewFullPointThatIsNotFinishedKeepsTheOldChain(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(2);
+        for ($i = 0; $i < 25; ++$i) {
+            file_put_contents($target . '/a' . $i . '.php', 'x');
+        }
+        $manager->create('scheduled_restore_point');
+        $second = $manager->create('scheduled_restore_point');
+        $job = $manager->startProgressiveCreate('scheduled_restore_point');
+        for ($i = 0; $i < 20 && $job['files'] < 10; ++$i) {
+            $job = $manager->runProgressiveCreateBatch($job['restore_id'], 10, 5);
+        }
+        self::assertSame('running', $job['status']);
+        self::assertCount(2, $this->storedPoints($manager));
+        self::assertTrue($manager->recoveryReady($second['restore_id']));
+        // A second ordinary point still finds the finished chain and leaves the running capture alone.
+        self::assertTrue($manager->create('manual')['ok']);
+        self::assertDirectoryExists($job['path']);
+        while ($job['status'] === 'running') {
+            $job = $manager->runProgressiveCreateBatch($job['restore_id'], 10, 5);
+        }
+        self::assertSame('completed', $job['status']);
+        self::assertTrue($manager->recoveryReady($job['restore_id']));
+    }
+
+    public function testDayRetentionStartsNewChainWhenTheFirstPointIsTooOld(): void
+    {
+        foreach ([30 => 'incremental', 3 => 'full'] as $days => $expected) {
+            $root = $this->baseDir . '/days-' . $days;
+            $target = $root . '/wp-content/plugins/demo';
+            mkdir($target, 0777, true);
+            file_put_contents($target . '/one.php', 'one');
+            $storage = new FileStorage($root . '-backups');
+            $storage->ensure();
+            $manager = new RestorePointManager($storage, new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage), $root,
+                new RestorePointSettings(['default_paths' => [$target], 'retention_mode' => 'days', 'retention_days' => $days]));
+            $first = $manager->create('scheduled_restore_point');
+            $manifest = $manager->completedLocalManifest($first['restore_id']);
+            $old = 'restore-' . gmdate('Ymd-His', time() - 10 * 86400) . substr($first['restore_id'], 23);
+            rename($first['path'], dirname($first['path']) . '/' . $old);
+            $write = new ReflectionMethod($manager, 'writeManifest');
+            if (PHP_VERSION_ID < 80100) {
+                $write->setAccessible(true);
+            }
+            unset($manifest['manifest_hmac']);
+            self::assertTrue($write->invoke($manager, $old, ['restore_id' => $old] + $manifest));
+            $next = $manager->create('scheduled_restore_point');
+            self::assertTrue($next['ok']);
+            $points = $this->storedPoints($manager);
+            self::assertSame($expected, $points[$next['restore_id']]['snapshot_mode']);
+            self::assertSame($expected === 'incremental', isset($points[$old]));
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function failedCaptureFixture(RestorePointManager $manager, string $target): array
+    {
+        if (!is_dir($target . '/zz')) {
+            mkdir($target . '/zz');
+        }
+        chmod($target . '/zz', 0000);
+        try {
+            $this->requirePermissionChecks($target . '/zz');
+            $job = $manager->create('scheduled_restore_point');
+        } finally {
+            chmod($target . '/zz', 0700);
+        }
+        self::assertSame('failed', $job['status']);
+        self::assertDirectoryExists($job['path']);
+        return $job;
+    }
+
+    public function testFailedPartialCopiesAreRemovedButUnfinishedOnesAreKept(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        file_put_contents($target . '/one.php', 'one');
+        $base = $manager->create('first');
+        file_put_contents($target . '/one.php', 'two');
+        $running = $manager->startProgressiveCreate('scheduled_restore_point');
+        $first = $this->failedCaptureFixture($manager, $target);
+        $second = $this->failedCaptureFixture($manager, $target);
+        self::assertDirectoryDoesNotExist($first['path']);
+        self::assertDirectoryExists($running['path']);
+
+        // Never remove a copy while a worker holds it, or while the scheduler still points at it.
+        $databases = new DatabaseBackupManager(null, new FileStorage($this->baseDir . '/backups'));
+        $lock = $databases->openCaptureLock($second['restore_id']);
+        self::assertFalse($manager->deleteById($second['restore_id'])['ok']);
+        $databases->closeCaptureLock($lock, $second['restore_id'], false);
+        self::assertTrue($manager->saveScheduledCheckpoint(['restore_id' => $second['restore_id']]));
+        $third = $this->failedCaptureFixture($manager, $target);
+        self::assertDirectoryExists($second['path']);
+        self::assertTrue($manager->clearScheduledCheckpoint());
+
+        self::assertTrue($manager->deleteById($second['restore_id'])['ok']);
+        self::assertDirectoryDoesNotExist($second['path']);
+        self::assertFalse($manager->deleteById($running['restore_id'])['ok']);
+        $done = $manager->create('manual', [], 7, true, true);
+        self::assertTrue($done['ok']);
+        self::assertDirectoryDoesNotExist($third['path']);
+        self::assertDirectoryExists($running['path']);
+        // The running capture still needs this base.
+        self::assertDirectoryExists($base['path']);
+        while ($running['status'] === 'running') {
+            $running = $manager->runProgressiveCreateBatch($running['restore_id']);
+        }
+        self::assertSame('completed', $running['status']);
+    }
+
+    public function testDateCleanupRemovesFailedCaptureWhoseBaseIsGone(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        file_put_contents($target . '/one.php', 'one');
+        $base = $manager->create('first');
+        $failed = $this->failedCaptureFixture($manager, $target);
+        self::assertTrue($manager->deleteById($base['restore_id'])['ok']);
+        // It is newer than the date, so it stays, and it does not block cleanup of other points.
+        self::assertTrue($manager->deleteBeforeDate(gmdate('Y-m-d'))['ok']);
+        self::assertDirectoryExists($failed['path']);
+        self::assertTrue($manager->create('manual')['ok']);
+        self::assertDirectoryDoesNotExist($failed['path']);
+    }
+
+    public function testTemporaryCleanupSkipsFoldersThatCannotBeOpened(): void
+    {
+        $storage = new FileStorage($this->baseDir . '/store');
+        $storage->ensure();
+        $root = $this->baseDir . '/site';
+        mkdir($root);
+        $settings = new LogRotationSettings();
+        $rotator = new LogRotator($storage, $settings, null, $root);
+        foreach (['a', 'm', 'z'] as $name) {
+            mkdir($root . '/' . $name);
+            touch($root . '/' . $name . '/old.tmp', time() - 90000);
+        }
+        mkdir($root . '/z/locked');
+        $modes = [$root . '/m' => 0000, $root . '/z/locked' => 0600];
+        array_map('chmod', array_keys($modes), $modes);
+        try {
+            $this->requirePermissionChecks($root . '/m');
+            $preview = $rotator->previewTemporaryFiles();
+            self::assertFalse($preview['truncated']);
+            self::assertSame(2, $preview['candidate_files']);
+            self::assertSame(2, $preview['unreadable_directories']);
+            self::assertStringContainsString('2 folders could not be read', $preview['message']);
+            $result = $rotator->cleanupTemporaryFiles();
+            self::assertSame('completed_with_warnings', $result['status']);
+            self::assertSame(2, $result['deleted_files']);
+            self::assertSame(2, $result['unreadable_directories']);
+            self::assertStringContainsString('2 folders could not be read', $result['message']);
+            self::assertStringNotContainsString('Run it again', $result['message']);
+            self::assertSame([], $result['cursor']);
+        } finally {
+            foreach ($modes as $path => $mode) {
+                chmod($path, 0700);
+            }
+        }
+        self::assertSame(1, $rotator->cleanupTemporaryFiles()['deleted_files']);
+    }
+
     public function testQueuedBackupFilesCannotBecomeDeletionsAfterPermissionLoss(): void
     {
         [$manager, $target] = $this->restorePlanFixture();
@@ -4301,6 +4738,7 @@ final class MaintenanceTest extends TestCase
             $result = $manager->create('scheduled_restore_point');
             self::assertSame('failed', $result['status']);
             self::assertStringContainsString('directory', $result['message']);
+            self::assertStringContainsString('wp-content/plugins/demo/sub', $result['message']);
             self::assertEmpty($manager->completedLocalManifest($result['restore_id']));
         } finally {
             chmod($target . '/sub', 0700);
@@ -6586,6 +7024,7 @@ final class MaintenanceTest extends TestCase
         self::assertTrue($fixture->changed);
         self::assertFalse($second['ok']);
         self::assertStringContainsString('Start a new restore point', $second['message']);
+        self::assertStringContainsString('wp-content/plugins/demo/one.php changed', $second['message']);
         self::assertEmpty($manager->completedLocalManifest($second['restore_id']));
         self::assertTrue($manager->recoveryReady($first['restore_id']));
     }

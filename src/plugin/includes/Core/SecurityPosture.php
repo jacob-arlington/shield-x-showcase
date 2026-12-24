@@ -45,10 +45,11 @@ final class SecurityPosture
             $this->provenanceFinding(),
             $this->databasePrefixFinding(),
         ];
-        if (get_option(\ShieldX\Storage\FileStorage::EXPOSURE_OPTION, false)) {
-            $findings[] = $this->finding('storage_exposed', 'high', 'Private storage location',
-                'SHIELD-X is using fallback storage. Configure a writable private directory outside every site document root.',
-                $this->systemUrl(), 'warning');
+        $storage = \ShieldX\Storage\FileStorage::fromWordPress();
+        $storageWarning = $storage->locationWarning();
+        if ($storageWarning !== '') {
+            $findings[] = $this->finding('storage_exposed', $storage->isExposed() ? 'high' : 'medium', 'Private storage location',
+                $storageWarning, $this->systemUrl(), 'warning');
         }
         return $findings;
     }

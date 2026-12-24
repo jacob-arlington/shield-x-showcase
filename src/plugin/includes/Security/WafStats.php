@@ -13,7 +13,7 @@ use ShieldX\Storage\FileStorage;
 final class WafStats
 {
     private const MAX_LOG_LINE_BYTES = 65536;
-    private const STATE_VERSION = 11;
+    private const STATE_VERSION = 12;
     private const STATE_TRANSIENT_TTL = 172800;
     private const RECENT_EVENT_POOL_MIN = 50;
 
@@ -235,6 +235,13 @@ final class WafStats
             return;
         }
 
+        $context = isset($record['context']) && is_array($record['context']) ? $record['context'] : [];
+        if (WafTrendClassifier::isFollowupBlock($eventName, $context)) {
+            // The match event of this request was already counted. Keep the details that only the block event has.
+            self::addBlockDetails($state, $context);
+            return;
+        }
+
         $state['total_hits'] = (int) ($state['total_hits'] ?? 0) + 1;
         $time = $record['time'] ?? null;
         $timestamp = 0;
@@ -252,7 +259,6 @@ final class WafStats
             $state['window_buckets'][$timestamp] = (int) ($state['window_buckets'][$timestamp] ?? 0) + 1;
         }
 
-        $context = isset($record['context']) && is_array($record['context']) ? $record['context'] : [];
         $rules = isset($context['rules']) && is_array($context['rules']) ? $context['rules'] : [];
         $rules = array_values(array_unique(array_filter($rules, static function ($rule): bool {
             return is_int($rule) || (is_string($rule) && trim($rule) !== '');
@@ -309,6 +315,31 @@ final class WafStats
                 $clients[$ip] = $latest;
                 $ordered = $this->trimRecentEvents(array_values($clients), 10);
                 $state['client_events'] = array_column(array_slice($ordered, 0, 10), null, 'ip');
+            }
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $state
+     * @param array<string,mixed> $context
+     */
+    private static function addBlockDetails(array &$state, array $context): void
+    {
+        $ip = self::contextIp($context);
+        $newest = null;
+        foreach (['recent_events', 'client_events'] as $list) {
+            foreach (is_array($state[$list] ?? null) ? $state[$list] : [] as $key => $event) {
+                if ($ip === '' || $event['ip'] !== $ip || ($event['event'] ?? '') !== 'waf.match' || ($event['action'] ?? '') !== 'block'
+                    || ($event['reason'] ?? '') !== '' || ($event['uri'] ?? '') !== (string) ($context['uri'] ?? '')
+                    || ($newest !== null && $event['sequence'] !== $newest)) {
+                    continue;
+                }
+                // The list is ordered newest first. The client list can hold the same event.
+                $newest = $event['sequence'];
+                $state[$list][$key]['reason'] = (string) ($context['reason'] ?? '');
+                $state[$list][$key]['temporary_id'] = (string) ($context['temporary_id'] ?? '');
+                $state[$list][$key]['expires_at'] = (int) ($context['expires_at'] ?? 0);
+                break;
             }
         }
     }

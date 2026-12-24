@@ -127,6 +127,7 @@ final class Uninstaller
         \ShieldX\Support\PrivateStoragePath::SERVED_ROOT_OPTION,
         FileStorage::FALLBACK_NAMES_OPTION,
         FileStorage::FALLBACK_ID_OPTION,
+        FileStorage::LOCATION_OPTION,
         LockdownSettings::OPTION_NAME,
         RateLimitSettings::OPTION_NAME,
         ScheduledScanSettings::OPTION_NAME,

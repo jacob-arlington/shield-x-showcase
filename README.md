@@ -1,6 +1,6 @@
 # SHIELD-X (Xerotact): showcase
 
-> **Showcase copy.** This is a public snapshot of the SHIELD-X 2.7.13 Core plugin, a WordPress security plugin I designed and built end to end, from product concept and UX to architecture, code, testing and release. The production repository is private. This copy does not include the production repository's commit history, and the commercial add-ons, the licensing module, internal security reviews and deployment tooling have been removed, so it is **not meant to be built or installed as-is**. The product is live at **[xerotact.com](https://xerotact.com/)**.
+> **Showcase copy.** This is a public snapshot of the SHIELD-X 2.7.14 Core plugin, a WordPress security plugin I designed and built end to end, from product concept and UX to architecture, code, testing and release. The production repository is private. This copy does not include the production repository's commit history, and the commercial add-ons, the licensing module, internal security reviews and deployment tooling have been removed, so it is **not meant to be built or installed as-is**. The product is live at **[xerotact.com](https://xerotact.com/)**.
 >
 > Built by **[Amirreza Vossough (Jacob A.)](https://github.com/jacob-arlington)**, Product Builder & Design Engineer.
 

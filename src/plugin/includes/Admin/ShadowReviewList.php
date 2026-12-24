@@ -31,10 +31,11 @@ final class ShadowReviewList
         $addons = null;
         foreach ($items as $item) {
             $path = $item['path'];
+            $corePath = WordPressPaths::corePath($path);
             $state = $manager->reviewState($item);
             $item['review_state'] = $state;
             $reason = $report['review_results'][$path] ?? '';
-            $plugin = preg_match('~^wp-content/plugins/([^/]+)(?:/|$)~D', $path, $match) ? $match[1] : '';
+            $plugin = preg_match('~^wp-content/plugins/([^/]+)(?:/|$)~D', $corePath, $match) ? $match[1] : '';
             $key = $plugin === '' ? 'other' : hash('sha256', $plugin);
             $bucket = 'unexpected';
             unset($item['signed_addon_hash'], $item['wordpress_package_hash']);
@@ -47,10 +48,10 @@ final class ShadowReviewList
                 $bucket = 'failed';
             } elseif ($plugin !== '') {
                 $hash = $item['current_hash'];
-                if (preg_match('~^(wp-content/plugins/xerotact-shield-x-extensions/addons/shieldx-[a-z0-9_-]+)/~D', $path, $addon)) {
+                if (preg_match('~^(wp-content/plugins/xerotact-shield-x-extensions/addons/shieldx-[a-z0-9_-]+)/~D', $corePath, $addon)) {
                     $addons = $addons ?? AddonPackageVerifier::fromWordPress();
-                    $root = rtrim(WordPressPaths::root(), '/\\') . '/';
-                    if ($addons->matchesScannedHash($root . $addon[1], $root . $path, $hash)) {
+                    $file = WordPressPaths::root() . '/' . $path;
+                    if ($addons->matchesScannedHash(substr($file, 0, strlen($addon[1]) - strlen($corePath)), $file, $hash)) {
                         $item['signed_addon_hash'] = $hash;
                         $bucket = 'verified';
                     } else {

@@ -2191,7 +2191,8 @@ final class Hardening
 
     private static function wpConfigPath(): string
     {
-        $root = WordPressPaths::root();
+        // WordPress looks in its own folder first and then one folder higher.
+        $root = WordPressPaths::coreDir(WordPressPaths::root());
         if ($root !== '') {
             $path = $root . '/wp-config.php';
             if (is_file($path)) {

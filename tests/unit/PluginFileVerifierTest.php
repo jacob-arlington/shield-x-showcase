@@ -50,6 +50,7 @@ final class PluginFileVerifierTest extends TestCase
             ],
         ];
         $GLOBALS['shieldx_test_current_user_can'] = true;
+        delete_transient('shieldx_plugin_hashes_retry_' . substr(sha1('example/example.php|1.2.4'), 0, 16));
     }
 
     protected function tearDown(): void
@@ -559,8 +560,121 @@ final class PluginFileVerifierTest extends TestCase
         $verifier = $this->verifier();
         $verifier->prepareAllInstalled(true);
         $GLOBALS['shieldx_test_plugins']['example/example.php']['Version'] = '1.2.4';
+        // The package of the new version is not available.
+        $verifier = $this->verifierWithoutOfficialPackage();
 
         self::assertFalse($verifier->isOfficialPluginMatch('wp-content/plugins/example/example.php'));
+    }
+
+    public function testIssue1359AnUpdatedPluginGetsItsNewOfficialHashesAndATamperedFileStillDiffers(): void
+    {
+        $path = 'wp-content/plugins/example/example.php';
+        $this->verifier()->prepareAllInstalled(true);
+        $this->installUpdate("<?php\n// official plugin 1.2.4\n");
+        self::assertTrue($this->verifier()->isOfficialPluginMatch($path));
+        file_put_contents($this->rootDir . '/' . $path, "<?php\n// official plugin 1.2.4\n// injected\n");
+        self::assertFalse($this->verifier()->isOfficialPluginMatch($path));
+        self::assertSame([], $this->verifier()->outdatedHashVersions($path), 'The new official hashes were prepared, so this is a real change.');
+        file_put_contents($this->rootDir . '/' . $path, "<?php\n// official plugin 1.2.4\n");
+        self::assertTrue($this->verifier()->isOfficialPluginMatch($path));
+        self::assertFalse($this->verifier()->isOfficialPluginMatch('wp-content/plugins/example/added.php', hash('sha256', 'x')));
+    }
+
+    public function testIssue1359OnlyBackgroundRunsAndPermittedUsersRefreshHashesTheOwnerAlreadyPrepared(): void
+    {
+        if (!function_exists('wp_doing_cron')) {
+            eval('function wp_doing_cron() { return !empty($GLOBALS["shieldx_core_cron"]); }');
+        }
+        $path = 'wp-content/plugins/example/example.php';
+        $GLOBALS['shieldx_core_cron'] = true;
+        self::assertFalse($this->verifier()->isOfficialPluginMatch($path), 'Without earlier hashes nothing is downloaded.');
+        $GLOBALS['shieldx_core_cron'] = false;
+        $this->verifier()->prepareAllInstalled(true);
+        $this->installUpdate("<?php\n// official plugin 1.2.4\n");
+        $GLOBALS['shieldx_test_current_user_can'] = false;
+        try {
+            self::assertFalse($this->verifier()->isOfficialPluginMatch($path));
+            self::assertSame(['1.2.3', '1.2.4'], $this->verifier()->outdatedHashVersions($path));
+            $GLOBALS['shieldx_core_cron'] = true;
+            self::assertTrue($this->verifier()->isOfficialPluginMatch($path));
+        } finally {
+            unset($GLOBALS['shieldx_core_cron']);
+        }
+    }
+
+    public function testIssue1359AFailedDownloadIsNotRepeatedForEveryFileAndKeepsTheReason(): void
+    {
+        $path = 'wp-content/plugins/example/example.php';
+        $this->verifier()->prepareAllInstalled(true);
+        $this->installUpdate("<?php\n// official plugin 1.2.4\n");
+        $lookups = 0;
+        $make = function () use (&$lookups): PluginFileVerifier {
+            return new PluginFileVerifier(new FileStorage($this->storageDir), $this->rootDir, $this->rootDir . '/wp-content/plugins', static function (): array {
+                return $GLOBALS['shieldx_test_plugins'];
+            }, static function () use (&$lookups): object {
+                ++$lookups;
+                self::assertNotEmpty(preg_grep('/^shieldx_plugin_hashes_retry_/', array_keys($GLOBALS['shieldx_test_transients'])), 'A request that is stopped here must not be repeated.');
+                throw new \RuntimeException('WordPress.org is not available.');
+            });
+        };
+        foreach ([1, 2] as $run) {
+            $verifier = $make();
+            self::assertFalse($verifier->isOfficialPluginMatch($path));
+            self::assertFalse($verifier->isOfficialPluginMatch('wp-content/plugins/example/large.log'));
+            self::assertSame(['1.2.3', '1.2.4'], $verifier->outdatedHashVersions($path), 'Run ' . $run);
+        }
+        self::assertSame(1, $lookups);
+    }
+
+    public function testIssue1361OwnFilesRefuseLocalTrustAndUseLaterOfficialHashes(): void
+    {
+        $slug = 'xerotact-shield-x-security';
+        $path = 'wp-content/plugins/' . $slug . '/shield-x.php';
+        mkdir(dirname($this->rootDir . '/' . $path));
+        file_put_contents($this->rootDir . '/' . $path, 'original');
+        $GLOBALS['shieldx_test_plugins'] = [$slug . '/shield-x.php' => ['Name' => 'SHIELD-X', 'Version' => '1.0']];
+        foreach ([
+            function () use ($slug): void { $this->verifier()->trustInstalledPluginVersion($slug); },
+            function () use ($slug): void { $this->verifier()->prepareUploadedPluginPackage($slug, $this->archivePath, 'x.zip'); },
+        ] as $action) {
+            try {
+                $action();
+                self::fail('SHIELD-X must not accept local trust for itself.');
+            } catch (\InvalidArgumentException $error) {
+                self::assertSame(PluginFileVerifier::ownTrustMessage(), $error->getMessage());
+            }
+        }
+
+        // The entry that an earlier release saved.
+        $hashes = [$path => hash('sha256', 'original')];
+        $trusted = ['slug' => $slug, 'plugin_file' => $slug . '/shield-x.php', 'version' => '1.0', 'source' => 'installed_trusted', 'hashes' => $hashes];
+        foreach (['writeTrustedInstalledEntry' => $trusted, 'writeState' => ['plugins' => [$slug => $trusted]]] as $name => $value) {
+            if (!method_exists(PluginFileVerifier::class, $name)) {
+                continue;
+            }
+            $method = new \ReflectionMethod(PluginFileVerifier::class, $name);
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $method->getNumberOfRequiredParameters() === 2 ? $method->invoke($this->verifier(), $slug, $value) : $method->invoke($this->verifier(), $value);
+        }
+        self::assertFalse($this->verifier()->isOfficialPluginMatch($path));
+        self::assertSame('unverified', $this->verifier()->provenanceEntries()[0]['status']);
+
+        unlink($this->archivePath);
+        $this->createArchive($this->archivePath, [$slug . '/shield-x.php' => 'original', $slug . '/readme.txt' => str_repeat('x', 600)]);
+        $this->verifier()->preparePlugin($slug, false);
+        self::assertTrue($this->verifier()->isOfficialPluginMatch($path));
+        self::assertFalse($this->verifier()->isOfficialPluginMatch($path, hash('sha256', 'modified')));
+        self::assertSame('wordpress_org', $this->verifier()->provenanceEntries()[0]['status']);
+    }
+
+    private function installUpdate(string $source): void
+    {
+        $GLOBALS['shieldx_test_plugins']['example/example.php']['Version'] = '1.2.4';
+        file_put_contents($this->rootDir . '/wp-content/plugins/example/example.php', $source);
+        unlink($this->archivePath);
+        $this->createArchive($this->archivePath, ['example/example.php' => $source, 'example/assets/pad.txt' => str_repeat('x', 512)]);
     }
 
     public function testPluginProvenanceInvalidatesWhenInstalledVersionChanges(): void

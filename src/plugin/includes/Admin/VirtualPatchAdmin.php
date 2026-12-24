@@ -7,6 +7,7 @@ namespace ShieldX\Admin;
 defined('ABSPATH') || exit;
 
 use ShieldX\Security\VirtualPatchRepository;
+use ShieldX\Security\WafSettings;
 
 final class VirtualPatchAdmin
 {
@@ -49,19 +50,26 @@ final class VirtualPatchAdmin
         $records = $this->repository->installedRecords();
         $catalog = $this->repository->catalogState();
         $feed = $catalog !== [] ? $catalog : $this->repository->feedState();
-        $enforced = 0;
-        foreach ($records as $record) {
-            $state = is_array($record) ? (string) ($record['state'] ?? '') : '';
-            if (in_array($state, ['challenge', 'block'], true)) {
-                ++$enforced;
-            }
+        $requested = self::blockingRequests($records);
+        $enforced = count(array_intersect($requested, $this->enforcedPatchIds()));
+        $logOnly = self::firewallIsLogOnly();
+        $statusTone = 'good';
+        if ($records === []) {
+            $statusTone = 'info';
+            $statusLabel = __('No patches', 'xerotact-shield-x-security');
+        } elseif ($requested === []) {
+            $statusLabel = __('Monitoring', 'xerotact-shield-x-security');
+        } elseif ($logOnly) {
+            $statusTone = 'warn';
+            $statusLabel = __('Monitoring - firewall is in Log only mode', 'xerotact-shield-x-security');
+        } elseif ($enforced === count($requested)) {
+            $statusLabel = __('Protection active', 'xerotact-shield-x-security');
+        } else {
+            $statusTone = 'warn';
+            $statusLabel = $enforced > 0
+                ? __('Some patches do not block', 'xerotact-shield-x-security')
+                : __('Not blocking', 'xerotact-shield-x-security');
         }
-        $statusTone = $records === [] ? 'info' : 'good';
-        $statusLabel = $records === []
-            ? __('No patches', 'xerotact-shield-x-security')
-            : ($enforced > 0
-                ? __('Protection active', 'xerotact-shield-x-security')
-                : __('Monitoring', 'xerotact-shield-x-security'));
         ?>
         <div class="wrap shieldx-admin shieldx-virtual-patches-page" data-shieldx-admin>
             <header class="shieldx-header">
@@ -82,6 +90,7 @@ final class VirtualPatchAdmin
                     </a>
                 </div>
             </header>
+            <?php self::renderLogOnlyNotice($this->repository); ?>
             <div class="card" style="max-width:none">
                 <h2><?php esc_html_e('Definition status', 'xerotact-shield-x-security'); ?></h2>
                 <p>
@@ -116,7 +125,14 @@ final class VirtualPatchAdmin
                         <tr>
                             <td><strong><?php echo esc_html((string) ($definition['title'] ?? $id)); ?></strong><br><code><?php echo esc_html((string) $id); ?></code></td>
                             <td><?php echo esc_html((string) ($component['type'] ?? '') . ':' . (string) ($component['slug'] ?? '')); ?></td>
-                            <td><?php echo esc_html($state); ?></td>
+                            <td>
+                                <?php echo esc_html($state); ?>
+                                <?php if (in_array((string) $id, $requested, true) && $logOnly) : ?>
+                                    <br><?php esc_html_e('Does not block yet: the firewall is in Log only mode.', 'xerotact-shield-x-security'); ?>
+                                <?php elseif (in_array((string) $id, $requested, true) && !in_array((string) $id, $this->enforcedPatchIds(), true)) : ?>
+                                    <br><?php esc_html_e('Does not block: the patch does not apply to the installed version, or a firewall rule setting turns it off or only logs it.', 'xerotact-shield-x-security'); ?>
+                                <?php endif; ?>
+                            </td>
                             <td><?php echo esc_html((string) ($definition['expires_at'] ?? '')); ?></td>
                             <td><?php $this->renderActions((string) $id, $state); ?></td>
                         </tr>
@@ -144,9 +160,13 @@ final class VirtualPatchAdmin
                 'user_id' => get_current_user_id(),
             ], ['time' => gmdate('c')]);
         }
+        $result = $ok ? 'updated' : 'blocked';
+        if ($ok && in_array($state, ['challenge', 'block'], true) && self::firewallIsLogOnly()) {
+            $result = 'updated_log_only';
+        }
         $redirectUrl = add_query_arg(
             [
-                'shieldx_virtual_patch' => $ok ? 'updated' : 'blocked',
+                'shieldx_virtual_patch' => $result,
                 '_wpnonce' => wp_create_nonce('shieldx_virtual_patch_notice'),
             ],
             admin_url('admin.php?page=' . self::PAGE_SLUG)
@@ -170,7 +190,15 @@ final class VirtualPatchAdmin
             $message = $status === 'updated'
                 ? __('The virtual patch state was updated.', 'xerotact-shield-x-security')
                 : __('That patch cannot enter the requested state. It may be expired, revoked, fixed, or superseded.', 'xerotact-shield-x-security');
-            echo '<div class="' . esc_attr($class) . '"><p>' . esc_html($message) . '</p></div>';
+            if ($status === 'updated_log_only') {
+                $class = 'notice notice-warning is-dismissible';
+                $message = __('The virtual patch state was saved, but the patch does not block yet because the firewall is in Log only mode.', 'xerotact-shield-x-security');
+            }
+            echo '<div class="' . esc_attr($class) . '"><p>' . esc_html($message);
+            if ($status === 'updated_log_only') {
+                self::renderFirewallModeLink();
+            }
+            echo '</p></div>';
         }
 
         $screen = function_exists('get_current_screen') ? get_current_screen() : null;
@@ -178,8 +206,10 @@ final class VirtualPatchAdmin
         if ($screenId !== '' && strpos($screenId, 'shield-x') === false) {
             return;
         }
-        $available = 0;
-        foreach ($this->repository->installedRecords() as $record) {
+        $records = $this->repository->installedRecords();
+        // In Log only mode a patch that is set to Block also only monitors.
+        $available = self::firewallIsLogOnly() ? count(self::blockingRequests($records)) : 0;
+        foreach ($records as $record) {
             if (is_array($record) && (string) ($record['state'] ?? '') === 'monitor') {
                 $available++;
             }
@@ -195,6 +225,58 @@ final class VirtualPatchAdmin
                 $available
             ))
             . ' <a href="' . esc_url($url) . '">' . esc_html__('Review in Threat Intelligence', 'xerotact-shield-x-security') . '</a></p></div>';
+    }
+
+    /** Tells the administrator that patches set to Block or Challenge do nothing until the firewall mode changes. */
+    public static function renderLogOnlyNotice(VirtualPatchRepository $repository): void
+    {
+        $count = self::firewallIsLogOnly() ? count(self::blockingRequests($repository->installedRecords())) : 0;
+        if ($count < 1) {
+            return;
+        }
+        echo '<div class="notice notice-warning inline"><p>'
+            . esc_html(sprintf(
+                /* translators: %d: number of virtual patches set to Block or Challenge */
+                _n('%d virtual patch is set to Block or Challenge, but it does not block yet because the firewall is in Log only mode.', '%d virtual patches are set to Block or Challenge, but they do not block yet because the firewall is in Log only mode.', $count, 'xerotact-shield-x-security'),
+                $count
+            ));
+        self::renderFirewallModeLink();
+        echo '</p></div>';
+    }
+
+    private static function renderFirewallModeLink(): void
+    {
+        echo ' <a href="' . esc_url(admin_url('admin.php?page=shield-x-waf#shieldx-waf-mode')) . '">'
+            . esc_html__('Change the firewall mode', 'xerotact-shield-x-security') . '</a>';
+    }
+
+    private static function firewallIsLogOnly(): bool
+    {
+        return !in_array(WafSettings::fromWordPress()->mode(), ['enforce', 'temporary'], true);
+    }
+
+    /**
+     * @param array<string,mixed> $records
+     * @return array<int,string> Patches that the administrator set to Block or Challenge.
+     */
+    private static function blockingRequests(array $records): array
+    {
+        return array_map('strval', array_keys(array_filter($records, static function ($record): bool {
+            return is_array($record) && in_array((string) ($record['state'] ?? ''), ['challenge', 'block'], true);
+        })));
+    }
+
+    /** @return array<int,string> Patches that really stop a matching request with the current firewall settings. */
+    private function enforcedPatchIds(): array
+    {
+        if (self::firewallIsLogOnly()) {
+            return [];
+        }
+        $rules = array_filter(WafSettings::fromWordPress()->applyToRules($this->repository->activeRules()), static function (array $rule): bool {
+            return !empty($rule['enabled']) && in_array($rule['action'] ?? '', ['challenge', 'block'], true);
+        });
+
+        return array_map('strval', array_column($rules, 'id'));
     }
 
     private function renderActions(string $id, string $state): void
