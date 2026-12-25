@@ -1933,6 +1933,11 @@ final class MinimalWaf
             return self::bodyInfo('', false, []);
         }
 
+        if (self::isVerifiedMediaUpload($server, $body)) {
+            // The attack patterns are for text. In the bytes of a picture they match by chance.
+            return self::bodyInfo('', false, ['media_upload']);
+        }
+
         if ($knownFormEndpoint) {
             $parsed = self::parseUrlEncodedBody($body);
             if (!empty($parsed)) {
@@ -1951,6 +1956,125 @@ final class MinimalWaf
         }
 
         return self::bodyInfo(self::truncate($body, $limit), strlen($body) > $limit, ['raw_body'], $limit);
+    }
+
+    /**
+     * True for a picture, sound or video sent as the raw body to the WordPress media address by a user who may upload files.
+     * Everything here must be proved: the exact address, the first bytes, no code in the whole file, and the sign-in itself.
+     *
+     * @param array<string,mixed> $server
+     */
+    private static function isVerifiedMediaUpload(array $server, string $body): bool
+    {
+        if (!self::isMediaUploadAddress($server)
+            || !self::mediaTypeMatches((string) ($server['CONTENT_TYPE'] ?? ($server['HTTP_CONTENT_TYPE'] ?? '')), $body)
+            || self::containsCode($body)) {
+            return false;
+        }
+
+        $userId = self::mediaUploadUser();
+        if ($userId <= 0 || !function_exists('user_can') || !user_can($userId, 'upload_files')) {
+            return false;
+        }
+
+        // $body holds only the first part of a large file.
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Read-only request stream, not a file.
+        $stream = fopen('php://input', 'rb');
+        if ($stream === false) {
+            return false;
+        }
+        $clean = true;
+        $tail = '';
+        while ($clean && !feof($stream)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Bounded read of the request stream.
+            $chunk = fread($stream, 1048576);
+            $clean = is_string($chunk) && !self::containsCode($tail . $chunk);
+            // Code can start in one part and end in the next.
+            $tail = substr($tail . $chunk, -64);
+        }
+        fclose($stream); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closes the request stream.
+
+        return $clean;
+    }
+
+    /** @param array<string,mixed> $server */
+    private static function isMediaUploadAddress(array $server): bool
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput -- Compare with one exact route. Nothing is stored or shown.
+        // A different method or route in the request would replace this one.
+        if (($server['REQUEST_METHOD'] ?? '') !== 'POST' || isset($server['HTTP_X_HTTP_METHOD_OVERRIDE']) || isset($_GET['_method'])
+            || $_POST !== [] || !function_exists('home_url') || !function_exists('rest_get_url_prefix')) {
+            return false;
+        }
+
+        $path = explode('?', (string) ($server['REQUEST_URI'] ?? ''), 2)[0];
+        $home = rtrim((string) preg_replace('~^(?:[a-z][a-z0-9+.-]*:)?//[^/]*~i', '', (string) home_url('/')), '/');
+        if (isset($_GET['rest_route'])) {
+            return in_array($_GET['rest_route'], ['/wp/v2/media', '/wp/v2/media/'], true) && in_array($path, [$home . '/', $home . '/index.php'], true);
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput
+        $route = '/' . rest_get_url_prefix() . '/wp/v2/media';
+
+        return in_array($path, [$home . $route, $home . $route . '/', $home . '/index.php' . $route, $home . '/index.php' . $route . '/'], true);
+    }
+
+    /** SVG, PDF and text types are not listed: they can carry an attack as text and stay under full inspection. */
+    private static function mediaTypeMatches(string $contentType, string $body): bool
+    {
+        $isoMedia = '....ftyp[\x20-\x7e]{4}';
+        $signatures = [
+            'image/jpeg' => '\xFF\xD8\xFF',
+            'image/png' => '\x89PNG\r\n\x1A\n',
+            'image/gif' => 'GIF8[79]a',
+            'image/webp' => 'RIFF....WEBPVP8',
+            'image/avif' => $isoMedia,
+            'image/heic' => $isoMedia,
+            'image/heif' => $isoMedia,
+            'audio/mpeg' => '(?:ID3[\x02-\x04]|\xFF[\xE2-\xFB])',
+            'audio/ogg' => 'OggS\x00',
+            'video/ogg' => 'OggS\x00',
+            'audio/wav' => 'RIFF....WAVE',
+            'audio/mp4' => $isoMedia,
+            'video/mp4' => $isoMedia,
+            'video/quicktime' => $isoMedia,
+            'video/webm' => '\x1A\x45\xDF\xA3',
+        ];
+        $type = strtolower(trim(explode(';', $contentType, 2)[0]));
+
+        return isset($signatures[$type]) && preg_match('~\A' . $signatures[$type] . '~s', $body) === 1;
+    }
+
+    /**
+     * PHP tags, a PHP archive, or a page script. The two bytes of a bare "<?" occur by chance in every large picture, so
+     * the short forms count only when something that PHP can read follows.
+     */
+    private static function containsCode(string $bytes): bool
+    {
+        return preg_match('~<\?php|<\?=\s*(?:[\x20-\x7e]{4}|/[/*]|[#\~@!(+"\'`$\\\\-])|<\?\s+(?:[\x20-\x7e]{6}|/[/*]|\#)|__HALT_COMPILER|<(?:script|svg|html|iframe)|<!doctype~i', $bytes) !== 0;
+    }
+
+    /** The account that WordPress itself accepts for this REST request, or 0. A cookie counts only with a valid REST nonce. */
+    private static function mediaUploadUser(): int
+    {
+        $userId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+        if ($userId > 0) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput -- This reads the nonce to verify it.
+            $nonce = $_GET['_wpnonce'] ?? ($_SERVER['HTTP_X_WP_NONCE'] ?? '');
+
+            return is_string($nonce) && $nonce !== '' && wp_verify_nonce(wp_unslash($nonce), 'wp_rest') !== false ? $userId : 0;
+        }
+        if (!function_exists('wp_validate_application_password')) {
+            return 0;
+        }
+
+        // WordPress marks a REST request only later. This exact address is one, so let it check the application password now.
+        // The early priority keeps the last word with the site's own filters.
+        add_filter('application_password_is_api_request', '__return_true', PHP_INT_MIN);
+        try {
+            return (int) wp_validate_application_password(0);
+        } finally {
+            remove_filter('application_password_is_api_request', '__return_true', PHP_INT_MIN);
+        }
     }
 
     /**

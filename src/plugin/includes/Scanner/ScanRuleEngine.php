@@ -14,7 +14,7 @@ final class ScanRuleEngine
 {
     private const DECODER = '(?:base64_decode|gzinflate|str_rot13|gzuncompress|gzdecode|hex2bin|strrev|convert_uudecode|rawurldecode)';
     private const DANGEROUS_CALLABLE = '(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|include|require|create_function|preg_replace)';
-    public const ENGINE_VERSION = 'shieldx-scanner-0.6.2';
+    public const ENGINE_VERSION = 'shieldx-scanner-0.6.3';
     private const FILE_EVALUATION_BUDGET_SECONDS = 0.1;
     /** Error suppression, brackets and short quoted text that may precede an evaluated expression. */
     private const EVAL_PREFIX = '\s*+(?:(?:[@(]|\'[^\'\r\n]{0,32}\'\s*\.|"[^"\r\n]{0,32}"\s*\.)\s*+){0,8}+';

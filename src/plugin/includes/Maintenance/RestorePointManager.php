@@ -18,6 +18,7 @@ use ShieldX\Storage\DurableJobStore;
 use ShieldX\Storage\FilesystemAdapter;
 use ShieldX\Storage\ResumableJobStore;
 use ShieldX\Support\Json;
+use ShieldX\Support\SiteIdentity;
 use ShieldX\Support\WordPressPaths;
 
 final class RestorePointManager
@@ -50,6 +51,13 @@ final class RestorePointManager
     /** Exception codes. The message names the file and is shown to the administrator. */
     private const CAPTURE_FAILED = 134501;
     private const CAPTURE_PAUSED = 134502;
+    private const CAPTURE_NO_SPACE = 134503;
+    /** A default point without all site files: the fixed critical paths, or a configured list of paths. */
+    public const IMPORTANT_FILES = 'important_files';
+    /** Never fill the disk completely. The site and the database need room too. */
+    private const SPACE_RESERVE_BYTES = 134217728;
+    /** Small points made before updates and setting changes have their own limit. */
+    public const CHANGE_POINTS_KEPT = 20;
     /** Marks a stored path that is not UTF-8. A real path can never contain a zero byte. */
     private const ENCODED_PATH = "\0b64:";
     private const MANIFEST_PART_ITEMS = 1000;
@@ -65,6 +73,10 @@ final class RestorePointManager
      * job checkpoint never contains the complete file index.
      */
     private const INLINE_BASE_INDEX_ENTRIES = 1000;
+    /** With Drive-only storage, this folder keeps the file list of the newest uploaded point, without file copies. */
+    private const DRIVE_BASELINE_DIRECTORY = '.drive-baseline';
+    /** Every upload checks each point below it, and one lost Drive file breaks all points above it. */
+    private const DRIVE_CHAIN_POINTS = 30;
     private const BASE_INDEX_BUCKETS = 256;
     private const BASE_INDEX_CHUNK_ENTRIES = 500;
     private const BASE_INDEX_CHUNK_BYTES = 524288;
@@ -105,6 +117,12 @@ final class RestorePointManager
 
     /** @var array<string,array<int,array<int,array<string,mixed>>>> */
     private $baseFileIndexBuckets = [];
+
+    /** @var array<string,true> Update captures of points that this request deleted. */
+    private $retiredCaptures = [];
+
+    /** @var string */
+    private $networkStoragePattern = '';
 
     public function __construct(FileStorage $storage, DatabaseBackupManager $databaseBackups, string $rootDir = '', ?RestorePointSettings $settings = null, ?FileTypeSettings $fileTypes = null, ?DurableJobStore $durableJobs = null, ?ResumableJobStore $resumableJobs = null)
     {
@@ -918,24 +936,32 @@ final class RestorePointManager
         $includeDatabase = $includeDatabase && $this->settings->includeDatabase();
         $selectedPaths = $this->expandBackupTargets($paths, $forceFullSiteSnapshot);
         // Only reuse a baseline captured from the same roots with the same configuration opt-in.
-        $roots = array_map([$this, 'normalizePath'], $selectedPaths);
-        sort($roots, SORT_STRING);
-        $scope = hash('sha256', ($forceFullSiteSnapshot || $this->settings->allowFullSiteSnapshots() ? '1' : '0')
-            . "\0" . implode("\0", array_unique($roots)));
-        $baseManifest = empty($paths) && !$forceFullSiteSnapshot ? $this->latestFullSiteManifest() : null;
+        $scope = $this->captureScopeHash($selectedPaths, $forceFullSiteSnapshot);
+        $root = $this->normalizePath($this->rootPath());
+        $baseManifest = empty($paths) && !$forceFullSiteSnapshot ? $this->latestBaseManifest($scope) : null;
         if (is_array($baseManifest) && !empty($baseManifest['_baseline_too_large'])) {
             return ['ok' => false, 'status' => 'failed', 'restore_id' => '', 'message' => 'The previous restore point has an oversized legacy index manifest. Review or replace that baseline before retrying.'];
+        }
+        $driveBaseline = empty($paths) && !$forceFullSiteSnapshot ? $this->newestDriveBaseline($scope) : null;
+        if ($driveBaseline !== null && strcmp((string) ($driveBaseline['created_us'] ?? ''), (string) ($baseManifest['created_us'] ?? '')) > 0) {
+            $baseManifest = $driveBaseline;
+        } else {
+            $driveBaseline = null;
         }
         $baseFileIndex = [];
         $baseFileIndexParts = [];
         $baseFileIndexPath = '';
-        if (is_array($baseManifest) && ($baseManifest['capture_scope_sha256'] ?? '') !== $scope) {
-            $baseManifest = null;
-        }
+        $siteProof = BackupStorageManager::siteProof($this->storage);
         if (is_array($baseManifest) && BackupStorageSettings::fromWordPress()->usesGoogle()) {
             $remote = BackupStorageManager::fromWordPress();
+            // This site is a copy, was moved, or has a new address. The site that made the old points can delete them in Drive.
+            if ($remote->needsPointOfAnotherSite($baseManifest)) {
+                $baseManifest = null;
+            }
+        }
+        if (is_array($baseManifest) && isset($remote)) {
             $baseId = (string) ($baseManifest['restore_id'] ?? '');
-            if (!($reason === 'scheduled_restore_point' ? $remote->scheduledBaseAvailable($baseId) : $remote->newPointCanUseBase($baseId))) {
+            if (!($reason === 'scheduled_restore_point' || $driveBaseline !== null ? $remote->scheduledBaseAvailable($baseId) : $remote->newPointCanUseBase($baseId))) {
                 // Start a fresh chain without changing the selected backup paths.
                 $baseManifest = null;
             }
@@ -954,6 +980,10 @@ final class RestorePointManager
             $baseFileIndexCount = count($baseFileIndex);
             $prepareBaseline = false;
         }
+        $coversRoot = empty($paths) && $root !== '' && in_array($root, array_map([$this, 'normalizePath'], $selectedPaths), true);
+        // A site keeps some of its folders elsewhere. Without them the copy is useful, but it is not the full site.
+        $outside = $coversRoot && WordPressPaths::canonicalPath($root) === WordPressPaths::canonicalPath(WordPressPaths::siteRoot())
+            ? self::foldersOutsideSite() : [];
         $manifest = [
             'restore_id' => $restoreId,
             // Every newly created restore point uses the v2 manifest contract.
@@ -970,7 +1000,11 @@ final class RestorePointManager
             'root_checked' => true,
             'include_database' => $includeDatabase,
             'database_backup' => null,
-            'snapshot_scope' => empty($paths) ? 'full_site' : 'selected_paths',
+            'snapshot_scope' => !empty($paths) ? 'selected_paths' : ($coversRoot && $outside === [] ? 'full_site' : self::IMPORTANT_FILES),
+            'folders_outside' => $outside,
+            'site_proof' => $siteProof,
+            // Such a point is never replaced by one that has only a part of the site folder.
+            'whole_folder' => !$updateFileScope && $root !== '' && in_array($root, array_map([$this, 'normalizePath'], $selectedPaths), true),
             'snapshot_mode' => $incremental ? 'incremental' : 'full',
             'file_export_mode' => $updateFileScope ? self::UPDATE_FILES_EXPORT : ($forceFullSiteSnapshot ? 'full_root_policy' : 'policy'),
             'full_root_export' => $forceFullSiteSnapshot,
@@ -1003,7 +1037,7 @@ final class RestorePointManager
         // database connection or table discovery. The first progressive batch
         // initializes the database export after this durable job state has
         // already been returned to the administrator.
-        $phase = $prepareBaseline ? 'base_index_prepare' : ($includeDatabase ? 'database_prepare' : 'files');
+        $phase = $prepareBaseline ? 'base_index_prepare' : ($includeDatabase ? 'database_prepare' : $this->filesPhase($manifest));
         $dbBackupId = '';
         $dbProgress = [];
 
@@ -1080,8 +1114,14 @@ final class RestorePointManager
         do {
             $directory = $this->restoreDirectory() . '/' . $id;
             $base = $this->manifestById($id, 'local');
+            if (!$base && !is_dir($directory) && !isset($state['seen'][$id]) && self::driveOnly()
+                && ($id !== $job['manifest']['base_restore_id'] || $this->driveBaseline($id) !== null)
+                && BackupStorageManager::fromWordPress()->driveBaselineIntact($id)) {
+                unset($job['verify_base']);
+                return true;
+            }
             if (!$base || !empty($base['truncated']) || isset($state['seen'][$id])
-                || ($base['snapshot_scope'] ?? '') !== 'full_site'
+                || self::effectiveScope($base) !== self::effectiveScope($job['manifest'])
                 || (empty($state['cursor']) && $this->restoreRootError([$base]) !== '')) {
                 break;
             }
@@ -1117,7 +1157,7 @@ final class RestorePointManager
         $job['deleted_done'] = true;
         $job['base_file_index'] = $job['base_file_keys'] = $job['base_file_index_parts'] = [];
         $job['base_file_index_count'] = 0;
-        $job['phase'] = !empty($job['manifest']['include_database']) ? 'database_prepare' : 'files';
+        $job['phase'] = !empty($job['manifest']['include_database']) ? 'database_prepare' : $this->filesPhase($job['manifest']);
         return true;
     }
 
@@ -1169,6 +1209,7 @@ final class RestorePointManager
         $manifest = isset($job['manifest']) && is_array($job['manifest']) ? $job['manifest'] : [];
         $manifest['limits'] = ['max_files' => 0, 'max_bytes' => 0];
         $beforeFiles = null;
+        error_clear_last();
 
         try {
             if ((string) ($manifest['root'] ?? '') !== '' && $this->comparableRoot((string) $manifest['root']) !== $this->comparableRoot($this->rootPath())) {
@@ -1191,7 +1232,11 @@ final class RestorePointManager
             }
             if (in_array((string) ($job['phase'] ?? ''), ['base_index_prepare', 'base_index_indexing'], true)) {
                 if ((string) $job['phase'] === 'base_index_prepare') {
-                    $this->prepareBaseFileIndexBatch($job, $batchFiles, $maxSeconds, $started);
+                    // One pass reads at most 100 records. Use the size and time of the whole batch.
+                    $passes = max(1, intdiv($batchFiles, 100));
+                    do {
+                        $this->prepareBaseFileIndexBatch($job, $batchFiles, $maxSeconds, $started);
+                    } while (--$passes > 0 && $job['phase'] === 'base_index_prepare' && (microtime(true) - $started) < $maxSeconds);
                 } else {
                     $this->indexBaseFileIndexBatch($job, $maxSeconds, $started);
                 }
@@ -1296,7 +1341,27 @@ final class RestorePointManager
                     'warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($dbProgress['warning_details'] ?? [])),
                 ];
                 $job['manifest'] = $manifest;
-                $job['phase'] = 'files';
+                $job['phase'] = $this->filesPhase($manifest);
+            }
+
+            if (in_array((string) ($job['phase'] ?? 'files'), ['space_check', 'space_discard'], true)) {
+                $done = $job['phase'] === 'space_check'
+                    ? $this->measureFullSiteBatch($job, $maxSeconds, $started)
+                    : $this->discardCapturedFiles($restoreId, $started + $maxSeconds);
+                if ($done) {
+                    $job['phase'] = !empty($job['manifest']['include_database']) && empty($job['manifest']['database_backup'])
+                        ? 'database_prepare' : 'files';
+                }
+                $manifest = $job['manifest'];
+                if ($job['phase'] !== 'files') {
+                    $job['updated_at'] = gmdate('c');
+                    if (!$this->writeRestoreJob($restoreId, $job)) {
+                        throw new \RuntimeException('Could not persist restore point progress.');
+                    }
+                    $this->checkpointResumableRestore($job);
+
+                    return $this->publicProgressiveCreateState($job);
+                }
             }
 
             $processedFiles = 0;
@@ -1434,6 +1499,9 @@ final class RestorePointManager
             return $this->publicProgressiveCreateState($job);
         } catch (\Throwable $error) {
             $job = $beforeFiles ?? $job;
+            if ($this->useImportantFilesInstead($restoreId, $job, $error)) {
+                return $this->publicProgressiveCreateState($job);
+            }
             $explained = in_array($error->getCode(), [self::CAPTURE_FAILED, self::CAPTURE_PAUSED], true);
             $pause = $explained ? $error->getCode() === self::CAPTURE_PAUSED : $this->isResumableStorageError($error);
             $job['status'] = $pause ? 'paused' : 'failed';
@@ -1599,6 +1667,22 @@ final class RestorePointManager
         return ['plugins_only' => $pluginsOnly, 'items' => $storage->mergeRestorePoints($local, 8, $selected), 'page' => $page, 'pages' => $pages, 'total' => $total];
     }
 
+    /**
+     * One point as the history shows it, without its file list or a download. Empty when it is unknown.
+     *
+     * @return array<string,mixed>
+     */
+    public function listedPoint(string $restoreId): array
+    {
+        if ($this->restorePointInfoFromDirectory($restoreId) === null) {
+            return [];
+        }
+        $path = $this->storage->restoreManifest($this->restoreDirectory() . '/' . $restoreId);
+        $local = $path !== '' && is_file($path) ? $this->summarizeManifests([$path]) : [];
+
+        return BackupStorageManager::fromWordPress()->mergeRestorePoints($local, 1, [$restoreId => true])[0] ?? [];
+    }
+
     /** Legacy manifests were written at finalization. A later rewrite delays eligibility. */
     public function localManifestCompletionTime(string $restoreId): string
     {
@@ -1618,6 +1702,7 @@ final class RestorePointManager
     private function summarizeManifests(array $files): array
     {
         $items = [];
+        $sizeDeadline = microtime(true) + 1.5;
         foreach ($files as $file) {
             $manifest = $this->readJson($file);
             if (empty($manifest)) {
@@ -1639,7 +1724,11 @@ final class RestorePointManager
                 'hashes_count' => (int) ($manifest['hashes_count'] ?? 0),
                 'indexed_files_count' => (int) ($manifest['indexed_files_count'] ?? count((array) ($manifest['file_index'] ?? []))),
                 'bytes_exported' => (int) ($manifest['bytes_exported'] ?? 0),
-                'snapshot_scope' => (string) ($manifest['snapshot_scope'] ?? ''),
+                'encrypted_bytes' => $this->encryptedBytes($manifest, $sizeDeadline),
+                'snapshot_scope' => self::effectiveScope($manifest),
+                'space_limited' => !empty($manifest['space_limited']),
+                'folders_outside' => self::outsideFolders($manifest),
+                'file_types' => self::savedFileTypes($manifest),
                 'scope_status' => (string) ($manifest['scope_status'] ?? ''),
                 'manual_drive_destination' => (string) ($manifest['manual_drive_destination'] ?? ''),
                 'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
@@ -1655,6 +1744,14 @@ final class RestorePointManager
         }
 
         return $items;
+    }
+
+    /** Size of the separate encrypted copies of an update point. Null when it is not known yet. */
+    private function encryptedBytes(array $manifest, float $deadline): ?int
+    {
+        $id = $manifest['scope_package_update']['stream']['job_id'] ?? '';
+
+        return is_string($id) && $id !== '' ? NativePackageCapture::fromWordPress()->storedBytes($id, $deadline) : 0;
     }
 
     /**
@@ -1702,9 +1799,14 @@ final class RestorePointManager
             $keep = array_filter($points, static function (array $point) use ($cutoff): bool {
                 return $point['created'] >= $cutoff;
             });
-            $result = $this->pruneRestorePoints($root, $points, $keep);
+            $others = array_diff_key(self::pointsOfOtherSites($points), $keep);
+            $result = $this->pruneRestorePoints($root, $points, $keep + $others);
             $result['before_date'] = $beforeDate;
             $result['message'] = $result['ok'] ? 'Restore point cleanup completed.' : 'Some restore point files could not be deleted.';
+            if ($others !== []) {
+                $result['skipped_restore_points'] += count($others);
+                $result['message'] .= ' ' . __('Restore points of another WordPress site in the same backup folder were kept.', 'xerotact-shield-x-security');
+            }
             return $result;
         });
     }
@@ -1759,6 +1861,95 @@ final class RestorePointManager
 
         return $this->withRestoreInventoryLock(LOCK_EX, function () use ($root, $restoreId): array {
             return $this->deleteUnusedRestorePoint($root, $restoreId);
+        });
+    }
+
+    /**
+     * Delete a restore point that only exists in Google Drive.
+     *
+     * @return array<string,mixed>
+     */
+    public function deleteDriveCopy(string $restoreId): array
+    {
+        $restoreId = trim($restoreId);
+        if ($this->restorePointInfoFromDirectory($restoreId) === null) {
+            return ['ok' => false, 'message' => 'Choose a valid restore point.'];
+        }
+
+        return $this->withRecoveryIdle(function () use ($restoreId): array {
+            $inventory = $this->verifiedCleanupInventory($this->restoreDirectory());
+            if (!isset($inventory['points'])) {
+                return $inventory;
+            }
+            if (isset($inventory['points'][$restoreId])) {
+                return ['ok' => false, 'message' => __('This restore point is also stored on this server. Delete the local copy first.', 'xerotact-shield-x-security')];
+            }
+            if (in_array($restoreId, array_column($inventory['points'], 'parent'), true)) {
+                return ['ok' => false, 'message' => __('A newer restore point on this server needs this copy. Delete the newer restore point first.', 'xerotact-shield-x-security')];
+            }
+            $storage = BackupStorageManager::fromWordPress();
+            $scope = $storage->scopedSetupRemoteSummary($restoreId);
+            $restore = (new SetupScopeRestore())->status();
+            $setup = \ShieldX\Core\SetupModeJob::fromWordPress()->status();
+            if (($scope !== [] && $scope['scope_status'] !== 'sealed')
+                || (($restore['restore_id'] ?? '') === $restoreId && in_array($restore['status'] ?? '', ['running', 'paused', 'uncertain'], true))
+                || (($setup['restore_id'] ?? '') === $restoreId
+                    && in_array($setup['status'] ?? '', ['queued', 'initializing', 'running', 'paused', 'applying', 'uncertain'], true))) {
+                return ['ok' => false, 'message' => __('A running setup or restore still needs this restore point.', 'xerotact-shield-x-security')];
+            }
+
+            return $storage->forgetDrivePoint($restoreId) + ['restore_id' => $restoreId, 'deleted_files' => 0, 'deleted_bytes' => 0];
+        });
+    }
+
+    /** Apply the retention limit to site backups in Google Drive. Nothing happens until the owner turns this on. */
+    public function enforceDriveRetention(): void
+    {
+        if (!$this->settings->retentionDrive() || $this->settings->retentionMode() === 'unlimited') {
+            return;
+        }
+        $this->withRecoveryIdle(function (): array {
+            $storage = BackupStorageManager::fromWordPress();
+            $inventory = $this->settings->retentionStillCurrent() ? $this->verifiedCleanupInventory($this->restoreDirectory()) : [];
+            $points = isset($inventory['points']) ? $storage->driveSiteBackups() : null;
+            // On any doubt nothing is deleted. A copied site can share the private catalog. Its backups must not expire here.
+            if ($points === null || self::pointsOfOtherSites($inventory['points']) !== []) {
+                return ['ok' => false];
+            }
+            foreach ($points as $id => $point) {
+                $points[$id] = $point + ['id' => $id, 'pending' => false, 'failed' => false, 'quarantine' => false];
+            }
+            uasort($points, [self::class, 'newestFirst']);
+            $checked = [];
+            $available = static function (string $id) use ($storage, &$checked): bool {
+                return $checked[$id] = $checked[$id] ?? $storage->driveChainAvailable($id);
+            };
+            $keep = $this->retainedPoints($points, $available);
+            $expired = array_diff_key($points, $keep, $inventory['points']);
+            if ($expired === []) {
+                return ['ok' => true];
+            }
+            // Drive must still have the newest copy, or it can have a problem that hides the others too.
+            $proof = '';
+            foreach (['site', 'folder', 'partial'] as $group) {
+                $proof = $proof !== '' ? $proof : (string) array_search($group, array_column($points, 'group', 'id'), true);
+            }
+            if ($proof === '' || !$available($proof) || in_array(false, $checked, true)) {
+                return ['ok' => false];
+            }
+            $needed = array_fill_keys(array_column(array_diff_key($points, $expired), 'parent'), true)
+                + array_fill_keys(array_column($inventory['points'], 'parent'), true);
+            $deleted = 0;
+            // The newest point comes first, so a child is always handled before the points that it needs.
+            foreach ($expired as $id => $point) {
+                if (isset($needed[$id]) || $deleted >= 10 || empty($storage->forgetDrivePoint((string) $id)['ok'])) {
+                    $needed[$point['parent']] = true;
+                    continue;
+                }
+                ++$deleted;
+            }
+
+            return ['ok' => true];
         });
     }
 
@@ -1824,6 +2015,7 @@ final class RestorePointManager
                     $remaining[$id] = $destination;
                     break;
                 }
+                $this->saveDriveBaseline($id, $points);
                 if (empty($this->deleteVerifiedRestorePoint($root, $id, $point)['ok'])) {
                     break;
                 }
@@ -1881,9 +2073,12 @@ final class RestorePointManager
             }
             // Setup owns its event staging area until the job finishes. Remove only
             // the uploaded snapshot, keeping its signed manifest until the last step.
+            $captures = self::captureIds((string) file_get_contents($manifest));
             if (self::isolatedRestoreActive() || empty($this->deleteDirectoryInsideRoot($directory, $root)['ok'])) {
                 return ['ok' => false];
             }
+            $this->retiredCaptures += $captures;
+            $this->releaseRetiredCaptures();
             return ['ok' => $archive === '' || (!self::isolatedRestoreActive()
                 && $this->databaseBackups->retireUnreferencedArchiveUnderInventoryLock($archive, $databaseSha, ''))];
         });
@@ -1913,6 +2108,9 @@ final class RestorePointManager
             return ['ok' => false, 'message' => 'This restore point contains a quarantined file and is required until the file is restored.'];
         }
         $deleted = $this->deleteVerifiedRestorePoint($root, $restoreId, $points[$restoreId]);
+        $released = $this->releaseRetiredCaptures();
+        $deleted['deleted_files'] = (int) ($deleted['deleted_files'] ?? 0) + $released['files'];
+        $deleted['deleted_bytes'] = (int) ($deleted['deleted_bytes'] ?? 0) + $released['bytes'];
 
         return [
             'ok' => !empty($deleted['ok']),
@@ -1964,6 +2162,7 @@ final class RestorePointManager
             $deleted = $this->deleteDirectoryInsideRoot($directory, $root);
             if (!empty($deleted['ok'])) {
                 $restoreId = (string) ($manifest['restore_id'] ?? '');
+                $this->retiredCaptures += self::captureIds((string) wp_json_encode($manifest));
                 if (BackupStorageManager::fromWordPress()->scopedSetupRemoteSummary($restoreId) === []) {
                     try {
                         SetupDatabaseSnapshot::fromWordPress()->deleteEventStage($restoreId);
@@ -1997,7 +2196,132 @@ final class RestorePointManager
         if (is_string($root) && is_string($directory) && !is_link($path)
             && basename($directory) === $id && $this->pathInsideRootByString($directory, $root)) {
             $this->deleteScopedRestoreDirectory($directory, $root, $manifest);
+            if ($this->retiredCaptures !== []) {
+                $this->withRestoreInventoryLock(LOCK_EX, function (): array {
+                    return $this->releaseRetiredCaptures();
+                });
+            }
         }
+    }
+
+    /** @return array<string,true> */
+    private static function captureIds(string $contents): array
+    {
+        return preg_match_all('/update-[a-f0-9]{32}/', $contents, $matches) ? array_fill_keys($matches[0], true) : [];
+    }
+
+    /** Every capture that a manifest or an unfinished job in this storage still names. Null when one cannot be read. */
+    private function referencedCaptures(): ?array
+    {
+        $found = [];
+        foreach ((array) @scandir($this->restoreDirectory()) as $id) {
+            $directory = $this->restoreDirectory() . '/' . $id;
+            if (strpos((string) $id, '.scope-download-') === 0) {
+                if ((int) @filemtime($directory) > time() - 2 * 86400) {
+                    // A download from Drive installs the copies before its point is visible.
+                    return null;
+                }
+                continue;
+            }
+            if ($this->restorePointInfoFromDirectory((string) $id) === null) {
+                continue;
+            }
+            $known = false;
+            foreach ([$this->storage->restoreManifest($directory), $this->restoreJobPath((string) $id)] as $path) {
+                if ($path !== '' && is_file($path)) {
+                    // Only small change points name a capture, near the start of their manifest.
+                    $contents = @file_get_contents($path, false, null, 0, self::BASE_INDEX_SOURCE_MAX_BYTES);
+                    if (!is_string($contents)) {
+                        return null;
+                    }
+                    $found += self::captureIds($contents);
+                    $known = true;
+                }
+            }
+            if (!$known) {
+                return null;
+            }
+        }
+
+        return $found;
+    }
+
+    /** A restore or a rollback can still read the copies of a point that is gone. */
+    private static function packageRestoreActive(): bool
+    {
+        $restore = get_option(SetupScopeRestore::OPTION, []);
+
+        return in_array(is_array($restore) ? ($restore['status'] ?? '') : 'uncertain', ['running', 'paused', 'uncertain'], true)
+            || self::isolatedRestoreActive();
+    }
+
+    /**
+     * Remove the encrypted copies of deleted update points. Called with the inventory lock held.
+     * What does not fit in the time is left for the daily cleanup.
+     *
+     * @return array{files:int,bytes:int}
+     */
+    private function releaseRetiredCaptures(): array
+    {
+        $result = ['files' => 0, 'bytes' => 0];
+        $captures = array_keys($this->retiredCaptures);
+        $this->retiredCaptures = [];
+        if ($captures === []) {
+            return $result;
+        }
+        $deadline = microtime(true) + 8.0;
+        $finished = false;
+        try {
+            $referenced = self::packageRestoreActive() ? null : $this->referencedCaptures();
+            $finished = $referenced !== null;
+            $service = NativePackageCapture::fromWordPress();
+            foreach ($referenced === null ? [] : $captures as $id) {
+                if (!isset($referenced[$id])) {
+                    $freed = $service->discard($id, $deadline);
+                    $result['files'] += $freed['files'];
+                    $result['bytes'] += $freed['bytes'];
+                    $finished = $finished && $freed['done'];
+                }
+            }
+        } catch (\Throwable $error) {
+            $finished = false;
+        }
+        if (!$finished && $captures !== []) {
+            wp_schedule_single_event(time() + 300, 'shieldx_temp_cleanup');
+        }
+
+        return $result;
+    }
+
+    /**
+     * Daily: apply the retention policy, and remove old update copies that no restore point can use any more.
+     *
+     * @return array<string,mixed>
+     */
+    public function cleanupUnusedCopies(): array
+    {
+        if (!is_dir($this->restoreDirectory())) {
+            return ['ok' => true];
+        }
+        // Small points are also created between two complete ones.
+        $this->enforceRetention();
+
+        return $this->withRestoreInventoryLock(LOCK_EX, function (): array {
+            $points = $this->cleanupInventory($this->restoreDirectory())['points'] ?? null;
+            if ($points !== null) {
+                $this->dropDriveBaselines((self::driveOnly() ? BackupStorageManager::fromWordPress()->driveParents() : []) + self::unfinishedBases($points));
+            }
+            $referenced = self::packageRestoreActive() ? null : $this->referencedCaptures();
+            if ($referenced === null) {
+                return ['ok' => false];
+            }
+            $result = NativePackageCapture::fromWordPress()->sweep($referenced, microtime(true) + 8.0);
+            if (!$result['done']) {
+                wp_schedule_single_event(time() + 300, 'shieldx_temp_cleanup');
+            }
+
+            return ['ok' => true] + $result;
+        });
     }
 
     /** @param array<string,mixed> $manifest */
@@ -2234,7 +2558,13 @@ final class RestorePointManager
                     'available' => is_array($backup),
                 ];
             };
-            try { $database = $this->databaseBackups->withPinnedArchiveRead($databaseBackupId, true, $summarize); }
+            try {
+                // The signed table list of a local archive is enough to show it. A restore reads and checks all its rows.
+                $database = $this->databaseBackups->withPinnedArchiveRead($databaseBackupId, false, $summarize);
+                if (!$database['available']) {
+                    $database = $this->databaseBackups->withPinnedArchiveRead($databaseBackupId, true, $summarize);
+                }
+            }
             catch (\Throwable $error) { $database = $summarize(null); }
         }
 
@@ -2245,7 +2575,10 @@ final class RestorePointManager
             'created_by' => (int) ($manifest['created_by'] ?? 0),
             'reason' => (string) ($manifest['reason'] ?? ''),
             'site_url' => (string) ($manifest['site_url'] ?? ''),
-            'snapshot_scope' => (string) ($manifest['snapshot_scope'] ?? ''),
+            'snapshot_scope' => self::effectiveScope($manifest),
+            'space_limited' => !empty($manifest['space_limited']),
+            'folders_outside' => self::outsideFolders($manifest),
+            'file_types' => self::savedFileTypes($manifest),
             'file_export_mode' => (string) ($manifest['file_export_mode'] ?? 'policy'),
             'scope_status' => (string) ($manifest['scope_status'] ?? ''),
             'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
@@ -2819,6 +3152,8 @@ final class RestorePointManager
             'created_at' => (string) ($manifest['created_at'] ?? ''),
             'reason' => (string) ($manifest['reason'] ?? ''),
             'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
+            'not_included' => self::coverageNotice(['snapshot_scope' => self::effectiveScope($manifest), 'space_limited' => !empty($manifest['space_limited']),
+                'folders_outside' => self::outsideFolders($manifest), 'file_types' => self::savedFileTypes($manifest)]),
             'files_total' => $filesTotal,
             'protected_files' => $protectedFiles,
             'database' => $database,
@@ -3256,7 +3591,54 @@ final class RestorePointManager
 
     public function recoveryReady(string $restoreId): bool
     {
-        return $this->supportsScopedRecovery() && $this->verifiedRecoverySnapshot($restoreId);
+        $state = $this->recoveryState($restoreId);
+        $ready = $this->supportsScopedRecovery() && $this->verifiedRecoverySnapshot($restoreId);
+        RecoveryStatusMemory::store('local|' . $restoreId, $state, $ready);
+
+        return $ready;
+    }
+
+    /**
+     * Status for a page. It repeats the complete check when a manifest or a database archive changed, or after some hours.
+     * Use recoveryReady() before a restore.
+     */
+    public function recoveryStatus(string $restoreId): bool
+    {
+        $state = $this->recoveryState($restoreId);
+
+        return $state !== '' && RecoveryStatusMemory::remember('local|' . $restoreId, $state, function () use ($restoreId): bool {
+            return $this->supportsScopedRecovery() && $this->verifiedRecoverySnapshot($restoreId);
+        });
+    }
+
+    /** What a quick look can tell about a local point and the points that it needs. Empty when a part is missing. */
+    private function recoveryState(string $restoreId): string
+    {
+        try {
+            $manifest = $this->completedLocalManifest($restoreId, true);
+            $chain = $manifest !== [] ? $this->restoreManifestChain($manifest, 'local') : [];
+            $database = $chain !== [] ? $this->storage->sensitiveFile($this->storage->baseDir() . '/db-backups/' . (string) ($manifest['database_backup']['backup_id'] ?? '') . '.zip') : '';
+            if ($database === '' || !is_file($database)) {
+                return '';
+            }
+            $state = [defined('SHIELDX_RECOVERY_VERSION') ? (string) SHIELDX_RECOVERY_VERSION : '', (string) filesize($database), (string) filemtime($database)];
+            foreach ($chain as $point) {
+                $state[] = (string) ($point['restore_id'] ?? '') . '|' . (string) ($point['manifest_hmac'] ?? '');
+                foreach (array_merge((array) ($point['files_parts'] ?? []), (array) ($point['file_index_parts'] ?? [])) as $part) {
+                    $path = $this->manifestPartPath((string) ($point['restore_id'] ?? ''), (string) ($part['path'] ?? ''));
+                    if ($path === '' || !is_file($path)) {
+                        return '';
+                    }
+                    $state[] = (string) filesize($path) . '|' . (string) filemtime($path);
+                }
+                // A point without changed files has no such folder after a download from Drive.
+                $state[] = is_dir($this->restoreDirectory() . '/' . (string) ($point['restore_id'] ?? '') . '/files') ? 'files' : 'no files';
+            }
+
+            return implode("\n", $state);
+        } catch (\Throwable $error) {
+            return '';
+        }
     }
 
     private function supportsScopedRecovery(): bool
@@ -3294,7 +3676,7 @@ final class RestorePointManager
             return ['ok' => false, 'message' => __('Update SHIELD-X Recovery to 2.0.106 or later before starting a full restore.', 'xerotact-shield-x-security')];
         }
         $manifest = $readinessOnly ? $this->completedLocalManifest($restoreId, true) : $this->manifestById($restoreId);
-        if ($readinessOnly && ($manifest['snapshot_scope'] ?? '') !== 'full_site') {
+        if ($readinessOnly && self::effectiveScope($manifest) !== 'full_site') {
             return ['ok' => false];
         }
         if (!$manifest) {
@@ -3653,6 +4035,10 @@ final class RestorePointManager
             'database_warning_count' => max(0, (int) ($manifest['database_backup']['warning_count'] ?? 0)),
             'database_warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
             'truncated' => !empty($manifest['truncated']),
+            'snapshot_scope' => self::effectiveScope($manifest),
+            'space_limited' => !empty($manifest['space_limited']),
+            'folders_outside' => self::outsideFolders($manifest),
+            'file_types' => self::savedFileTypes($manifest),
             'percent' => 100,
             'files_processed' => $metadataSkipped + $hashChecks,
             'files_total' => max(1, $metadataSkipped + $hashChecks),
@@ -4237,6 +4623,7 @@ final class RestorePointManager
         $baselinePreparing = in_array($phase, ['base_index_prepare', 'base_index_indexing'], true);
         $databasePreparing = $phase === 'database_prepare';
         $databaseExporting = $phase === 'database';
+        $spaceChecking = in_array($phase, ['space_check', 'space_discard'], true);
         $databaseLiveMetrics = $databaseExporting && (
             (int) ($dbProgress['pages_processed'] ?? 0) > 0
             || (int) ($dbProgress['rows_exported'] ?? 0) > 0
@@ -4284,6 +4671,10 @@ final class RestorePointManager
             'database_warning_count' => max(0, (int) ($manifest['database_backup']['warning_count'] ?? 0)),
             'database_warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
             'truncated' => !empty($manifest['truncated']),
+            'snapshot_scope' => self::effectiveScope($manifest),
+            'space_limited' => !empty($manifest['space_limited']),
+            'folders_outside' => self::outsideFolders($manifest),
+            'file_types' => self::savedFileTypes($manifest),
             'percent' => max(0, min(100, $percent)),
             // The first database request only selects tables. Once an export
             // page is checkpointed, its table/throughput metrics are real and
@@ -4295,7 +4686,7 @@ final class RestorePointManager
                 ? __('Preparing the complete database export before files are captured.', 'xerotact-shield-x-security')
                 : ($databaseExporting
                     ? __('Exporting database tables before files are captured.', 'xerotact-shield-x-security')
-                    : '')),
+                    : ($spaceChecking ? __('Checking if all site files fit on this server.', 'xerotact-shield-x-security') : ''))),
             'percent_label' => ($baselinePreparing || $databasePreparing || ($databaseExporting && !$databaseLiveMetrics))
                 ? __('Database', 'xerotact-shield-x-security')
                 : ($databaseExporting
@@ -4612,6 +5003,98 @@ final class RestorePointManager
         }
     }
 
+    public static function spaceNotice(): string
+    {
+        return __('Not enough free disk space for all site files. This backup has only the important files, and the database if you chose it. Free up space, then create a new backup.', 'xerotact-shield-x-security');
+    }
+
+    /**
+     * Say in plain words what a backup of the site does not contain. Empty when it leaves out nothing.
+     *
+     * @param array<string,mixed> $point A restore point from recent(), historyPage(), details() or a finished backup.
+     */
+    public static function coverageNotice(array $point): string
+    {
+        $scope = $point['snapshot_scope'] ?? '';
+        $outside = array_filter((array) ($point['folders_outside'] ?? []), 'is_string');
+        if ($scope === self::IMPORTANT_FILES && $outside === []) {
+            return !empty($point['space_limited']) ? self::spaceNotice() : __('This backup does not contain all site files.', 'xerotact-shield-x-security');
+        }
+        if ($scope !== 'full_site' && $outside === []) {
+            return '';
+        }
+
+        return trim(self::outsideNotice($outside) . ' ' . FileTypeSettings::leftOutNotice($point['file_types'] ?? []));
+    }
+
+    /** @param array<int,string> $folders */
+    public static function outsideNotice(array $folders): string
+    {
+        return $folders === [] ? '' : sprintf(
+            /* translators: %s: list of server folders. */
+            __('This is not a full site backup. These folders are outside the main site folder and are not included: %s. Back them up separately.', 'xerotact-shield-x-security'),
+            implode(', ', $folders)
+        );
+    }
+
+    /**
+     * Folders of this site that a copy of the main site folder does not contain.
+     * A folder that is only linked into the site also counts, because backups never follow links.
+     *
+     * @return array<int,string>
+     */
+    public static function foldersOutsideSite(): array
+    {
+        $root = WordPressPaths::canonicalPath(WordPressPaths::siteRoot());
+        if ($root === '') {
+            return [];
+        }
+        $uploads = function_exists('wp_get_upload_dir') ? (array) wp_get_upload_dir() : [];
+        $folders = [
+            defined('WP_CONTENT_DIR') ? WP_CONTENT_DIR : '', defined('WP_PLUGIN_DIR') ? WP_PLUGIN_DIR : '',
+            defined('WPMU_PLUGIN_DIR') ? WPMU_PLUGIN_DIR : '', $uploads['basedir'] ?? '',
+        ];
+        $outside = [];
+        foreach ($folders as $folder) {
+            $folder = is_string($folder) ? WordPressPaths::normalizeDirectory($folder) : '';
+            $real = WordPressPaths::canonicalPath($folder);
+            if ($folder === '' || !is_dir($folder) || WordPressPaths::contains($root, $real)) {
+                continue;
+            }
+            foreach ($outside as $known) {
+                if (WordPressPaths::contains($known, $real !== '' ? $real : $folder)) {
+                    continue 2;
+                }
+            }
+            $outside[$folder] = $real !== '' ? $real : $folder;
+        }
+
+        return array_map('strval', array_keys($outside));
+    }
+
+    /**
+     * Folders that were missing from a point that copied the main site folder. Up to 2.7.16 this was not recorded.
+     *
+     * @param array<string,mixed> $manifest
+     * @return array<int,string>
+     */
+    public static function outsideFolders(array $manifest): array
+    {
+        if (isset($manifest['folders_outside'])) {
+            return array_values(array_filter((array) $manifest['folders_outside'], 'is_string'));
+        }
+        $root = is_string($manifest['root'] ?? null) ? WordPressPaths::canonicalPath($manifest['root']) : '';
+
+        return $root !== '' && self::capturedScope($manifest) === 'full_site'
+            && $root === WordPressPaths::canonicalPath(WordPressPaths::siteRoot()) ? self::foldersOutsideSite() : [];
+    }
+
+    /** @param array<string,mixed> $manifest @return array<int,string> */
+    private static function savedFileTypes(array $manifest): array
+    {
+        return array_values(array_filter((array) ($manifest['file_type_policy']['selected'] ?? []), 'is_string'));
+    }
+
     /** @param array<string,mixed> $manifest */
     private function completionNotice(array $manifest): string
     {
@@ -4629,6 +5112,12 @@ final class RestorePointManager
                 $links,
                 (string) ($manifest['skipped_links'][0] ?? '-')
             );
+        }
+        if (!empty($manifest['space_limited'])) {
+            $notices[] = self::spaceNotice();
+        }
+        if (self::outsideFolders($manifest) !== []) {
+            $notices[] = self::outsideNotice(self::outsideFolders($manifest));
         }
         // The database backup names network tables it left out. Repeat only that part.
         $database = (string) ($manifest['database_backup']['message'] ?? '');
@@ -4962,6 +5451,13 @@ final class RestorePointManager
             $backupPath = $this->storage->newSensitiveFile($filesDirectory . '/' . $backupRelative);
             $backupRelative = substr($backupPath, strlen($filesDirectory) + 1);
             $this->ensureDirectory(dirname($backupPath));
+            if (self::copiesSiteRoot($manifest) && empty($manifest['full_root_export'])) {
+                $free = $this->freeSpace();
+                if ($free !== null && $free < $size + self::SPACE_RESERVE_BYTES / 2) {
+                    // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The second value is a fixed error number.
+                    throw new \RuntimeException('Not enough free storage for the site files.', self::CAPTURE_NO_SPACE);
+                }
+            }
             if (!$this->safeSnapshotDestination($backupPath, $filesDirectory) || !$this->copySnapshotFile($path, $backupPath)) {
                 clearstatcache(true, $path);
                 if (!is_file($path)) {
@@ -5069,12 +5565,11 @@ final class RestorePointManager
             return $this->fullSitePaths();
         }
 
-        $fallback = $this->settings->allowFullSiteSnapshots()
-            ? $this->fullSitePaths()
-            : $this->defaultCriticalPaths();
-        $targets = $this->settings->defaultPaths($fallback);
+        $targets = array_values(array_unique(array_filter(array_map('strval', $this->settings->defaultPaths($this->fullSitePaths())), 'strlen')));
+        $site = array_search($this->normalizePath($this->rootPath()), array_map([$this, 'normalizePath'], $targets), true);
 
-        return array_values(array_unique(array_filter(array_map('strval', $targets), 'strlen')));
+        // The site folder already contains every other path in the list.
+        return $site !== false && $this->rootPath() !== '' ? [$targets[$site]] : $targets;
     }
 
     /**
@@ -5157,14 +5652,412 @@ final class RestorePointManager
         ];
     }
 
+    /** @param array<int,string> $targets */
+    private function captureScopeHash(array $targets, bool $forceFullSiteSnapshot): string
+    {
+        $roots = array_map([$this, 'normalizePath'], $targets);
+        sort($roots, SORT_STRING);
+
+        return hash('sha256', ($forceFullSiteSnapshot || $this->settings->allowFullSiteSnapshots() ? '1' : '0')
+            . "\0" . implode("\0", array_unique($roots)));
+    }
+
     /**
-     * Full-site incremental restore points need a complete full-site index.
-     * A selected-path or truncated manifest would make unrelated files look new
-     * and force unnecessary hashing on the next restore point.
+     * What a point really covers. Up to 2.7.16 a default point was marked full_site, but held only a few critical paths.
+     *
+     * @param array<string,mixed> $manifest
+     */
+    public static function effectiveScope(array $manifest): string
+    {
+        $scope = self::capturedScope($manifest);
+
+        return $scope === 'full_site' && self::outsideFolders($manifest) !== [] ? self::IMPORTANT_FILES : $scope;
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private static function copiesSiteRoot(array $manifest): bool
+    {
+        return ($manifest['snapshot_scope'] ?? '') === 'full_site' || !empty($manifest['folders_outside']);
+    }
+
+    /**
+     * Whether a point copied the whole site folder, even when the site keeps other folders elsewhere.
+     *
+     * @param array<string,mixed> $manifest
+     */
+    public static function copiedWholeFolder(array $manifest): bool
+    {
+        // Up to 2.7.16 this was not recorded.
+        return isset($manifest['whole_folder']) ? $manifest['whole_folder'] === true
+            : self::capturedScope($manifest) === 'full_site' || !empty($manifest['folders_outside']);
+    }
+
+    /**
+     * The group in which a site backup is counted and replaced: 'site' is complete, 'folder' has the whole site folder but not
+     * everything of the site, and 'partial' is all the rest. A point is only replaced by newer ones of its own group.
+     */
+    public static function contentGroup(string $scope, bool $wholeFolder, bool $hasFiles): string
+    {
+        return !$hasFiles || !$wholeFolder ? 'partial' : ($scope === 'full_site' ? 'site' : 'folder');
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private static function capturedScope(array $manifest): string
+    {
+        $scope = $manifest['snapshot_scope'] ?? '';
+        $scope = is_string($scope) ? $scope : '';
+        if ($scope !== 'full_site' || !empty($manifest['full_root_export'])) {
+            return $scope;
+        }
+        $targets = $manifest['capture_scope_sha256'] ?? '';
+        if (is_string($targets) && $targets !== '') {
+            $root = $manifest['root'] ?? '';
+            $root = is_string($root) ? $root : '';
+            // Up to 2.7.16 the site folder could be saved together with paths inside it.
+            $saved = array_map(static function (string $path): string {
+                return str_replace('\\', '/', (string) @realpath($path));
+            }, RestorePointSettings::fromWordPress()->defaultPaths([]));
+            foreach (array_unique([$root, str_replace('\\', '/', (string) @realpath($root))]) as $candidate) {
+                $list = array_unique(array_merge([$candidate], $saved));
+                sort($list, SORT_STRING);
+                foreach (in_array($candidate, $saved, true) ? [$candidate, implode("\0", $list)] : [$candidate] as $paths) {
+                    foreach (['0', '1'] as $configuration) {
+                        if ($candidate !== '' && hash_equals(hash('sha256', $configuration . "\0" . $paths), $targets)) {
+                            return $scope;
+                        }
+                    }
+                }
+            }
+            return self::IMPORTANT_FILES;
+        }
+        // Points from before version 2.0.258 do not record their paths. A list without any ordinary file cannot be the site.
+        $index = isset($manifest['file_index']) && is_array($manifest['file_index']) ? $manifest['file_index'] : [];
+        if ($index === [] || !empty($manifest['file_index_parts'])) {
+            return $scope;
+        }
+        foreach ($index as $relative => $entry) {
+            if (preg_match('~^(?:index\.php|(?:.+/)?\.htaccess|[^/]+/mu-plugins/.+)$~D', (string) $relative) !== 1) {
+                return $scope;
+            }
+        }
+
+        return self::IMPORTANT_FILES;
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private function filesPhase(array $manifest): string
+    {
+        return self::copiesSiteRoot($manifest) && empty($manifest['full_root_export'])
+            && ($manifest['base_restore_id'] ?? '') === '' ? 'space_check' : 'files';
+    }
+
+    /** Null when the server does not tell. A host with its own quota can report the real value through the filter. */
+    private function freeSpace(): ?float
+    {
+        $free = function_exists('disk_free_space') ? @disk_free_space($this->storage->baseDir()) : false;
+        $free = apply_filters('shieldx_backup_free_bytes', $free === false ? null : $free);
+
+        return is_numeric($free) ? max(0.0, (float) $free) : null;
+    }
+
+    /**
+     * Read the file sizes before the first full copy, so a site that does not fit never fills the disk.
+     *
+     * @param array<string,mixed> $job
+     * @return bool True when the check is finished.
+     */
+    private function measureFullSiteBatch(array &$job, int $maxSeconds, float $started): bool
+    {
+        $free = $this->freeSpace();
+        if ($free === null) {
+            return true;
+        }
+        $pending = array_map([self::class, 'decodePath'], array_map('strval', (array) ($job['space_pending'] ?? $job['selected_paths'] ?? [])));
+        $needed = (float) ($job['space_needed'] ?? 0);
+        while ($pending !== []) {
+            $directory = (string) array_pop($pending);
+            // The capture itself reports a folder that cannot be read.
+            foreach (is_dir($directory) ? (array) @scandir($directory) : [] as $item) {
+                $path = $directory . '/' . $item;
+                if (!is_string($item) || $item === '.' || $item === '..' || is_link($path) || $this->isInsideStorage($path)) {
+                    continue;
+                }
+                if (is_dir($path)) {
+                    $pending[] = $path;
+                    continue;
+                }
+                $relative = $this->relativePath($path);
+                if ($relative === '' || !is_file($path) || $this->isProtectedRecoveryRuntimePath($relative)
+                    || ($relative === 'wp-config.php' && !$this->settings->allowFullSiteSnapshots())
+                    || !$this->fileTypes->allowsPath($relative, FileTypeSettings::CONTEXT_BACKUP)) {
+                    continue;
+                }
+                // Disks store whole blocks, and every file also has a record in the backup.
+                $needed += ceil((float) @filesize($path) / 4096) * 4096 + 1024;
+            }
+            if ($needed > $free - self::SPACE_RESERVE_BYTES) {
+                $this->switchToImportantFiles($job, $free);
+                return false;
+            }
+            if (count($pending) > self::INLINE_QUEUE_ENTRIES) {
+                // Keep the job file small. The copy step checks the free space again before each file.
+                break;
+            }
+            if ((microtime(true) - $started) >= $maxSeconds && $pending !== []) {
+                $job['space_pending'] = array_map([self::class, 'encodePath'], $pending);
+                $job['space_needed'] = $needed;
+                return false;
+            }
+        }
+        unset($job['space_pending'], $job['space_needed']);
+
+        return true;
+    }
+
+    /**
+     * A small backup with an honest name is better than none. The database copy in this job stays valid.
+     *
+     * @param array<string,mixed> $job
+     */
+    private function switchToImportantFiles(array &$job, ?float $free): void
+    {
+        $targets = $this->defaultCriticalPaths();
+        $job['manifest'] = array_merge($job['manifest'], [
+            'snapshot_scope' => self::IMPORTANT_FILES, 'snapshot_mode' => 'full', 'base_restore_id' => '',
+            'capture_scope_sha256' => $this->captureScopeHash($targets, false), 'folders_outside' => [], 'whole_folder' => false,
+            'space_limited' => ['free_bytes' => $free === null ? -1 : (int) min($free, PHP_INT_MAX / 2)],
+            'files' => [], 'file_index' => [], 'files_count' => 0, 'hashes_count' => 0, 'indexed_files_count' => 0,
+            'metadata_checked_count' => 0, 'metadata_skipped_count' => 0, 'hash_checks_count' => 0, 'bytes_exported' => 0,
+        ]);
+        unset($job['manifest']['files_parts'], $job['manifest']['file_index_parts'], $job['manifest']['storage_error'],
+            $job['manifest']['skipped_links_count'], $job['manifest']['skipped_links']);
+        $job = array_merge($job, [
+            'phase' => 'space_discard', 'incremental' => false, 'verify_base' => [],
+            'selected_paths' => array_map([self::class, 'encodePath'], $targets),
+            'pending_paths' => array_map([self::class, 'encodePath'], array_reverse($targets)),
+            'pending_paths_external' => false, 'pending_queue_path' => '', 'pending_queue_offset' => 0, 'pending_queue_entries' => 0,
+            'base_file_index' => [], 'base_file_index_path' => '', 'base_file_index_parts' => [], 'base_file_index_count' => 0,
+            'base_file_keys' => [], 'base_index_buffers' => [], 'base_index_chunks' => [], 'base_index_sequences' => [],
+            'deleted_cursor' => 0, 'deleted_done' => true, 'files_seen' => 0, 'directories_seen' => 0,
+        ]);
+        unset($job['space_pending'], $job['space_needed'], $job['pending_queue_size'], $job['deleted_part'], $job['deleted_offset']);
+    }
+
+    /**
+     * The disk became full while an ordinary point copied the site. The new job is saved first, then the copies are removed.
+     *
+     * @param array<string,mixed> $job
+     */
+    private function useImportantFilesInstead(string $restoreId, array &$job, \Throwable $error): bool
+    {
+        $manifest = isset($job['manifest']) && is_array($job['manifest']) ? $job['manifest'] : [];
+        if ((self::effectiveScope($manifest) !== 'full_site' && empty($manifest['folders_outside'])) || !empty($manifest['full_root_export'])
+            || !in_array($job['phase'] ?? '', ['files', 'base_index_prepare', 'base_index_indexing'], true)) {
+            return false;
+        }
+        $last = (string) (error_get_last()['message'] ?? '');
+        $free = $this->freeSpace();
+        if ($error->getCode() !== self::CAPTURE_NO_SPACE && preg_match('/errno=(?:28|122)\b|No space left|quota exceeded/i', $last) !== 1) {
+            return false;
+        }
+        $changed = $job;
+        $this->switchToImportantFiles($changed, $free);
+        $changed['updated_at'] = gmdate('c');
+        if (!$this->writeRestoreJob($restoreId, $changed)) {
+            return false;
+        }
+        $job = $changed;
+        $this->checkpointResumableRestore($job);
+
+        return true;
+    }
+
+    /** Remove the copies of a site that did not fit. The signed job no longer refers to them. */
+    private function discardCapturedFiles(string $restoreId, float $deadline): bool
+    {
+        $directory = $this->restoreDirectory() . '/' . $restoreId;
+        foreach (['files', 'parts', 'base-index'] as $name) {
+            if (!$this->removePathBefore($directory . '/' . $name, $deadline)) {
+                if (microtime(true) >= $deadline) {
+                    return false;
+                }
+                throw new \RuntimeException('Could not remove unfinished copies from backup storage.');
+            }
+        }
+        $this->removeTemporaryFile($this->pendingQueuePath($restoreId));
+        $this->ensureDirectory($directory . '/files');
+
+        return true;
+    }
+
+    private function removePathBefore(string $path, float $deadline): bool
+    {
+        if (is_link($path) || is_file($path)) {
+            return @unlink($path) && microtime(true) < $deadline;
+        }
+        if (!is_dir($path)) {
+            return true;
+        }
+        foreach (array_diff((array) @scandir($path), ['.', '..']) as $item) {
+            if (!$this->removePathBefore($path . '/' . $item, $deadline)) {
+                return false;
+            }
+        }
+
+        return @rmdir($path);
+    }
+
+    /** Drive holds the only copy of the site backups. */
+    private static function driveOnly(): bool
+    {
+        $settings = BackupStorageSettings::fromWordPress();
+
+        return $settings->usesGoogle() && !$settings->keepsLocal();
+    }
+
+    /** A signed file list whose copies are only in Drive. It is never a backup by itself. */
+    private function driveBaseline(string $id): ?array
+    {
+        $store = $this->restoreDirectory() . '/' . self::DRIVE_BASELINE_DIRECTORY;
+        if ($this->restorePointInfoFromDirectory($id) === null || is_link($store) || is_link($store . '/' . $id)) {
+            return null;
+        }
+        $path = $this->storage->restoreManifest($store . '/' . $id);
+        if ($path === '' || !is_file($path) || filesize($path) > self::BASE_INDEX_SOURCE_MAX_BYTES) {
+            return null;
+        }
+        $manifest = $this->readJson($path);
+
+        return ($manifest['restore_id'] ?? '') === $id && $this->manifestHmacValid($manifest) ? $manifest : null;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function newestDriveBaseline(string $scope): ?array
+    {
+        $store = $this->restoreDirectory() . '/' . self::DRIVE_BASELINE_DIRECTORY;
+        if (!self::driveOnly() || !is_dir($store) || is_link($store)) {
+            return null;
+        }
+        $names = (array) @scandir($store);
+        rsort($names);
+        foreach ($names as $id) {
+            $manifest = is_string($id) ? $this->driveBaseline($id) : null;
+            if ($manifest === null || !$this->canBeBaseline($manifest, $scope)
+                || $this->comparableRoot((string) ($manifest['root'] ?? '')) !== $this->comparableRoot($this->rootPath())) {
+                continue;
+            }
+            foreach ((array) ($manifest['file_index_parts'] ?? []) as $part) {
+                if (!is_array($part) || !$this->indexPartValid($this->manifestPartPath($id, (string) ($part['path'] ?? ''), $store . '/' . $id), $part)) {
+                    continue 2;
+                }
+            }
+
+            return $manifest;
+        }
+
+        return null;
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private function canBeBaseline(array $manifest, string $scope): bool
+    {
+        return in_array($manifest['snapshot_scope'] ?? '', ['full_site', self::IMPORTANT_FILES], true) && empty($manifest['truncated'])
+            && ($manifest['capture_scope_sha256'] ?? '') === $scope && $this->coversFileTypes($manifest)
+            && (!empty($manifest['file_index']) || !empty($manifest['file_index_parts']));
+    }
+
+    /**
+     * A base must hold every kind of file that the new point saves. After the owner adds a kind, a new full copy
+     * starts. After the owner removes a kind, the chain stays correct, because each point only uses its own kinds.
+     *
+     * @param array<string,mixed> $manifest
+     */
+    private function coversFileTypes(array $manifest): bool
+    {
+        return array_diff($this->fileTypes->selected(FileTypeSettings::CONTEXT_BACKUP), self::savedFileTypes($manifest)) === [];
+    }
+
+    /** @param array<string,mixed> $part */
+    private function indexPartValid(string $path, array $part): bool
+    {
+        $size = $path !== '' && is_file($path) ? @filesize($path) : false;
+
+        return is_int($size) && $size <= self::BASE_INDEX_SOURCE_MAX_BYTES && $size === (int) ($part['bytes'] ?? -1)
+            && preg_match('/^[a-f0-9]{64}$/', strtolower((string) ($part['sha256'] ?? ''))) === 1
+            && hash_equals(strtolower((string) $part['sha256']), (string) hash_file('sha256', $path));
+    }
+
+    /**
+     * Keep the file list of an uploaded point before its local copy is deleted, so that the next point only
+     * needs the changes. Without this list the next point is a full copy.
+     *
+     * @param array<string,array<string,mixed>> $points
+     */
+    private function saveDriveBaseline(string $id, array $points): void
+    {
+        $manifest = self::driveOnly() ? $this->manifestById($id, 'local') : null;
+        $scope = (string) ($manifest['capture_scope_sha256'] ?? '');
+        // Full backups on request, update points and points that did not fit are never a base.
+        if ($manifest === null || ($manifest['file_export_mode'] ?? '') !== 'policy' || !empty($manifest['space_limited'])
+            || !$this->canBeBaseline($manifest, $scope)) {
+            return;
+        }
+        $newest = $this->newestDriveBaseline($scope);
+        if ($newest !== null && strcmp((string) ($newest['created_us'] ?? ''), (string) ($manifest['created_us'] ?? '')) >= 0) {
+            return;
+        }
+        $store = $this->restoreDirectory() . '/' . self::DRIVE_BASELINE_DIRECTORY;
+        $target = $store . '/' . $id;
+        $source = $this->storage->restoreManifest($this->restoreDirectory() . '/' . $id);
+        if (is_link($store) || is_link($target) || filesize($source) > self::BASE_INDEX_SOURCE_MAX_BYTES) {
+            return;
+        }
+        $this->ensureDirectory($target . '/parts');
+        $saved = true;
+        foreach ((array) ($manifest['file_index_parts'] ?? []) as $part) {
+            $relative = is_array($part) ? (string) ($part['path'] ?? '') : '';
+            $from = $this->manifestPartPath($id, $relative);
+            $to = $target . '/parts/' . basename($relative);
+            $saved = $saved && $from !== '' && @copy($from, $to) && @chmod($to, 0600) && $this->indexPartValid($to, $part);
+        }
+        // The signed manifest comes last. A folder without it is never used.
+        $path = $this->storage->restoreManifest($target, true);
+        if ($saved && $path !== '' && $this->writeJsonFile($path, (string) file_get_contents($source))) {
+            $this->dropDriveBaselines([$id => true] + self::unfinishedBases($points));
+        } else {
+            $this->removePathBefore($target, microtime(true) + 5);
+        }
+    }
+
+    /** @param array<string,array<string,mixed>> $points @return array<string,bool> */
+    private static function unfinishedBases(array $points): array
+    {
+        return array_fill_keys(array_column(array_filter($points, static function (array $point): bool {
+            return $point['pending'];
+        }), 'parent'), true);
+    }
+
+    /** @param array<string,mixed> $keep Point identifiers as keys. */
+    public function dropDriveBaselines(array $keep = []): void
+    {
+        $store = $this->restoreDirectory() . '/' . self::DRIVE_BASELINE_DIRECTORY;
+        if (!is_dir($store) || is_link($store)) {
+            return;
+        }
+        foreach (array_diff((array) @scandir($store), ['.', '..']) as $id) {
+            if (!isset($keep[$id])) {
+                $this->removePathBefore($store . '/' . $id, microtime(true) + 5);
+            }
+        }
+    }
+
+    /**
+     * An incremental point needs a complete index of exactly the same paths.
+     * Points with other paths would make unrelated files look new or deleted.
      *
      * @return array<string,mixed>|null
      */
-    private function latestFullSiteManifest(): ?array
+    private function latestBaseManifest(string $scope): ?array
     {
         $files = FileStorage::restoreManifests($this->restoreDirectory());
         if (!is_array($files) || empty($files)) {
@@ -5172,6 +6065,7 @@ final class RestorePointManager
         }
 
         $files = $this->newestManifestPaths($files);
+        $otherScope = false;
 
         foreach ($files as $file) {
             $size = @filesize($file);
@@ -5188,14 +6082,19 @@ final class RestorePointManager
                     || $this->prefixHasSelectedPathScope($prefix))) {
                     continue;
                 }
-                return ['_baseline_too_large' => true];
+                // A readable newer point already proves that a new chain is needed.
+                return $otherScope ? null : ['_baseline_too_large' => true];
             }
             $manifest = $this->readJson($file);
             if (empty($manifest) || !$this->manifestHmacValid($manifest)) {
                 continue;
             }
 
-            if ((string) ($manifest['snapshot_scope'] ?? '') !== 'full_site' || !empty($manifest['truncated'])) {
+            if (!in_array($manifest['snapshot_scope'] ?? '', ['full_site', self::IMPORTANT_FILES], true) || !empty($manifest['truncated'])) {
+                continue;
+            }
+            if (($manifest['capture_scope_sha256'] ?? '') !== $scope || !$this->coversFileTypes($manifest)) {
+                $otherScope = true;
                 continue;
             }
 
@@ -5301,6 +6200,11 @@ final class RestorePointManager
         $manifest = isset($job['manifest']) && is_array($job['manifest']) ? $job['manifest'] : [];
         $baseId = (string) ($manifest['base_restore_id'] ?? '');
         $baseline = $this->manifestById($baseId, 'local');
+        $baseDirectory = '';
+        if ($baseline === null) {
+            $baseline = $this->driveBaseline($baseId);
+            $baseDirectory = $this->restoreDirectory() . '/' . self::DRIVE_BASELINE_DIRECTORY . '/' . $baseId;
+        }
         if (!is_array($baseline) || !empty($baseline['truncated'])) {
             throw new \RuntimeException('The incremental baseline is unavailable or failed its integrity check.');
         }
@@ -5323,7 +6227,7 @@ final class RestorePointManager
             if (!is_array($part)) {
                 throw new \RuntimeException('The incremental baseline index descriptor is invalid.');
             }
-            $path = $this->manifestPartPath($baseId, (string) ($part['path'] ?? ''));
+            $path = $this->manifestPartPath($baseId, (string) ($part['path'] ?? ''), $baseDirectory);
             $bytes = $path !== '' && is_file($path) ? @filesize($path) : false;
             if (!is_int($bytes) || $bytes > self::BASE_INDEX_SOURCE_MAX_BYTES) {
                 throw new \RuntimeException('A baseline index part is missing or exceeds the safe request size. Review the previous restore point before retrying.');
@@ -5474,7 +6378,7 @@ final class RestorePointManager
         $parts = isset($job['base_file_index_parts']) && is_array($job['base_file_index_parts']) ? $job['base_file_index_parts'] : [];
         $cursor = max(0, (int) ($job['base_index_lookup_cursor'] ?? 0));
         $processed = 0;
-        while ($cursor < count($parts) && $processed < 4 && (microtime(true) - $started) < $maxSeconds) {
+        while ($cursor < count($parts) && (microtime(true) - $started) < $maxSeconds) {
             $part = $parts[$cursor];
             if (!is_array($part) || !$this->baseFileIndexPartValid($directory, $part)) {
                 throw new \RuntimeException('The incremental baseline index failed its integrity check.');
@@ -5546,7 +6450,7 @@ final class RestorePointManager
         $job['base_index_lookup_cursor'] = $cursor;
         if ($cursor >= count($parts)) {
             $manifest = isset($job['manifest']) && is_array($job['manifest']) ? $job['manifest'] : [];
-            $job['phase'] = !empty($manifest['include_database']) ? 'database_prepare' : 'files';
+            $job['phase'] = !empty($manifest['include_database']) ? 'database_prepare' : $this->filesPhase($manifest);
         }
     }
 
@@ -6115,21 +7019,28 @@ final class RestorePointManager
     private function retentionNeedsNewChain(array $base): bool
     {
         $mode = $this->settings->retentionMode();
-        if ($mode === 'unlimited') {
+        $remote = self::driveOnly() ? BackupStorageManager::fromWordPress()->driveParents() : [];
+        if ($mode === 'unlimited' && $remote === []) {
             return false;
         }
         $limit = max(2, $this->settings->retentionCount());
         $cutoff = time() - $this->settings->retentionDays() * 86400;
         $seen = [];
+        $counted = 0;
         while (true) {
             $id = (string) ($base['restore_id'] ?? '');
             $seen[$id] = true;
             $info = $this->restorePointInfoFromDirectory($id);
-            if ($mode === 'days' ? $info !== null && strtotime($info['created_at']) < $cutoff : count($seen) >= $limit) {
+            // The limit covers Drive copies only when the owner chose that.
+            $limited = $mode !== 'unlimited' && (!isset($remote[$id]) || $this->settings->retentionDrive());
+            $counted += $limited ? 1 : 0;
+            if (($remote !== [] && count($seen) >= self::DRIVE_CHAIN_POINTS)
+                || ($limited && ($mode === 'days' ? $info !== null && strtotime($info['created_at']) < $cutoff : $counted >= $limit))) {
                 return true;
             }
             $parent = (string) ($base['base_restore_id'] ?? '');
-            $base = $parent === '' || isset($seen[$parent]) ? null : $this->manifestById($parent, 'local');
+            $base = $parent === '' || isset($seen[$parent]) ? null : ($this->manifestById($parent, 'local')
+                ?? (isset($remote[$parent]) ? ['restore_id' => $parent, 'base_restore_id' => $remote[$parent]] : null));
             if ($base === null) {
                 return false;
             }
@@ -6151,7 +7062,7 @@ final class RestorePointManager
             $inventory = $this->verifiedCleanupInventory($root);
             foreach ($failed as $id) {
                 $point = $inventory['points'][$id] ?? [];
-                if (!empty($point['failed']) && empty($point['scheduled'])) {
+                if (!empty($point['failed']) && empty($point['scheduled']) && self::pointsOfOtherSites([$point]) === []) {
                     $this->deleteFailedRestorePoint($root, $id);
                 }
             }
@@ -6198,80 +7109,158 @@ final class RestorePointManager
             \ShieldX\Support\ErrorLog::write('Restore point retention was deferred. ' . $inventory['message']);
             return $inventory;
         }
-        $points = $inventory['points'];
-        if ($this->settings->retentionMode() === 'days') {
-            $cutoff = time() - $this->settings->retentionDays() * 86400;
-            $keep = array_filter($points, static function (array $point) use ($cutoff): bool {
-                return !$point['failed'] && $point['created'] >= $cutoff;
-            });
-        } else {
-            $byAge = array_filter($points, static function (array $point): bool { return !$point['pending'] && !$point['failed']; });
-            uasort($byAge, static function (array $a, array $b): int {
-                return ($b['created'] <=> $a['created']) ?: strcmp($b['created_us'], $a['created_us']);
-            });
-            $keep = array_slice($byAge, 0, $this->settings->retentionCount(), true);
-            $boundary = end($keep);
-            if ($boundary !== false) {
-                // A legacy point without fractional time could be anywhere in its second.
-                foreach ($byAge as $id => $point) {
-                    if ($point['created'] === $boundary['created']
-                        && ($point['created_us'] === '' || $point['created_us'] === $boundary['created_us'])) {
-                        $keep[$id] = $point;
+        // Only the site that made a restore point may let it expire.
+        $others = self::pointsOfOtherSites($inventory['points']);
+        $points = array_diff_key($inventory['points'], $others);
+        $checked = [];
+        $keep = $this->retainedPoints($points, function (string $id) use ($points, &$checked): bool {
+            return $checked[$id] = $checked[$id] ?? $this->verifiedLocalPoint($id, $points[$id]);
+        });
+        return $this->pruneRestorePoints($root, $inventory['points'], $keep + $others);
+    }
+
+    /** Copied sites can still share one backup folder. A site that moved or was deleted is not another site. */
+    private static function pointsOfOtherSites(array $points): array
+    {
+        $known = [];
+
+        return array_filter($points, static function (array $point) use (&$known): bool {
+            $root = $point['root'] ?? '';
+            $known[$root] = $known[$root] ?? ($root !== '' && SiteIdentity::isOtherSite($root) !== false);
+
+            return $known[$root];
+        });
+    }
+
+    /**
+     * The points that automatic cleanup must keep, for local points and for Google Drive copies.
+     * Besides the limit of the owner, these always stay, whatever their age: in each group the newest usable point, the newest
+     * one with files, with a database and with both, and every point that a kept one needs.
+     *
+     * @param array<string,array<string,mixed>> $points
+     * @param callable(string):bool $confirmed Whether the stored files of a point are still there.
+     * @return array<string,array<string,mixed>>
+     */
+    private function retainedPoints(array $points, callable $confirmed): array
+    {
+        uasort($points, [self::class, 'newestFirst']);
+        $usable = array_filter($points, static function (array $point): bool {
+            return $point['usable'] && !$point['pending'] && !$point['failed'] && !$point['quarantine'];
+        });
+        $days = $this->settings->retentionMode() === 'days';
+        $cutoff = time() - $this->settings->retentionDays() * 86400;
+        $keep = [];
+        if (!$days) {
+            $count = $this->settings->retentionCount();
+            // Small points must never use up the number that the owner chose for backups of the whole site.
+            $keep = self::newestInGroup($points, 'site', $count) + self::newestInGroup($points, 'folder', $count)
+                + self::newestInGroup($points, 'partial', $count) + self::newestInGroup($points, 'change', max(self::CHANGE_POINTS_KEPT, $count));
+        }
+        foreach ($points as $id => $point) {
+            if (!$point['failed'] && ($point['group'] === '' || $point['pending'] || $point['quarantine']
+                || ($days && $point['created'] >= $cutoff))) {
+                $keep[$id] = $point;
+            }
+        }
+        foreach (['site', 'folder', 'partial', 'change'] as $group) {
+            foreach ([['usable'], ['has_files'], ['has_database'], ['has_files', 'has_database'], ['ready']] as $content) {
+                $older = array_filter($usable, static function (array $point) use ($group, $content): bool {
+                    return $point['group'] === $group && count(array_filter(array_intersect_key($point, array_flip($content)))) === count($content);
+                });
+                $keep = self::withParents($points, $keep);
+                $found = null;
+                // Keep every point down to the first one that is certainly good. Without one, all of them stay.
+                foreach ($older as $id => $point) {
+                    if (array_diff_key($older, $keep) === [] || ($found !== null && !self::sameMoment($point, $found))) {
+                        break;
+                    }
+                    $keep[$id] = $point;
+                    unset($older[$id]);
+                    if ($found === null && array_diff_key($older, $keep) !== [] && $confirmed((string) $id)) {
+                        $found = $point;
                     }
                 }
             }
         }
-        $this->retainVerifiedRecoverySnapshot($points, $keep);
-        // An empty capture can still contain a useful database. Keep the most
-        // recent file backup as well until another file capture replaces it.
-        if (in_array('empty', array_column($keep, 'capture'), true)
-            && !in_array('files', array_column($keep, 'capture'), true)) {
-            $fallback = '';
-            foreach ($points as $id => $point) {
-                if ($point['capture'] !== 'files') {
-                    continue;
-                }
-                if ($fallback === '' || [$point['created'], $point['created_us']] > [$points[$fallback]['created'], $points[$fallback]['created_us']]) {
-                    $fallback = $id;
-                }
-            }
-            if ($fallback !== '') {
-                $keep[$fallback] = $points[$fallback];
-            }
-        }
-        return $this->pruneRestorePoints($root, $points, $keep);
+
+        return self::withParents($points, $keep);
     }
 
-    /** The inventory is child-first. Skip expensive checks when no recovery chain is at risk. */
-    private function retainVerifiedRecoverySnapshot(array $points, array &$keep): void
+    /** @param array<string,array<string,mixed>> $points @param array<string,array<string,mixed>> $keep @return array<string,array<string,mixed>> */
+    private static function withParents(array $points, array $keep): array
     {
-        $protected = array_fill_keys(array_keys($keep), true);
-        $candidates = [];
-        $atRisk = false;
-        foreach ($points as $id => $point) {
-            if (isset($protected[$id]) && $point['parent'] !== '') {
-                $protected[$point['parent']] = true;
-            }
-            if ($point['recovery_candidate']) {
-                $candidates[$id] = $point;
-                $atRisk = $atRisk || !isset($protected[$id]);
+        foreach ($keep as $point) {
+            for ($id = $point['parent']; $id !== '' && isset($points[$id]) && !isset($keep[$id]); $id = $points[$id]['parent']) {
+                $keep[$id] = $points[$id];
             }
         }
-        if (!$atRisk) {
-            return;
-        }
-        // Signed metadata identifies candidates, but does not prove the files or database still exist.
-        uasort($candidates, static function (array $a, array $b): int {
-            return ($b['created'] <=> $a['created']) ?: strcmp($b['created_us'], $a['created_us']);
+
+        return $keep;
+    }
+
+    /** @param array<string,mixed> $a @param array<string,mixed> $b */
+    private static function newestFirst(array $a, array $b): int
+    {
+        return ($b['created'] <=> $a['created']) ?: strcmp($b['created_us'], $a['created_us']);
+    }
+
+    /**
+     * A legacy point without fractional time could be anywhere in its second.
+     *
+     * @param array<string,mixed> $a
+     * @param array<string,mixed> $b
+     */
+    private static function sameMoment(array $a, array $b): bool
+    {
+        return $a['created'] === $b['created'] && ($a['created_us'] === '' || $b['created_us'] === '' || $a['created_us'] === $b['created_us']);
+    }
+
+    /** @param array<string,array<string,mixed>> $points Newest first. @return array<string,array<string,mixed>> */
+    private static function newestInGroup(array $points, string $group, int $count): array
+    {
+        $byAge = array_filter($points, static function (array $point) use ($group): bool {
+            return !$point['pending'] && !$point['failed'] && $point['group'] === $group
+                // A quarantined original is always kept, so it does not count.
+                && ($group !== 'change' || !$point['quarantine']);
         });
-        foreach ($candidates as $id => $point) {
-            if ($this->verifiedRecoverySnapshot($id)) {
-                $keep[$id] = $point;
-                return;
-            }
+        $keep = array_slice($byAge, 0, $count, true);
+        $boundary = end($keep);
+
+        return $keep + array_filter($byAge, static function (array $point) use ($boundary): bool {
+            return $boundary !== false && self::sameMoment($point, $boundary);
+        });
+    }
+
+    /**
+     * Signed metadata names what a point holds, but does not prove that the files or the database still exist.
+     *
+     * @param array<string,mixed> $point
+     */
+    private function verifiedLocalPoint(string $id, array $point): bool
+    {
+        if ($point['group'] === 'change' || !$point['has_files']) {
+            return true;
         }
-        // Verification may be temporarily unavailable. Defer deletion of these chains.
-        $keep += $candidates;
+        if ($point['ready']) {
+            return $this->verifiedRecoverySnapshot($id);
+        }
+        try {
+            $manifest = $this->manifestById($id, 'local');
+            $chain = $manifest !== null ? $this->restoreManifestChain($manifest, 'local') : [];
+            if ($chain === [] || $this->restoreRootError($chain) !== '') {
+                return false;
+            }
+            foreach ($chain as $part) {
+                if (!empty($part['truncated']) || $this->restoreSnapshotIntegrityErrors($part, $this->restoreDirectory() . '/' . $part['restore_id'] . '/files', true, null) !== []) {
+                    return false;
+                }
+            }
+
+            return !$point['has_database']
+                || is_array($this->databaseBackups->restorePackageMetadata($point['database'], false, true, '', $manifest['database_backup']));
+        } catch (\Throwable $error) {
+            return false;
+        }
     }
 
     public static function cleanupBlockerMessage(): string
@@ -6467,18 +7456,31 @@ final class RestorePointManager
             }
             $stamp = $manifest['created_us'] ?? '';
             $capture = '';
-            if (!$pending && !$failed && in_array($manifest['snapshot_scope'] ?? 'full_site', ['full_site', 'selected_paths'], true)) {
+            $copies = 0;
+            // Very old manifests have no scope. They always covered the site.
+            $scope = isset($manifest['snapshot_scope']) ? self::effectiveScope($manifest) : 'full_site';
+            if (!$pending && !$failed && in_array($scope, ['full_site', self::IMPORTANT_FILES, 'selected_paths'], true)) {
                 // Incrementals with zero changed files still retain their entire parent chain.
                 $copies = (int) ($manifest['hashes_count'] ?? $manifest['files_count'] ?? count((array) ($manifest['files'] ?? [])));
                 $capture = $parent !== '' || $copies > 0 ? 'files' : 'empty';
             }
+            $databaseId = (string) ($manifest['database_backup']['backup_id'] ?? '');
+            // Count what is really there. A point without its copies or its database archive cannot replace an older one.
+            $hasFiles = $capture === 'files' && ((int) $copies < 1 || is_dir($directory . '/files'));
+            $archive = $capture !== '' && $databaseId !== '' ? $this->storage->sensitiveFile($this->storage->baseDir() . '/db-backups/' . $databaseId . '.zip') : '';
+            $hasDatabase = $archive !== '' && is_file($archive);
             $points[$id] = [
-                'capture' => $capture,
-                'recovery_candidate' => $capture === 'files' && ($manifest['snapshot_scope'] ?? '') === 'full_site'
-                    && !empty($manifest['database_backup']['backup_id']) && empty($manifest['truncated']),
+                'has_files' => $hasFiles, 'has_database' => $hasDatabase,
+                'usable' => !$pending && !$failed && empty($manifest['truncated']) && ($capture === '' ? ($manifest['scope_status'] ?? '') === 'sealed'
+                    : $hasFiles || $hasDatabase || !isset($manifest['snapshot_scope'])),
+                'group' => $capture === '' ? 'change' : self::contentGroup($scope, !isset($manifest['snapshot_scope']) || self::copiedWholeFolder($manifest),
+                    empty($manifest['truncated']) && ($capture === 'files' || !isset($manifest['snapshot_scope']))),
+                'ready' => $capture === 'files' && isset($manifest['snapshot_scope']) && $scope === 'full_site'
+                    && $databaseId !== '' && empty($manifest['truncated']),
                 'created_us' => is_string($stamp) && preg_match('/^[0-9]{16}$/D', $stamp) ? $stamp : '',
                 'parent' => $parent, 'created' => (int) strtotime($info['created_at']), 'children' => 0,
                 'database' => (string) ($manifest['database_backup']['backup_id'] ?? ($pending || $failed ? ($job['database_backup_id'] ?? '') : '')),
+                'root' => is_string($manifest['root'] ?? null) ? $manifest['root'] : '',
                 'hmac' => $manifest['manifest_hmac'] ?? '', 'pending' => $pending, 'failed' => $failed, 'quarantine' => QuarantineBackup::requiresRetention($manifest),
             ];
         }
@@ -6489,6 +7491,11 @@ final class RestorePointManager
                     // Only this upload may have a verified Drive-only parent.
                     if ($id === $verifiedRemoteLeaf) {
                         $points[$id]['parent'] = '';
+                        continue;
+                    }
+                    $remote = $remote ?? BackupStorageManager::fromWordPress()->driveParents();
+                    if (isset($remote[$parent])) {
+                        // With Drive-only storage the base is in Drive. The parent name still protects that copy.
                         continue;
                     }
                     return ['reason' => 'baseline', 'restore_id' => $id, 'base_restore_id' => $parent];
@@ -6505,7 +7512,7 @@ final class RestorePointManager
             $id = array_pop($leaves);
             $ordered[$id] = $points[$id];
             $parent = $points[$id]['parent'];
-            if ($parent !== '' && --$points[$parent]['children'] === 0) {
+            if ($parent !== '' && isset($points[$parent]) && --$points[$parent]['children'] === 0) {
                 $leaves[] = $parent;
             }
         }
@@ -6548,6 +7555,9 @@ final class RestorePointManager
                 $required[$point['parent']] = true;
             }
         }
+        $released = $this->releaseRetiredCaptures();
+        $result['deleted_files'] += $released['files'];
+        $result['deleted_bytes'] += $released['bytes'];
         return $result;
     }
 
@@ -6560,6 +7570,11 @@ final class RestorePointManager
         if ($manifest === null || !hash_equals($point['hmac'], (string) ($manifest['manifest_hmac'] ?? ''))
             || QuarantineBackup::requiresRetention($manifest)) {
             return ['ok' => false, 'failed_files' => 1];
+        }
+        $remote = BackupStorageManager::fromWordPress();
+        if ($remote->madeHere($manifest)) {
+            // A copied site has the same upload record, but the files in Drive can belong to the original.
+            $remote->releaseUnfinishedUpload($id, $root . '/' . $id, $point['database']);
         }
         return $this->deleteScopedRestoreDirectory($root . '/' . $id, $root, $manifest);
     }
@@ -7844,7 +8859,38 @@ final class RestorePointManager
         $path = str_replace('\\', '/', $path);
         $storage = str_replace('\\', '/', $this->storage->baseDir());
 
-        return self::pathEqualsOrInside($path, $storage);
+        return self::pathEqualsOrInside($path, $storage) || $this->isNetworkStoragePath($this->relativePath($path));
+    }
+
+    /**
+     * Each site of a network can keep its private SHIELD-X folder inside the site files. Its records belong to that site
+     * alone, so they never go into a restore point, and an older point that has them never puts them back.
+     */
+    private function isNetworkStoragePath(string $relative): bool
+    {
+        if (strpos($relative, 'shield-x') === false || !function_exists('is_multisite') || !is_multisite()) {
+            return false;
+        }
+        if ($this->networkStoragePattern === '') {
+            $uploads = function_exists('wp_upload_dir') ? (string) (wp_upload_dir(null, false)['basedir'] ?? '') : '';
+            $uploads = (string) preg_replace('~(?:/sites/[0-9]+|/[0-9]+/files)$~D', '', str_replace('\\', '/', $uploads));
+            $core = WordPressPaths::corePrefix();
+            $core = $core === '' ? '' : trim($core, '/') . '/';
+            $folders = [$core . 'wp-content/uploads', $core . 'wp-content/blogs.dir'];
+            $root = $this->comparableRoot($this->rootPath());
+            foreach ([$uploads, $this->contentPath() . '/uploads', $this->contentPath() . '/blogs.dir'] as $folder) {
+                $real = WordPressPaths::canonicalPath($folder);
+                $folders[] = $this->relativePath($folder);
+                $folders[] = $real !== $root && self::pathEqualsOrInside($real, $root) ? substr($real, strlen($root) + 1) : '';
+            }
+            $folders = array_map(static function (string $folder): string {
+                return preg_quote($folder, '~');
+            }, array_unique(array_filter($folders, 'strlen')));
+            $this->networkStoragePattern = '~^(?:(?:' . implode('|', $folders) . ')(?:/sites/[0-9]+|/[0-9]+/files)?/\.shield-x(?:-[a-f0-9]{32})?'
+                . '|(?:' . preg_quote($core, '~') . ')?shield-x-storage(?:-[a-f0-9]{16})?)(?:/|$)~D';
+        }
+
+        return preg_match($this->networkStoragePattern, $relative) === 1;
     }
 
     private static function pathEqualsOrInside(string $path, string $root): bool
@@ -7890,9 +8936,24 @@ final class RestorePointManager
             if ($wrong || ($inner !== '' && empty($manifest['root_checked']) && $this->manifestMixesRoots($manifest, $root, $core))) {
                 return __('This restore point saved its files relative to a different WordPress folder, so restoring them would overwrite the wrong files. No files or database tables were changed. You can restore its database tables separately, or create a new restore point.', 'xerotact-shield-x-security');
             }
+            // A site that moved can be restored, because its earlier folder is gone.
+            $other = SiteIdentity::isOtherSite((string) ($manifest['root'] ?? ''));
+            if ($other || ($other === null && self::isOtherAddress((string) ($manifest['site_url'] ?? '')))) {
+                /* translators: %s: folder of another WordPress site. */
+                return sprintf(__('This restore point belongs to another WordPress site, in the folder %s, which still exists. No files or database tables were changed. Restore it from the SHIELD-X page of that site. If that folder is only an old copy of this site, rename or delete the folder and try again.', 'xerotact-shield-x-security'), (string) $manifest['root']);
+            }
         }
 
         return '';
+    }
+
+    private static function isOtherAddress(string $address): bool
+    {
+        $clean = static function (string $url): string {
+            return strtolower(rtrim((string) preg_replace('~^https?:~i', '', $url), '/'));
+        };
+
+        return $address !== '' && function_exists('site_url') && $clean($address) !== $clean((string) site_url());
     }
 
     /** @param array<string,mixed> $manifest */
@@ -8201,7 +9262,7 @@ final class RestorePointManager
     {
         $relative = trim(str_replace('\\', '/', $relative), '/');
 
-        return in_array($relative, [
+        return $this->isNetworkStoragePath($relative) || in_array($relative, [
             'wp-content/shieldx-recovery-gateway.php',
             'wp-content/shieldx-recovery-gateway-own.php',
             'wp-content/mu-plugins/shieldx-restore-health.php',

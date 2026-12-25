@@ -148,6 +148,9 @@ final class Plugin
     /** @var array<string,int> */
     private $loginFailureDedupe = [];
 
+    /** @var array<int,mixed> Refusals from checkLoginLockout(). Authentication filters may run recursively. */
+    private $loginRefusals = [];
+
     /** @var EmergencyRecoveryThrottle|null */
     private $emergencyRecoveryThrottle;
 
@@ -288,6 +291,7 @@ final class Plugin
 
     public function boot(): void
     {
+        Activator::prepareNetworkSite();
         $this->maybeUpgradeSchema();
         if (is_admin() && current_user_can('manage_options') && !get_option('shieldx_job_checksum_migrated', false)) {
             \ShieldX\Maintenance\DatabaseBackupManager::fromWordPress()->migrateLegacyCheckpoints();
@@ -332,6 +336,8 @@ final class Plugin
         add_action('init', [$this, 'bootstrapAddonRequestHooks'], -9);
         add_action('init', [$this, 'inspectRequest'], 0);
         add_action('init', [Activator::class, 'runDeferredActivationTasks'], 20);
+        // WordPress creates the tables of a new site at priority 10.
+        add_action('wp_initialize_site', [Activator::class, 'prepareNewNetworkSite'], 900);
         add_action('init', [$this, 'maybeReconcileCoreSchedules'], 35);
         add_action(ReputationFeed::HOOK, [ReputationFeed::class, 'runScheduled']);
         add_action('admin_menu', [$adminPage, 'register']);
@@ -503,7 +509,18 @@ final class Plugin
                 \ShieldX\Support\ErrorLog::write('SHIELD-X setup backup cleanup could not run.');
             }
         });
-        add_filter('authenticate', [$this, 'checkLoginLockout'], 1000, 3);
+        foreach (['shieldx_hourly_maintenance' => 'maintain', \ShieldX\Maintenance\DriveFileCleanup::HOOK => 'cleanDrive'] as $hook => $work) {
+            add_action($hook, static function () use ($work): void {
+                try {
+                    \ShieldX\Maintenance\BackupStorageManager::fromWordPress()->$work();
+                } catch (\Throwable $error) {
+                    \ShieldX\Support\ErrorLog::write('SHIELD-X Google Drive cleanup could not run.');
+                }
+            });
+        }
+        // Before the 2FA step, so that a refused login does not use up a recovery code or an owner recovery token.
+        add_filter('authenticate', [$this, 'checkLoginLockout'], 999, 3);
+        add_filter('authenticate', [$this, 'keepLoginLockout'], 1000, 1);
         add_filter('authenticate', [$this, 'recordAuthenticationFailure'], 1001, 3);
         add_action('wp_login_failed', [$this, 'recordLoginFailure'], 10, 2);
         add_action('wp_login', [$this, 'clearLoginFailures'], 10, 2);
@@ -1565,6 +1582,11 @@ final class Plugin
     public function runScheduledTempCleanup(): void
     {
         $this->temporaryCleanupResult();
+        try {
+            RestorePointManager::fromWordPress()->cleanupUnusedCopies();
+        } catch (\Throwable $error) {
+            $this->logger()->warning('restore_point.cleanup_failed', ['error' => $error->getMessage()]);
+        }
     }
 
     private function temporaryCleanupResult(): array
@@ -2343,6 +2365,18 @@ final class Plugin
     {
         unset($password);
 
+        $checked = $this->loginLockoutResult($user, $username);
+        $this->loginRefusals[] = $checked !== $user ? $checked : null;
+
+        return $checked;
+    }
+
+    /**
+     * @param mixed $user
+     * @return mixed
+     */
+    private function loginLockoutResult($user, string $username)
+    {
         if (!$this->rateLimitSettings()->loginProtectionEnabled() || trim($username) === '') {
             return $user;
         }
@@ -2395,6 +2429,17 @@ final class Plugin
         }
 
         return $user;
+    }
+
+    /**
+     * Another plugin can replace the earlier refusal. Refuse again without a second count, delay or challenge.
+     *
+     * @param mixed $user
+     * @return mixed
+     */
+    public function keepLoginLockout($user)
+    {
+        return array_pop($this->loginRefusals) ?? $user;
     }
 
     /**
@@ -4035,10 +4080,6 @@ final class Plugin
             ];
         }
 
-        if (!empty($sections['file_shadow_copies'])) {
-            $maintenance['file_shadow_copies'] = FileShadowCopyManager::fromWordPress()->summary(12);
-        }
-
         if (!empty($sections['backup_storage'])) {
             $maintenance['backup_storage'] = BackupStorageManager::fromWordPress()->summary();
         }
@@ -4181,7 +4222,6 @@ final class Plugin
                     'scanner' => true,
                     'database_backups' => true,
                     'restore_points' => true,
-                    'file_shadow_copies' => true,
                     'backup_storage' => true,
                 ];
             case 'shield-x-backup-restore':
@@ -4801,15 +4841,7 @@ final class Plugin
         }
 
         if (!empty($selected['rate_log_only'])) {
-            $rateSettings = RateLimitSettings::fromWordPress();
-            $rateConfig = $rateSettings->all();
-            $rateConfig['request_rate_mode'] = 'log_only';
-            $rateSettings->save($rateConfig);
-            $actions[] = [
-                'label' => __('Request rate blocking', 'xerotact-shield-x-security'),
-                'status' => __('Log only', 'xerotact-shield-x-security'),
-                'detail' => __('Request-rate enforcement was changed to monitor-only mode.', 'xerotact-shield-x-security'),
-            ];
+            $actions[] = $this->setRateLimitsToLogOnly();
         } else {
             $actions[] = $this->skippedRecoveryAction(__('Request rate blocking', 'xerotact-shield-x-security'));
         }
@@ -4850,6 +4882,62 @@ final class Plugin
             'method' => $method,
             'actions' => $actions,
             'admin_url' => function_exists('admin_url') ? admin_url('/') : '/wp-admin/',
+        ];
+    }
+
+    /**
+     * An enabled endpoint limit uses its own mode, so the general mode alone does not stop HTTP 429 answers.
+     *
+     * @return array{label:string,status:string,detail:string}
+     */
+    private function setRateLimitsToLogOnly(): array
+    {
+        $changed = [];
+        try {
+            $settings = RateLimitSettings::fromWordPress();
+            $config = $settings->all();
+            $config['request_rate_mode'] = 'log_only';
+            foreach ($config['endpoint_profiles'] as $name => $profile) {
+                if ($profile['enabled'] && $profile['mode'] !== 'log_only') {
+                    $config['endpoint_profiles'][$name]['mode'] = 'log_only';
+                    $changed[] = str_replace('_', ' ', $name);
+                }
+            }
+            $settings->save($config);
+        } catch (\Throwable $error) {
+            \ShieldX\Support\ErrorLog::write('SHIELD-X emergency recovery could not change the rate limits: ' . $error->getMessage());
+        }
+
+        // Read what is really stored before promising anything.
+        $stored = function_exists('get_option') ? get_option(RateLimitSettings::OPTION_NAME, []) : [];
+        $saved = new RateLimitSettings(is_array($stored) ? $stored : []);
+        $enforcing = $saved->requestRateMode() !== 'log_only';
+        foreach ($saved->endpointProfiles() as $profile) {
+            $enforcing = $enforcing || ($profile['enabled'] && $profile['mode'] !== 'log_only');
+        }
+
+        if ($enforcing) {
+            return [
+                'label' => __('Request rate blocking', 'xerotact-shield-x-security'),
+                'status' => __('Not changed', 'xerotact-shield-x-security'),
+                'detail' => __('The rate limits could not be saved and can still block requests. Run emergency recovery again.', 'xerotact-shield-x-security'),
+            ];
+        }
+
+        $detail = __('Request-rate enforcement was changed to monitor-only mode.', 'xerotact-shield-x-security');
+        if ($changed !== []) {
+            $detail .= ' ' . sprintf(
+                /* translators: %s: comma-separated names of endpoint limits, for example "login post, search". */
+                __('These endpoint limits now only log too: %s.', 'xerotact-shield-x-security'),
+                implode(', ', $changed)
+            );
+        }
+        $detail .= ' ' . __('To block again, open SHIELD-X > Hardening > Rate Limiting and choose Enforce 429.', 'xerotact-shield-x-security');
+
+        return [
+            'label' => __('Request rate blocking', 'xerotact-shield-x-security'),
+            'status' => __('Log only', 'xerotact-shield-x-security'),
+            'detail' => $detail,
         ];
     }
 
@@ -4940,7 +5028,7 @@ final class Plugin
             ],
             'rate_log_only' => [
                 'label' => __('Put request rate blocking in log-only mode', 'xerotact-shield-x-security'),
-                'description' => __('Keeps rate monitoring but disables HTTP 429 enforcement.', 'xerotact-shield-x-security'),
+                'description' => __('Keeps rate monitoring but disables HTTP 429 enforcement, also for the separate endpoint limits such as login.', 'xerotact-shield-x-security'),
             ],
             'clear_lockouts' => [
                 'label' => __('Clear this IP from rate/login lockouts', 'xerotact-shield-x-security'),
@@ -5314,9 +5402,13 @@ final class Plugin
         return '/index.php';
     }
 
+    /** Without scheme and host, the forms go back over the same connection, also when https is broken. */
     private function emergencyRecoveryUrl(): string
     {
-        return function_exists('home_url') ? home_url('/index.php?shieldx_recovery=1') : '/index.php?shieldx_recovery=1';
+        $url = function_exists('home_url') ? (string) home_url('/index.php?shieldx_recovery=1') : '';
+        $path = (string) preg_replace('~^(?:[a-z][a-z0-9+.-]*:)?//[^/]*~i', '', $url);
+
+        return $path !== '' ? $path : '/index.php?shieldx_recovery=1';
     }
 
     /**

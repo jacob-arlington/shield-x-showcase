@@ -32,7 +32,7 @@ final class VirtualPatchAdmin
     {
         // Register a hidden admin page. Threat Intelligence owns the only
         // navigation link, while WordPress still authorizes the page route.
-        add_submenu_page(
+        $hook = add_submenu_page(
             null,
             __('Virtual Patches', 'xerotact-shield-x-security'),
             __('Virtual Patches', 'xerotact-shield-x-security'),
@@ -40,6 +40,7 @@ final class VirtualPatchAdmin
             self::PAGE_SLUG,
             [$this, 'render']
         );
+        AdminPageLoader::titleHiddenPage($hook, __('Virtual Patches', 'xerotact-shield-x-security'));
     }
 
     public function render(): void

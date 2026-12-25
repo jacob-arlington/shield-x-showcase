@@ -45,6 +45,27 @@ namespace {
         }
     }
 
+    if (!function_exists('esc_html_x')) {
+        function esc_html_x($text, $context, $domain = 'default'): string
+        {
+            return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');
+        }
+    }
+
+    if (!function_exists('add_menu_page')) {
+        function add_menu_page(...$args): string
+        {
+            return 'menu';
+        }
+    }
+
+    if (!function_exists('add_submenu_page')) {
+        function add_submenu_page($parent, $title, $menuTitle, $capability, $slug, $callback = '')
+        {
+            return $parent === null ? 'admin_page_' . $slug : 'shield-x_page_' . $slug;
+        }
+    }
+
     if (!function_exists('get_userdata')) {
         function get_userdata($userId)
         {
@@ -89,6 +110,102 @@ namespace ShieldX\Tests {
                 $GLOBALS['shieldx_test_session_token'],
                 $GLOBALS['shieldx_test_transients']
             );
+        }
+
+        private function renderPart(string $method, ...$args): string
+        {
+            $reflection = new ReflectionMethod(AdminPage::class, $method);
+            if (PHP_VERSION_ID < 80100) {
+                $reflection->setAccessible(true);
+            }
+            ob_start();
+            try {
+                $reflection->invoke((new ReflectionClass(AdminPage::class))->newInstanceWithoutConstructor(), ...$args);
+            } finally {
+                $html = (string) ob_get_clean();
+            }
+
+            return $html;
+        }
+
+        public function testIssue1394ComponentRuleButtonNamesItsReachAndIgnoredFindingsCanBeUndone(): void
+        {
+            $id = 'sx-' . str_repeat('a', 32);
+            self::assertStringContainsString('Ignore rule for all plugins and themes', $this->renderPart('renderIssueIgnoreActions', $id, 'plugin:sample', 'SX-VULN-ADVISORY'));
+            $file = $this->renderPart('renderIssueIgnoreActions', $id, 'wp-content/uploads/a.php', 'SX-SCAN-PHP-001');
+            self::assertStringNotContainsString('all plugins', $file);
+            self::assertStringContainsString('>Ignore rule<', $file);
+
+            $findings = [$id => ['path' => 'plugin:sample', 'title' => '<b>SQL injection</b>']];
+            $panel = $this->renderPart('renderScannerRemediationPanel', [], ['paths' => [], 'rules' => [], 'findings' => $findings], []);
+            self::assertStringContainsString('plugin:sample - &lt;b&gt;SQL injection', $panel);
+            self::assertStringContainsString('value="finding"', $panel);
+            self::assertStringContainsString('value="' . $id . '"', $panel);
+        }
+
+        public function testIssue1399VulnerabilityTileIsGreenOnlyAfterACompleteScan(): void
+        {
+            foreach (['completed' => true, 'partial' => false, 'failed' => false, 'not_run' => false, '' => false] as $status => $green) {
+                $html = $this->renderPart('renderVulnerabilityMetric', ['total' => 0, 'available' => true], $status);
+                self::assertSame($green, strpos($html, 'shieldx-metric--good') !== false, $status);
+            }
+            $html = $this->renderPart('renderVulnerabilityMetric', ['total' => 3, 'available' => true], 'partial');
+            self::assertStringContainsString('<strong>3</strong>', $html);
+            self::assertStringContainsString('Last scan incomplete', $html);
+            self::assertStringNotContainsString('--good', $this->renderPart('renderVulnerabilityMetric', ['total' => 0, 'available' => false], 'completed'));
+
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/AdminPage.php');
+            self::assertStringContainsString('$this->renderVulnerabilityMetric($vulnerabilityIssues,', $source);
+        }
+
+        public function testIssue1395ActivityCardShowsItsTotalAndPages(): void
+        {
+            $log = ['events' => [], 'total' => 40, 'complete' => true, 'page' => 2, 'pages' => 3, 'per_page' => 16];
+            $html = $this->renderPart('renderActivityLogCard', ['activity' => $log, 'login' => ['page' => 4] + $log], 'activity');
+            self::assertStringContainsString('40 records.', $html);
+            self::assertStringContainsString('Showing 17 to 32 of 40', $html);
+            self::assertStringContainsString('shieldx_activity_page=1&amp;shieldx_login_page=4', $html);
+            self::assertStringContainsString('shieldx_activity_page=3&amp;shieldx_login_page=4', $html);
+            $html = $this->renderPart('renderActivityLogCard', ['activity' => $log, 'login' => ['complete' => false] + $log], 'login');
+            self::assertStringContainsString('Login Events', $html);
+            self::assertStringContainsString('Latest 40 records.', $html);
+        }
+
+        public function testIssue1405ZeroListedIncidentsAreNotGoodNewsWhenOlderEventsWereCut(): void
+        {
+            $method = new ReflectionMethod(AdminPage::class, 'listedIncidentTone');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            self::assertSame('info', $method->invoke(null, 0, ['total' => 40, 'total_available' => 90]));
+            self::assertSame('good', $method->invoke(null, 0, ['total' => 40, 'total_available' => 40]));
+            self::assertSame('good', $method->invoke(null, 0, []));
+            self::assertSame('warn', $method->invoke(null, 1, ['total' => 40, 'total_available' => 90]));
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/AdminPage.php');
+            self::assertStringContainsString('self::listedIncidentTone($highSeverityCount, $incidentTimeline)', $source);
+        }
+
+        public function testIssue1406HiddenPagesHaveATitle(): void
+        {
+            $plugin = (new ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor();
+            $patches = (new ReflectionClass(\ShieldX\Admin\VirtualPatchAdmin::class))->newInstanceWithoutConstructor();
+            $expected = ['shield-x-addons' => 'Extensions', 'shield-x-waf-access' => 'WAF Access', 'shield-x-backup-restore' => 'Restore Point Contents'];
+            $callbacks = $GLOBALS['shieldx_test_action_callbacks'] ?? [];
+            $title = $GLOBALS['title'] ?? null;
+            try {
+                foreach ([[new \ShieldX\Admin\AdminPageLoader($plugin), 'register', $expected], [new AdminPage($plugin), 'register', $expected], [$patches, 'registerMenu', ['shield-x-virtual-patches' => 'Virtual Patches']]] as [$owner, $method, $pages]) {
+                    $GLOBALS['shieldx_test_action_callbacks'] = [];
+                    $owner->{$method}();
+                    foreach ($pages as $slug => $name) {
+                        $GLOBALS['title'] = null;
+                        do_action('load-admin_page_' . $slug);
+                        self::assertSame($name, $GLOBALS['title'], get_class($owner) . ' ' . $slug);
+                    }
+                }
+            } finally {
+                $GLOBALS['shieldx_test_action_callbacks'] = $callbacks;
+                $GLOBALS['title'] = $title;
+            }
         }
 
         public function testDefect8PagesWarnWhenShadowCopiesWereNotSaved(): void
@@ -268,6 +385,59 @@ namespace ShieldX\Tests {
             self::fail('The handler did not redirect.');
         }
 
+        /**
+         * Issue 1383: WordPress saves and checks passwords with the slashes that it adds to posted values, and only trims them.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1383PasswordsAreComparedAsOnTheLoginPage(): void
+        {
+            $this->defineAdminFunctions();
+            foreach (['Tree<house 77', 'Blue%20River', 'a\'b"c\\d 9', 'two  spaces', "tab\tinside", '<b>x</b>'] as $password) {
+                $GLOBALS['shieldx_test_users'] = [1 => (object) ['ID' => 1, 'user_pass' => addslashes($password), 'user_login' => 'admin', 'user_email' => 'admin@example.test', 'allcaps' => ['manage_options' => true], 'roles' => ['administrator']]];
+                foreach (['disableTwoFactor' => 'shieldx_2fa_disabled', 'requestTwoFactorReset' => ''] as $handler => $done) {
+                    $_POST = ['shieldx_current_password' => addslashes(' ' . $password . ' ')];
+                    $query = $this->redirectQuery($handler);
+                    self::assertSame($done !== '', isset($query['shieldx_2fa_disabled']), $handler . $password);
+                    self::assertStringNotContainsString('did not match', (string) json_encode([$query, $GLOBALS['shieldx_test_transients'] ?? []]), $handler . $password);
+                    foreach ([$password . 'x', strtoupper($password), ''] as $wrong) {
+                        $GLOBALS['shieldx_test_transients'] = [];
+                        $_POST = ['shieldx_current_password' => addslashes($wrong)];
+                        $query = $this->redirectQuery($handler);
+                        self::assertArrayHasKey('shieldx_2fa_error', $query, $handler . $wrong);
+                        self::assertStringContainsString($wrong === '' ? 'Enter the current' : 'did not match', (string) json_encode([$query, $GLOBALS['shieldx_test_transients']]));
+                    }
+                }
+                $_POST = ['restore_id' => 'missing', 'shieldx_current_password' => addslashes($password)];
+                $this->redirectQuery('deleteRestorePoint');
+                self::assertStringContainsString('valid restore point', (string) json_encode($GLOBALS['shieldx_test_transients']));
+            }
+            $_POST = ['shieldx_current_password' => ['x']];
+            self::assertArrayHasKey('shieldx_2fa_error', $this->redirectQuery('disableTwoFactor'));
+        }
+
+        /**
+         * Issue 1382: an administrator can reset 2FA of another role, but only for a user that WordPress lets them edit.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1382AdministratorsCanResetTwoFactorOfOtherRoles(): void
+        {
+            $this->defineAdminFunctions();
+            $GLOBALS['shieldx_test_users'] = [8 => (object) ['ID' => 8, 'user_login' => 'editor', 'roles' => ['editor'], 'allcaps' => []]];
+            $_POST = ['shieldx_target_user_id' => '8'];
+            // The page keeps the answer about SHIELD-X access for the request, so the second run lacks only edit_user.
+            foreach (['manage_options' => true, 'read' => false] as $capability => $allowed) {
+                $GLOBALS['sx_meta'][8]['shieldx_2fa_enabled'] = '1';
+                $GLOBALS['shieldx_test_current_user_can'] = [$capability => true];
+                $query = $this->redirectQuery('disableAdminTwoFactor');
+                self::assertSame($allowed, isset($query['shieldx_admin_2fa_disabled']), $capability);
+                self::assertSame($allowed ? '' : '1', $GLOBALS['sx_meta'][8]['shieldx_2fa_enabled'] ?? '');
+            }
+        }
+
         private function defineAdminFunctions(): void
         {
             foreach ([
@@ -276,6 +446,8 @@ namespace ShieldX\Tests {
                 'wp_safe_redirect' => 'throw new \RuntimeException("redirect:" . $a[0]);', 'wp_die' => 'throw new \LogicException((string) $a[0]);',
                 'add_query_arg' => 'return $a[1] . (strpos($a[1], "?") === false ? "?" : "&") . http_build_query($a[0]);',
                 'sanitize_textarea_field' => 'return trim((string) $a[0]);', 'current_time' => 'return gmdate("Y-m-d H:i:s");',
+                'get_user_meta' => 'return $GLOBALS["sx_meta"][$a[0]][$a[1]] ?? "";', 'delete_user_meta' => 'unset($GLOBALS["sx_meta"][$a[0]][$a[1]]); return true;',
+                'update_user_meta' => '$GLOBALS["sx_meta"][$a[0]][$a[1]] = $a[2]; return true;',
                 'esc_attr' => 'return htmlspecialchars((string) $a[0], ENT_QUOTES);', 'esc_html' => 'return htmlspecialchars((string) $a[0], ENT_QUOTES);',
             ] as $name => $body) {
                 if (!function_exists($name)) {

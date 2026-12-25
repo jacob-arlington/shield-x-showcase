@@ -294,6 +294,10 @@ final class DatabaseCommand
         \WP_CLI::line('Files: ' . (string) ($result['files'] ?? 0));
         \WP_CLI::line('Database backup: ' . (string) ($result['database_backup_id'] ?? ''));
         \WP_CLI::line('Path: ' . (string) ($result['path'] ?? ''));
+        $notice = RestorePointManager::coverageNotice($result);
+        if ($notice !== '') {
+            \WP_CLI::warning($notice);
+        }
         \WP_CLI::success('SHIELD-X restore point created.');
     }
 
@@ -330,6 +334,10 @@ final class DatabaseCommand
                 (string) ($item['database_backup_id'] ?? ''),
                 (string) ($item['snapshot_scope'] ?? 'full_site')
             ));
+            $notice = RestorePointManager::coverageNotice($item);
+            if ($notice !== '') {
+                \WP_CLI::line('  ' . $notice);
+            }
         }
         \WP_CLI::success('SHIELD-X restore points listed.');
     }
@@ -347,6 +355,10 @@ final class DatabaseCommand
             \WP_CLI::error('Restore point ID is required.');
         }
 
+        $notice = RestorePointManager::coverageNotice(RestorePointManager::fromWordPress()->listedPoint($restoreId));
+        if ($notice !== '' && !$json) {
+            \WP_CLI::warning($notice);
+        }
         \WP_CLI::confirm('Restore this SHIELD-X restore point into the live WordPress site?', $assocArgs);
         if (!class_exists('\ShieldXRecovery\IsolatedRestoreCoordinator')) {
             \WP_CLI::error('SHIELD-X Recovery must be active before a full-site restore can begin.');
@@ -491,6 +503,9 @@ final class DatabaseCommand
         $this->restorePrompt('Created: ' . (string) ($summary['created_at'] ?? 'unknown'));
         $this->restorePrompt('Reason: ' . (string) ($summary['reason'] ?? 'manual'));
         $this->restorePrompt('Snapshot: ' . (string) ($summary['snapshot_mode'] ?? 'full'));
+        if (($summary['not_included'] ?? '') !== '') {
+            $this->restorePrompt('Not included: ' . (string) $summary['not_included']);
+        }
         $this->restorePrompt('Files to restore: ' . (string) ($summary['files_total'] ?? 0));
         $this->restorePrompt('Protected files preserved: ' . (string) ($summary['protected_files'] ?? 0));
         $this->restorePrompt(

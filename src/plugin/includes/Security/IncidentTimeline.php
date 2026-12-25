@@ -19,6 +19,9 @@ final class IncidentTimeline
     // Shared by all files of one timeline, for security events behind many page visits.
     private const MAX_EARLIER_AUDIT_BYTES = 8388608;
     private const MIN_AUDIT_LINES_PER_FILE = 200;
+    // Newest log bytes that one view of the activity log reads.
+    private const MAX_ACTIVITY_LOG_BYTES = 67108864;
+    private const MAX_ACTIVITY_LOG_PAGE = 1000;
     private const DASHBOARD_ACTIVITY_DAYS = 365;
     private const DASHBOARD_ACTIVITY_CACHE_TTL = 300;
 
@@ -78,6 +81,9 @@ final class IncidentTimeline
         $categoryCounts = $this->counts($counted, 'category');
         $severityCounts = $this->counts($counted, 'severity');
         $events = self::limitWithVisitQuota($events, $limit);
+        $listed = array_filter($events, static function (array $event): bool {
+            return empty($event['followup']);
+        });
         foreach ($events as $index => $event) {
             unset($events[$index]['audit_order'], $events[$index]['followup']);
         }
@@ -88,6 +94,10 @@ final class IncidentTimeline
             'total_available' => $totalAvailable,
             'category_counts' => $categoryCounts,
             'severity_counts' => $severityCounts,
+            // The same counts for the listed events only.
+            'listed_total' => count($listed),
+            'listed_category_counts' => $this->counts($listed, 'category'),
+            'listed_severity_counts' => $this->counts($listed, 'severity'),
             'generated_at' => gmdate('c'),
         ];
 
@@ -484,6 +494,130 @@ final class IncidentTimeline
         usort($events, [self::class, 'newestFirst']);
 
         return self::limitWithVisitQuota($events, $limit);
+    }
+
+    /**
+     * One page of the administrator actions and one page of the login events, newest first. Each has its own total, so
+     * firewall events, page visits and failed logins cannot push out administrator actions.
+     *
+     * @return array<string,array{events:array<int,array<string,mixed>>,total:int,complete:bool,page:int,pages:int,per_page:int}>
+     */
+    public function activityLogs(int $activityPage = 1, int $loginPage = 1, int $perPage = 16): array
+    {
+        $perPage = max(1, min(100, $perPage));
+        $prefixes = ['activity' => 'activity.', 'login' => 'login'];
+        $pages = [
+            'activity' => max(1, min(self::MAX_ACTIVITY_LOG_PAGE, $activityPage)),
+            'login' => max(1, min(self::MAX_ACTIVITY_LOG_PAGE, $loginPage)),
+        ];
+        $totals = ['activity' => 0, 'login' => 0];
+        // Only the places of the wanted lines are kept, not the lines.
+        $places = ['activity' => [], 'login' => []];
+        $budget = self::MAX_ACTIVITY_LOG_BYTES;
+        $complete = true;
+
+        foreach ($this->logFiles(PHP_INT_MAX) as $file) {
+            $size = (int) filesize($file);
+            if ($size <= 0) {
+                continue;
+            }
+            $handle = $budget > 0 && is_readable($file) ? fopen($file, 'rb') : false;
+            if (!$handle) {
+                $complete = false;
+                continue;
+            }
+            try {
+                $offset = max(0, $size - $budget);
+                $complete = $complete && $offset === 0;
+                $budget -= $size - $offset;
+                self::seekToLineStart($handle, $offset);
+                $found = ['activity' => [], 'login' => []];
+                $counts = ['activity' => 0, 'login' => 0];
+                while (true) {
+                    $place = (int) ftell($handle);
+                    $line = self::readBoundedLine($handle);
+                    if ($line === false) {
+                        break;
+                    }
+                    // The event name stands before the context, so its first place is the real one.
+                    $name = strpos($line, '"event":"');
+                    if ($name === false) {
+                        continue;
+                    }
+                    foreach ($prefixes as $kind => $prefix) {
+                        if (substr_compare($line, $prefix, $name + 9, strlen($prefix)) !== 0) {
+                            continue;
+                        }
+                        ++$counts[$kind];
+                        $found[$kind][] = $place;
+                        $wanted = $pages[$kind] * $perPage;
+                        if (count($found[$kind]) > 2 * $wanted) {
+                            $found[$kind] = array_slice($found[$kind], -$wanted);
+                        }
+                    }
+                }
+            } finally {
+                fclose($handle);
+            }
+            foreach ($prefixes as $kind => $prefix) {
+                // Files are newest first, but lines within each file are oldest first.
+                foreach (array_reverse($found[$kind]) as $index => $place) {
+                    if (intdiv($totals[$kind] + $index, $perPage) + 1 === $pages[$kind]) {
+                        $places[$kind][] = [$file, $place];
+                    }
+                }
+                $totals[$kind] += $counts[$kind];
+            }
+        }
+
+        $lastPages = [];
+        foreach ($totals as $kind => $total) {
+            $lastPages[$kind] = max(1, min(self::MAX_ACTIVITY_LOG_PAGE, (int) ceil($total / $perPage)));
+        }
+        if ($pages['activity'] > $lastPages['activity'] || $pages['login'] > $lastPages['login']) {
+            return $this->activityLogs(min($pages['activity'], $lastPages['activity']), min($pages['login'], $lastPages['login']), $perPage);
+        }
+
+        $logs = [];
+        foreach ($totals as $kind => $total) {
+            $logs[$kind] = [
+                'events' => $this->eventsAtPlaces($places[$kind]),
+                'total' => $total,
+                'complete' => $complete,
+                'page' => $pages[$kind],
+                'pages' => $lastPages[$kind],
+                'per_page' => $perPage,
+            ];
+        }
+
+        return $logs;
+    }
+
+    /**
+     * @param array<int,array{0:string,1:int}> $places
+     * @return array<int,array<string,mixed>>
+     */
+    private function eventsAtPlaces(array $places): array
+    {
+        $events = [];
+        foreach ($places as $place) {
+            $handle = is_readable($place[0]) ? fopen($place[0], 'rb') : false;
+            if (!$handle) {
+                continue;
+            }
+            try {
+                fseek($handle, $place[1]);
+                $record = \ShieldX\Support\Json::decodeArray(trim((string) self::readBoundedLine($handle)));
+            } finally {
+                fclose($handle);
+            }
+            $event = is_array($record) ? $this->auditRecordToEvent($record) : null;
+            if ($event !== null) {
+                $events[] = $event;
+            }
+        }
+
+        return $events;
     }
 
     /**
@@ -1063,7 +1197,7 @@ final class IncidentTimeline
     /**
      * @return array<int,string>
      */
-    private function logFiles(): array
+    private function logFiles(int $limit = 14): array
     {
         $files = glob($this->storage->logDirectory() . '/*.log*');
         if (!is_array($files)) {
@@ -1098,13 +1232,13 @@ final class IncidentTimeline
             return (string) $log['path'];
         }, $auditLogs);
 
-        return array_slice($files, 0, 14);
+        return array_slice($files, 0, $limit);
     }
 
     private function summaryCacheKey(int $limit): string
     {
         $fingerprint = [
-            'format' => 3,
+            'format' => 4,
             'limit' => $limit,
             'has_database' => $this->hasDatabase(),
             'storage' => $this->storage->baseDir(),

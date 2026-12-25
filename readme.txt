@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.7.16
+Stable tag: 2.8.0
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,18 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.8.0 =
+
+* New admin design with better contrast and phone layouts, and a save bar that shows unsaved changes.
+* Restore points now copy the whole WordPress folder, then only changes. The first backup after updating takes longer and needs more space. Pictures, videos and archives stay optional, and every backup says what it leaves out.
+* Backup limits always keep the newest usable full backup. Encrypted update copies are removed with their restore point.
+* Much faster Google Drive uploads for large sites. Interrupted transfers continue where they stopped, and backups only in Drive can be deleted.
+* Faster, lighter admin pages on large sites.
+* A staging copy beside the live site gets its own backup folder, and every site of a network gets the default protection.
+* Fix two-factor sign-in with special characters, recovery codes lost during a lockout, Magic Login on other devices, and ways to see usernames.
+* Fix full restores on MySQL 8, blocked picture uploads through the REST API, and emergency recovery without HTTPS.
+* Infected files hidden with "Ignore once" are reported again, and ignored vulnerabilities are no longer counted. The first scan after updating reads every file.
+
 = 2.7.16 =
 
 * Sites beside each other on one hosting account no longer share a Recovery folder. The second site moves to its own folder on the next admin page, and existing backups stay in place.
@@ -267,32 +279,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Help WordPress finish plugin updates and exit maintenance mode after a browser disconnect on supported LiteSpeed hosts.
 * Show vendor errors and let administrators continue to the next plugin without skipping its backup.
 
-= 2.7.8 =
-
-* Retry brief backup lock conflicts during bulk plugin updates.
-
-= 2.7.7 =
-
-* Preserve current settings when concurrent edits or incomplete forms would overwrite them.
-* Improve recurring task recovery and validation of notification schedules.
-
-= 2.7.6 =
-
-* Prevent false webshell alerts when SHIELD-X scans its own admin and scanner files.
-* Preserve existing settings when importing incomplete scan schedules or saving concurrent login security changes.
-* Improve scheduled task retries, notification handling and advisory coverage reporting.
-
-= 2.7.5 =
-
-* Improve scheduled advisory coverage and reduce false malware alerts in plugin files, database content and protected logs.
-* Verify plugin files against the installed release and clear stale upgrade backup findings.
-* Improve recurring task timing and preserve backup and notification settings.
-
-= 2.7.4 =
-
-* Reduce HTTP 429 errors for WooCommerce shoppers sharing an IP address by counting cart and checkout refreshes separately during traffic bursts.
-
 == Upgrade Notice ==
+
+= 2.8.0 =
+
+New admin design and complete site restore points. The first backup and the first scan after updating take longer, and the backup needs more space.
 
 = 2.7.16 =
 

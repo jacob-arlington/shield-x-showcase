@@ -43,6 +43,9 @@ final class FileShadowCopyManager
     /** @var array{hash:string,items:array<string,array<string,mixed>>}|null The last committed index and its content hash. */
     private $committedIndex;
 
+    /** @var array<string,array<string,mixed>>|null Files that wait for a review, read without the lock. */
+    private $pendingCache;
+
     /** @var array<string,string> Previous copies held until the matching index is published. */
     private $shadowRollback = [];
 
@@ -407,7 +410,7 @@ final class FileShadowCopyManager
 
     public function allPending(): array
     {
-        return $this->items(-1, 'pending');
+        return $this->newestFirst(array_values($this->pendingIndex()));
     }
 
     public static function reviewSnapshot(array $items): string
@@ -526,11 +529,7 @@ final class FileShadowCopyManager
             return [];
         }
 
-        $items = array_values(array_filter($this->index(), static function ($item) use ($scanId): bool {
-            if (!is_array($item) || (string) ($item['status'] ?? '') !== 'pending') {
-                return false;
-            }
-
+        $items = array_values(array_filter($this->pendingIndex(), static function (array $item) use ($scanId): bool {
             $trustedHash = (string) ($item['trusted_hash'] ?? '');
             $currentHash = (string) ($item['current_hash'] ?? '');
 
@@ -639,6 +638,7 @@ final class FileShadowCopyManager
         }
         $this->indexMutationLock = $handle;
         $this->indexCache = null;
+        $this->pendingCache = null;
         if ($experimental) {
             try {
                 $this->initializeCoordinatedIndex();
@@ -856,6 +856,17 @@ final class FileShadowCopyManager
             return is_array($item) && ($status === '' || (string) ($item['status'] ?? '') === $status);
         }));
 
+        $items = $this->newestFirst($items);
+
+        return $limit === -1 ? $items : array_slice($items, 0, max(1, min(200, $limit)));
+    }
+
+    /**
+     * @param array<int,array<string,mixed>> $items
+     * @return array<int,array<string,mixed>>
+     */
+    private function newestFirst(array $items): array
+    {
         usort($items, static function (array $left, array $right): int {
             $leftTime = strtotime((string) ($left['last_seen_at'] ?? $left['trusted_at'] ?? '')) ?: 0;
             $rightTime = strtotime((string) ($right['last_seen_at'] ?? $right['trusted_at'] ?? '')) ?: 0;
@@ -863,7 +874,37 @@ final class FileShadowCopyManager
             return $rightTime <=> $leftTime;
         });
 
-        return $limit === -1 ? $items : array_slice($items, 0, max(1, min(200, $limit)));
+        return $items;
+    }
+
+    /**
+     * Files that wait for a review. Admin pages ask for them, and a large site has tens of thousands of other
+     * entries, so only the waiting ones are checked on the disk.
+     *
+     * @return array<string,array<string,mixed>>
+     */
+    private function pendingIndex(): array
+    {
+        $pending = static function ($item): bool {
+            return is_array($item) && (string) ($item['status'] ?? '') === 'pending';
+        };
+        if (is_array($this->indexCache) || is_resource($this->indexMutationLock)) {
+            return array_filter($this->index(), $pending);
+        }
+        if ($this->pendingCache !== null) {
+            return $this->pendingCache;
+        }
+        $hash = '';
+        $items = [];
+        $experimental = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true;
+        foreach (array_filter($this->readIndexItems($experimental, $hash, '"pending"'), $pending) as $path => $item) {
+            $item = $this->checkedItem((string) $path, $item);
+            if ($item !== null) {
+                $items[$item['path']] = $item;
+            }
+        }
+
+        return $this->pendingCache = $items;
     }
 
     /**
@@ -893,26 +934,9 @@ final class FileShadowCopyManager
                 continue;
             }
 
-            $relative = $this->normalizeRelativePath((string) ($item['path'] ?? $path));
-            if ($relative === '' || $this->isIgnoredRuntimePath($relative)) {
-                if ($relative !== '' && ScannerRemediation::isProtectedShadowPath($relative)
-                    && !(defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true)) {
-                    $this->removeLegacyShadow($relative);
-                }
-                continue;
-            }
-
-            $indexedShadowPath = isset($item['shadow_path']) && is_scalar($item['shadow_path'])
-                ? (string) $item['shadow_path']
-                : '';
-            if (!(defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true)) {
-                $this->migrateLegacyShadow($relative, $indexedShadowPath);
-            }
-            if ($relative !== '') {
-                $item['path'] = $relative;
-                $item['shadow_path'] = $this->shadowPath($relative);
-                $item['shadow_available'] = !empty($item['shadow_available']) && is_file($this->shadowPath($relative));
-                $normalized[$relative] = $item;
+            $item = $this->checkedItem((string) $path, $item);
+            if ($item !== null) {
+                $normalized[$item['path']] = $item;
             }
         }
 
@@ -925,7 +949,66 @@ final class FileShadowCopyManager
         return $this->indexCache;
     }
 
-    private function readIndexItems(bool $strict, string &$hash = ''): array
+    /**
+     * One stored entry with its current path and copy. Null when this path is not reviewed.
+     *
+     * @param array<string,mixed> $item
+     * @return array<string,mixed>|null
+     */
+    private function checkedItem(string $path, array $item): ?array
+    {
+        $experimental = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true;
+        $relative = $this->normalizeRelativePath((string) ($item['path'] ?? $path));
+        if ($relative === '' || $this->isIgnoredRuntimePath($relative)) {
+            if (!$experimental && $relative !== '' && ScannerRemediation::isProtectedShadowPath($relative)) {
+                $this->removeLegacyShadow($relative);
+            }
+            return null;
+        }
+        if (!$experimental) {
+            $this->migrateLegacyShadow($relative, isset($item['shadow_path']) && is_scalar($item['shadow_path']) ? (string) $item['shadow_path'] : '');
+        }
+        $item['path'] = $relative;
+        $item['shadow_path'] = $this->shadowPath($relative);
+        $item['shadow_available'] = !empty($item['shadow_available']) && is_file($item['shadow_path']);
+
+        return $item;
+    }
+
+    /**
+     * Entries that contain a text, without decoding the others: a complete list of a large site needs over 100 MB.
+     * Null when the file does not have the plain form that persistIndex() writes. Then decode all of it.
+     *
+     * @return array<string,mixed>|null
+     */
+    private static function entriesWith(string $text, string $contents): ?array
+    {
+        if (preg_match('/\A\{"format":"shieldx-shadow-index-v1","updated_at":"[^"\\\\]*","items":\{/', $contents, $match) !== 1) {
+            return null;
+        }
+        $offset = strlen($match[0]);
+        $string = '"(?:[^"\\\\]++|\\\\.)*+"';
+        $entry = '/\G' . $string . ':\{(?:[^{}\[\]"]++|' . $string . ')*+\}([,}])/s';
+        $found = [];
+        do {
+            if (preg_match($entry, $contents, $match, 0, $offset) !== 1) {
+                return null;
+            }
+            $offset += strlen($match[0]);
+            if (strpos($match[0], $text) !== false) {
+                $decoded = \ShieldX\Support\Json::decodeArrayRaw('{' . substr($match[0], 0, -1) . '}', 0);
+                if ($decoded === null) {
+                    return null;
+                }
+                $found += $decoded;
+            }
+        } while ($match[1] === ',');
+
+        return rtrim(substr($contents, $offset)) === '}' ? $found : null;
+    }
+
+    /** @param string $needed Only entries that contain this text are needed. Others can be left out. */
+    private function readIndexItems(bool $strict, string &$hash = '', string $needed = ''): array
     {
         $path = $this->indexPath();
         clearstatcache(true, $path);
@@ -940,6 +1023,14 @@ final class FileShadowCopyManager
             return [];
         }
         $contents = file_get_contents($path);
+        $entries = !$strict && $needed !== '' && is_string($contents) ? self::entriesWith($needed, $contents) : null;
+        if ($entries !== null) {
+            return $entries;
+        }
+        // The complete list of a large site does not fit in 128 MB. Admin pages already have this limit, their form and AJAX requests do not.
+        if (function_exists('wp_raise_memory_limit')) {
+            wp_raise_memory_limit('admin');
+        }
         $decoded = is_string($contents) ? \ShieldX\Support\Json::decodeArrayRaw($contents, 0) : null;
         if (($decoded['format'] ?? '') !== 'shieldx-shadow-index-v1' || !is_array($decoded['items'] ?? null)) {
             if ($strict) {
@@ -947,7 +1038,9 @@ final class FileShadowCopyManager
             }
             return [];
         }
-        $hash = hash('sha256', $contents);
+        if (is_resource($this->indexMutationLock)) {
+            $hash = hash('sha256', $contents);
+        }
         return $decoded['items'];
     }
 

@@ -139,6 +139,46 @@ final class LocalScannerTest extends TestCase
         }
     }
 
+    public function testIssue1393IgnoredFindingsAreNotCounted(): void
+    {
+        foreach (['bad.php', 'shell.php'] as $name) {
+            file_put_contents($this->contentDir . '/uploads/2026/06/' . $name, '<?php @eval(base64_decode($_POST["x"])); // ' . $name);
+        }
+        foreach (['quick', 'progressive'] as $mode) {
+            $repo = new MemoryScanRepository();
+            $GLOBALS['shieldx_test_options']['shieldx_scanner_ignored_rules'] = [];
+            $scan = function () use ($repo, $mode): array {
+                $repo->records = [];
+                $scanner = new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+                if ($mode === 'quick') {
+                    return $scanner->runQuickScan(50, 'uploads');
+                }
+                $state = $scanner->startProgressiveScan(50, 'uploads');
+                for ($step = 0; $step < 20 && ($state['status'] ?? '') === 'running'; $step++) {
+                    $state = $scanner->runProgressiveScanBatch((string) $state['scan_id'], 50, 5);
+                }
+
+                return $state['result'];
+            };
+            $all = $scan();
+            $rules = array_column($repo->issues, 'rule_id');
+            self::assertGreaterThan(2, count($rules));
+            self::assertSame(count($rules), $all['issues_found'], $mode);
+
+            $GLOBALS['shieldx_test_options']['shieldx_scanner_ignored_rules'] = [$rules[0]];
+            $repo->issues = [];
+            $some = $scan();
+            $left = count(array_diff($rules, [$rules[0]]));
+            self::assertGreaterThan(0, $left);
+            self::assertSame($left, $some['issues_found'], $mode . ' counts every finding that is not ignored');
+            self::assertCount(count($rules), $repo->issues, 'Ignored findings are still saved.');
+
+            $GLOBALS['shieldx_test_options']['shieldx_scanner_ignored_rules'] = $rules;
+            self::assertSame(0, $scan()['issues_found'], $mode);
+        }
+        unset($GLOBALS['shieldx_test_options']['shieldx_scanner_ignored_rules']);
+    }
+
     public function testSmartScanSkipsUnchangedFiles(): void
     {
         $repo = new MemoryScanRepository();
@@ -260,6 +300,82 @@ final class LocalScannerTest extends TestCase
         self::assertIsArray($metadata);
         self::assertSame('wp-content/uploads/2026/06/probe.php', $metadata[0]['path']);
         self::assertSame(filesize($file), $metadata[0]['size']);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testDiscoveryExcludesTheStorageOfOtherSitesOfTheNetwork(): void
+    {
+        $GLOBALS['shieldx_test_blogs'] = [1 => [], 2 => [], 3 => []];
+        $GLOBALS['shieldx_test_blog'] = 1;
+        if (!function_exists('is_multisite')) {
+            eval('namespace {
+                function is_multisite() { return true; }
+                function get_main_network_id() { return 1; }
+                function get_main_site_id($network = null) { return 1; }
+                function get_site($id) { return isset($GLOBALS["shieldx_test_blogs"][$id]) ? (object) ["blog_id" => $id] : null; }
+                function switch_to_blog($id) {
+                    $GLOBALS["shieldx_test_blogs"][$GLOBALS["shieldx_test_blog"]] = $GLOBALS["shieldx_test_options"] ?? [];
+                    $GLOBALS["shieldx_test_blog"] = $id;
+                    $GLOBALS["shieldx_test_options"] = $GLOBALS["shieldx_test_blogs"][$id];
+                }
+                function restore_current_blog() { switch_to_blog(1); }
+            }');
+        }
+        $uploads = $this->contentDir . '/uploads';
+        $name = '/.shield-x-' . str_repeat('a', 32);
+        $visible = [];
+        $add = static function (string $file) {
+            is_dir(dirname($file)) || mkdir(dirname($file), 0777, true);
+            file_put_contents($file, '<?php echo 1;');
+
+            return $file;
+        };
+        // The main site has a current folder, and the others have a current or an older one.
+        foreach ([1 => $uploads . $name, 2 => $uploads . '/sites/2' . $name, 3 => $uploads . '/sites/3/.shield-x'] as $site => $folder) {
+            switch_to_blog($site);
+            (new FileStorage($folder, true))->ensure();
+            restore_current_blog();
+            // Copies of website files, and data that can quote an attack.
+            $private = str_repeat('c', 32);
+            foreach (['/shadow/files/ab/' . $private . '-a.shadow', '/restore-points/restore-1/files/x.php', '/restore-points/restore-1/files/.htaccess', '/restore-points/restore-1/manifest.json',
+                '/quarantine/sx-1/x.php.quarantine', '/restore/htaccess-repair/20260101-000000-' . $private . '/.htaccess', '/addons/shieldx-scheduler/wp-config-backups/wp-config-1.bak',
+                '/logs/' . $private . '-2026-01-01.log', '/logs/2026-01-01.log.1', '/scan-results/1/issues/a.json', '/cache/b.json', '/jobs-v2/scan/a/parts/1.part', '/db-backups/jobs/a/' . $private . '-1.json', '/cache/x.lock'] as $file) {
+                $add($folder . $file);
+            }
+        }
+        // Everything else in these folders can be planted.
+        $planted = [];
+        foreach (['shell.php', 'cache/x.php', 'quarantine/x.php', 'quarantine/sx-1/x.php', 'addons/a.php', 'tmp/t.php', 'jobs/j.php', 'restore-points/r.php', 'restore-points/restore-1/x.php', 'restore/a.php', 'other/o.php', 'other/o.json',
+            'shadow/s.PHP', 'shadow/deep/s.php', 'shadow/s.pht', 'shadow/s.php56', 'shadow/files/shell.phtml', 'shadow/files/ab/x.php', 'logs/.htaccess', 'logs/.user.ini', 'logs/l.php.txt', 'logs/l.php.log', 'logs/shell.txt', 'logs/l.inc', '.user.ini'] as $file) {
+            $planted[] = $add($uploads . '/sites/2' . $name . '/' . $file);
+        }
+        $planted[] = $add($uploads . '/sites/3/.shield-x/shadow/files/shell.phtml');
+        // Folders that only have such a name.
+        foreach (['/.shield-x/a.php', '/.shield-x-' . str_repeat('b', 32) . '/x.php', '/2026' . $name . '/x.php', '/sites/3' . $name . '/x.php', '/sites/4/.shield-x/x.php', '/sites/2/x.php'] as $file) {
+            $visible[] = $add($uploads . $file);
+        }
+        $discover = new \ReflectionMethod(LocalScanner::class, 'discoverFiles');
+        if (PHP_VERSION_ID < 80100) {
+            $discover->setAccessible(true);
+        }
+        $own = dirname($this->rootDir) . '/shield-x-storage';
+        foreach ([$own => [], $uploads . $name => [], $uploads . '/sites/2' . $name => array_slice($planted, 0, -1)] as $storage => $skipped) {
+            $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($storage));
+            foreach ([FileTypeSettings::CONTEXT_BACKUP => [], FileTypeSettings::CONTEXT_MALWARE => array_diff($planted, $skipped)] as $context => $more) {
+                $files = $discover->invoke($scanner, 90, [['id' => 'uploads', 'absolute_path' => $uploads]], $context, true)['files'];
+                // Every folder has an empty index.php, which the scan accepts.
+                $files = array_values(array_filter($files, static function (string $file): bool {
+                    return basename($file) !== 'index.php' && strpos((string) file_get_contents($file), 'SHIELD-X private storage') === false && basename($file) !== 'web.config';
+                }));
+                $expected = array_merge($visible, $more);
+                sort($files);
+                sort($expected);
+                self::assertSame($expected, $files, $storage . ' ' . $context);
+            }
+        }
     }
 
     public function testDiscoveryExcludesManagedStorageInsideUploads(): void

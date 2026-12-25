@@ -550,6 +550,7 @@ final class HardeningTest extends TestCase
         foreach ([
             '/shieldx-recovery',
             '/shieldx-recovery/',
+            '/index.php?shieldx_recovery=1',
         ] as $uri) {
             self::assertFalse(Hardening::shouldForceSslRedirect([
                 'HTTP_HOST' => 'example.test',
@@ -560,7 +561,7 @@ final class HardeningTest extends TestCase
         foreach ([
             '/account?next=shieldx_recovery=1',
             '/wp-admin/?shieldx_recovery=1',
-            '/index.php?shieldx_recovery=1',
+            '/index.php?shieldx_recovery=1&x', '/index.php?x=1&shieldx_recovery=1', '/?shieldx_recovery=1', '/blog/index.php?shieldx_recovery=1', '/index.php?shieldx_recovery=1%00',
             '/index.php?shieldx_recovery=0',
             '/index.php?shieldx_recovery=1&next=1',
             '/shieldx-recovery/extra?shieldx_recovery=1',
@@ -2354,6 +2355,90 @@ final class HardeningTest extends TestCase
         self::assertStringContainsString('403', $run(['author' => '1', 'author_name' => 'jane']));
         self::assertStringContainsString('403', $run(['author_name' => 'jane'], ['author_name' => 'jane']));
         self::assertStringContainsString('403', $run(['author_name' => 'jane'], [], ['author_name' => 'jane']));
+    }
+
+    /** Issue 1398: the login page and its username box look the same for a wrong name and a wrong password. */
+    public function testIssue1398LoginErrorsAreTheSameForUnknownNames(): void
+    {
+        $hardening = new Hardening(new HardeningSettings(['generic_login_errors' => true]));
+        $wrong = $hardening->genericLoginErrors(new \WP_Error('incorrect_password', 'The password for jane is wrong'));
+        foreach (['invalid_username', 'invalid_email'] as $code) {
+            self::assertEquals($wrong, $hardening->genericLoginErrors(new \WP_Error($code, 'Unknown')), $code);
+        }
+        self::assertSame(['incorrect_password'], $wrong->get_error_codes());
+        self::assertStringNotContainsString('jane', $wrong->get_error_message());
+        $locked = new \WP_Error('shieldx_login_locked', 'Wait');
+        self::assertSame($locked, $hardening->genericLoginErrors($locked));
+        $locked->add('invalid_username', 'Unknown');
+        self::assertSame(['incorrect_password', 'shieldx_login_locked'], $hardening->genericLoginErrors($locked)->get_error_codes());
+    }
+
+    /** Issue 1398: a reset request for an unknown account goes to the same page as a real one. */
+    public function testIssue1398UnknownResetAccountGetsTheSameRedirect(): void
+    {
+        $run = function (array $codes, string $method = 'POST', array $request = []): string {
+            return $this->runInChild('function wp_safe_redirect($url) { echo "redirect:" . $url; return true; }'
+                . '$_SERVER["REQUEST_METHOD"] = ' . var_export($method, true) . '; $_REQUEST = ' . var_export($request, true) . ';'
+                . '$e = new WP_Error(); foreach (' . var_export($codes, true) . ' as $c) { $e->add($c, "x"); }'
+                . '(new \ShieldX\Security\Hardening(new \ShieldX\Security\HardeningSettings(["generic_login_errors" => true])))->hideUnknownResetAccount($e);');
+        };
+        foreach (['shieldx_generic_password_reset', 'invalidcombo', 'invalid_email', 'no_password_reset', 'retrieve_password_email_failure'] as $code) {
+            self::assertSame('redirect:wp-login.php?checkemail=confirm', $run([$code]), $code);
+        }
+        self::assertSame('redirect:/done/', $run(['invalidcombo', 'invalidkey'], 'POST', ['redirect_to' => '/done/']));
+        foreach ([[['invalidcombo'], 'GET'], [[]], [['invalidkey']], [['empty_username']], [['shieldx_password_reset_refused']],
+            [['invalidcombo', 'captcha_failed']], [['shieldx_password_reset_challenge_failed']]] as $case) {
+            self::assertSame('allowed', $run(...$case), json_encode($case));
+        }
+    }
+
+    /** Issue 1400: WordPress removes other characters from the author value, so these values also show author 1. */
+    public function testIssue1400EveryAuthorValueThatWordPressResolvesIsBlocked(): void
+    {
+        $run = function (array $vars, array $get = []): string {
+            return $this->runInChild('$_GET = ' . var_export($get, true) . '; $_POST = [];'
+                . '(new \ShieldX\Security\Hardening(new \ShieldX\Security\HardeningSettings(["block_author_scans" => true])))'
+                . '->enforceAuthorQuery((object) ["query_vars" => ' . var_export($vars, true) . ']);');
+        };
+        foreach (['1a', 'x1', ' 1', '1,', '-0,1', '1.0', "1\n", '+1'] as $author) {
+            self::assertStringContainsString('403', $run(['author' => $author], ['author' => $author]), $author);
+        }
+        foreach ([['author' => ['1']], ['author' => 'jane'], ['author' => ''], ['author_name' => 'jane'], []] as $vars) {
+            self::assertSame('allowed', $run($vars), json_encode($vars));
+        }
+    }
+
+    /** Issue 1387: only an address with the pass of a stored, unexpired Magic Login link goes through the gate. */
+    public function testIssue1387GateOpensOnlyForAValidMagicLoginLink(): void
+    {
+        $token = str_repeat('ab', 32);
+        $run = function (string $method, array $change = [], array $post = [], array $options = []) use ($token): string {
+            return $this->runInChild('function has_action($hook) { return ' . var_export($options['action'] ?? true, true) . '; }'
+                . '$GLOBALS["shieldx_test_options"]["shieldx_login_security_settings"] = ["enabled" => true, "magic_login_enabled" => ' . var_export($options['enabled'] ?? true, true) . '];'
+                . '$l = \ShieldX\Security\LoginSecurity::fromWordPress(); $p = static function ($n, ...$a) use ($l) { $m = new ReflectionMethod($l, $n); if (PHP_VERSION_ID < 80100) { $m->setAccessible(true); } return $m->invoke($l, ...$a); };'
+                . '$t = ' . var_export($token, true) . '; $k = $p("magicTokenTransientKey", $t);'
+                . 'set_transient($k, ["user_id" => 7, "token_hash" => $p("hashMagicLoginToken", $t), "code_hash" => "x", "token_key" => $k, "user_key" => "u", "fragment_link" => true, "expires_at" => time() + ' . ($options['ttl'] ?? 600) . '], 900);'
+                . '$change = ' . var_export($change, true) . ';'
+                . '$_GET = array_filter(array_merge(["action" => "shieldx_magic_login"], ' . var_export($method === 'GET', true) . ' ? ["shieldx_magic_pass" => substr($k, -32), "shieldx_magic_confirm" => "1"] : [], $change), "is_string");'
+                . '$_POST = ' . var_export($post, true) . '; $_REQUEST = array_merge($_GET, $_POST); $_COOKIE = [];'
+                // Lower case, because the sanitize_key() of the test bootstrap drops capitals. WordPress keeps them.
+                . '$_SERVER["REQUEST_METHOD"] = ' . var_export(strtolower($method), true) . '; $_SERVER["REQUEST_URI"] = ' . var_export($options['path'] ?? '/wp-login.php', true) . ' . "?" . http_build_query($_GET);'
+                . '(new \ShieldX\Security\Hardening(new \ShieldX\Security\HardeningSettings(["admin_gate_enabled" => true, "admin_gate_key" => "private-entry"])))->enforceAdminGate();'
+                . 'echo \ShieldX\Security\Hardening::openedByMagicLink() ? "" : "plain ";');
+        };
+        self::assertSame('allowed', $run('GET'));
+        self::assertSame('allowed', $run('POST', [], ['shieldx_magic_token' => $token]));
+        foreach ([
+            ['GET', ['shieldx_magic_pass' => str_repeat('a', 32)]], ['GET', ['shieldx_magic_pass' => null]], ['GET', ['shieldx_magic_confirm' => '2']],
+            ['GET', ['action' => 'login']], ['GET', ['key' => 'x']], ['GET', ['checkemail' => 'confirm']], ['GET', ['shieldx_magic_token' => $token]],
+            ['GET', [], [], ['ttl' => -5]], ['GET', [], [], ['enabled' => false]], ['GET', [], [], ['action' => false]],
+            ['GET', [], [], ['path' => '/wp-admin/']], ['GET', [], [], ['path' => '/wp-admin/index.php/wp-login.php']], ['PUT', []],
+            ['POST', []], ['POST', [], ['shieldx_magic_token' => str_repeat('b', 64)]], ['POST', [], ['log' => 'admin', 'pwd' => 'x']],
+            ['POST', [], ['shieldx_magic_identifier' => 'admin']], ['POST', [], ['shieldx_magic_session' => $token]],
+            ['POST', [], ['shieldx_magic_token' => $token, 'shieldx_magic_session' => $token]], ['POST', [], ['shieldx_magic_token' => $token, 'action' => 'login']],
+        ] as $case) {
+            self::assertStringContainsString('404', $run(...$case), json_encode($case));
+        }
     }
 
     /** Issue 1319: page passwords and real reset links work. Everything else on wp-login.php stays hidden. */

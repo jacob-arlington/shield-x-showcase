@@ -218,6 +218,84 @@ final class ScanRepositoryTest extends TestCase
     /**
      * @return array<string,mixed>
      */
+    public function testIssue1378RemovingAnIgnoredRuleShowsFilesFoundMeanwhile(): void
+    {
+        $GLOBALS['shieldx_test_options']['shieldx_schema_version'] = \ShieldX\Database\SchemaInstaller::SCHEMA_VERSION;
+        $wpdb = new ScanRepositoryFakeWpdb();
+        $repository = new ScanRepository($wpdb);
+        [$first, $second] = ['sx-' . str_repeat('a', 32), 'sx-' . str_repeat('b', 32)];
+        $repository->upsertIssue($this->issue($first, str_repeat('1', 64)));
+        self::assertTrue($repository->ignoreIssue($first, 'rule', 7));
+
+        $repository->upsertIssue(['affected_path' => 'wp-content/uploads/new.php'] + $this->issue($second, str_repeat('2', 64)));
+        self::assertSame('ignored', $wpdb->statusFor($second), 'A finding under an ignored rule is saved.');
+
+        $wpdb->queries = [];
+        self::assertTrue($repository->removeIgnoredItem('rule', 'SX-SCAN-PHP-001', 7));
+        self::assertSame('active', $wpdb->statusFor($first));
+        self::assertSame('active', $wpdb->statusFor($second));
+        // 2.7.16 saved nothing for such files, so the next scan must read every file again.
+        self::assertCount(1, preg_grep("/shieldx_files.*SET engine_version = ''/", $wpdb->queries));
+    }
+
+    public function testIssue1379IgnoreOnceEndsWhenTheNextScanStarts(): void
+    {
+        $GLOBALS['shieldx_test_options']['shieldx_schema_version'] = \ShieldX\Database\SchemaInstaller::SCHEMA_VERSION;
+        file_put_contents($this->absolutePath, '<?php echo "x";');
+        $hash = (string) hash_file('sha256', $this->absolutePath);
+        $wpdb = new ScanRepositoryFakeWpdb();
+        $repository = new ScanRepository($wpdb);
+        [$once, $file, $plugin] = ['sx-' . str_repeat('a', 32), 'sx-' . str_repeat('b', 32), 'sx-' . str_repeat('c', 32)];
+        $repository->upsertIssue(['affected_path' => 'wp-content/uploads/once.php'] + $this->issue($once, str_repeat('1', 64)));
+        $repository->upsertIssue($this->issue($file, $hash));
+        $repository->upsertIssue(['affected_path' => 'plugin:sample', 'rule_id' => 'SX-VULN-ADVISORY'] + $this->issue($plugin, str_repeat('3', 64)));
+        self::assertTrue($repository->ignoreIssue($once, 'once', 7));
+        self::assertTrue($repository->ignoreIssue($plugin, 'once', 7));
+        self::assertTrue($repository->ignoreIssue($file, 'file', 7));
+        self::assertSame('ignored', $wpdb->statusFor($once));
+        // Cleanup can delete the row before the next scan, so the file is due for a new check right away.
+        $due = '/SET engine_version = \'\'.*' . hash('sha256', 'wp-content/uploads/once.php') . '/';
+        self::assertNotEmpty(preg_grep($due, $wpdb->queries));
+
+        $wpdb->queries = [];
+        $repository->startScan('scan-1', 'files');
+        self::assertSame('active', $wpdb->statusFor($once));
+        self::assertSame('ignored', $wpdb->statusFor($file), 'An ignored file stays ignored.');
+        self::assertSame('ignored', $wpdb->statusFor($plugin), 'A file scan does not check plugins.');
+        self::assertNotEmpty(preg_grep('/SET engine_version = .*' . hash('sha256', 'wp-content/uploads/once.php') . '/', $wpdb->queries), 'The unchanged file must be read again.');
+    }
+
+    public function testIssue1394OneAdvisoryIsIgnoredUntilItChanges(): void
+    {
+        $wpdb = new ScanRepositoryFakeWpdb();
+        $repository = new ScanRepository($wpdb);
+        [$first, $other] = ['sx-' . str_repeat('a', 32), 'sx-' . str_repeat('b', 32)];
+        $issue = function (string $id, string $plugin, string $hash): array {
+            return ['affected_path' => 'plugin:' . $plugin, 'rule_id' => 'SX-VULN-ADVISORY'] + $this->issue($id, $hash);
+        };
+        $old = str_repeat('1', 64);
+        $repository->upsertIssue($issue($first, 'gallery', ''));
+        self::assertFalse($repository->ignoreIssue($first, 'file', 7), 'A finding of 2.7.16 has no hash yet.');
+        self::assertSame('active', $wpdb->statusFor($first));
+
+        $repository->upsertIssue($issue($first, 'gallery', $old));
+        $repository->upsertIssue($issue($other, 'forms', $old));
+        self::assertTrue($repository->ignoreIssue($first, 'file', 7));
+        self::assertSame(['ignored', 'active'], [$wpdb->statusFor($first), $wpdb->statusFor($other)]);
+        self::assertSame('plugin:gallery', $repository->ignoredCatalog()['findings'][$first]['path']);
+        self::assertSame([], $repository->ignoredCatalog()['rules']);
+
+        $repository->upsertIssue($issue($first, 'gallery', $old));
+        self::assertSame('ignored', $wpdb->statusFor($first));
+        self::assertTrue($repository->removeIgnoredItem('finding', $first, 7));
+        self::assertSame('active', $wpdb->statusFor($first));
+
+        self::assertTrue($repository->ignoreIssue($first, 'file', 7));
+        $repository->upsertIssue($issue($first, 'gallery', str_repeat('2', 64)));
+        self::assertSame('active', $wpdb->statusFor($first), 'A changed advisory or version is shown again.');
+        self::assertSame([], $repository->ignoredCatalog()['findings']);
+    }
+
     private function issue(string $threatId, string $hash): array
     {
         return [
@@ -242,6 +320,12 @@ final class ScanRepositoryFakeWpdb
 
     /** @var int */
     private $nextId = 1;
+
+    /** @var array<int,string> */
+    public $queries = [];
+
+    /** @var string */
+    public $last_error = '';
 
     /**
      * @param mixed ...$args
@@ -298,7 +382,14 @@ final class ScanRepositoryFakeWpdb
      */
     public function get_results(string $sql, $format = null): array
     {
-        return [];
+        if (strpos($sql, "status = 'ignored' AND rule_id LIKE") === false) {
+            return [];
+        }
+        [$rule, $after] = $this->argsFromSql($sql);
+
+        return array_values(array_filter($this->threats, static function (array $threat) use ($rule, $after): bool {
+            return $threat['status'] === 'ignored' && $threat['id'] > $after && strpos($threat['rule_id'], rtrim($rule, '%')) === 0;
+        }));
     }
 
     /**
@@ -342,6 +433,12 @@ final class ScanRepositoryFakeWpdb
      */
     public function query($query)
     {
+        $this->queries[] = (string) $query;
+        if (is_string($query) && strpos($query, "SET status = 'ignored'") === false && strpos($query, 'AND rule_id = %s') !== false) {
+            [$status, $time, $user, $rule] = $this->argsFromSql($query);
+
+            return $this->update('', ['status' => $status, 'resolved_at' => $time, 'resolved_by' => $user], ['rule_id' => $rule, 'status' => 'active']);
+        }
         if (is_string($query) && strpos($query, 'SET status = %s, resolved_at = %s, resolved_by = %d') !== false) {
             [$status, $time, $user, $path] = $this->argsFromSql($query);
 

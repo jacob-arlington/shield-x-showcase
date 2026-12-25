@@ -5356,7 +5356,9 @@ final class DatabaseBackupManager
         $raw = file_get_contents($path);
         $decoded = is_string($raw) ? \ShieldX\Support\Json::decodeArray($raw, 65536) : null;
         if (BackupScope::multisite() && (!is_array($decoded) || !is_string($decoded['signature'] ?? null)
-            || !hash_equals($this->signPayload($decoded), $decoded['signature']))) {
+            || !$this->signedHereOrBeforeMove($decoded, function (string $folder) use ($decoded): bool {
+                return hash_equals($this->signPayload($decoded, $folder), $decoded['signature']);
+            }))) {
             return null;
         }
 
@@ -6469,13 +6471,13 @@ final class DatabaseBackupManager
     /**
      * @param array<string,mixed> $payload
      */
-    private function signPayload(array $payload): string
+    private function signPayload(array $payload, ?string $folder = null): string
     {
         unset($payload['signature'], $payload['_path']);
         $this->sortRecursive($payload);
         $json = wp_json_encode($payload, JSON_UNESCAPED_SLASHES);
 
-        return is_string($json) ? hash_hmac('sha256', $json, $this->signatureKey()) : '';
+        return is_string($json) ? hash_hmac('sha256', $json, $this->signatureKey($folder)) : '';
     }
 
     /**
@@ -6493,16 +6495,37 @@ final class DatabaseBackupManager
             return false;
         }
 
-        if ($alg === 'hmac-sha256-stream-v1') {
-            $rawSignature = $raw !== '' ? $this->signRawStreamPayload($raw) : '';
-            if ($rawSignature !== '' && hash_equals($rawSignature, $value)) {
-                return true;
+        return $this->signedHereOrBeforeMove($payload, function (string $folder) use ($payload, $raw, $value, $alg): bool {
+            if ($alg === 'hmac-sha256-stream-v1') {
+                $rawSignature = $raw !== '' ? $this->signRawStreamPayload($raw, $folder) : '';
+                if ($rawSignature !== '' && hash_equals($rawSignature, $value)) {
+                    return true;
+                }
+
+                return hash_equals($this->signPayloadInDocumentOrder($payload, $folder), $value);
             }
 
-            return hash_equals($this->signPayloadInDocumentOrder($payload), $value);
+            return hash_equals($this->signPayload($payload, $folder), $value);
+        });
+    }
+
+    /**
+     * @param array<string,mixed> $payload
+     * @param callable(string):bool $isSignedIn
+     */
+    private function signedHereOrBeforeMove(array $payload, callable $isSignedIn): bool
+    {
+        if ($isSignedIn($this->storage->baseDir())) {
+            return true;
+        }
+        $created = $payload['created_at'] ?? '';
+        foreach ($this->storage->earlierFolders(is_string($created) ? $created : '') as $folder) {
+            if ($isSignedIn($folder)) {
+                return true;
+            }
         }
 
-        return hash_equals($this->signPayload($payload), $value);
+        return false;
     }
 
     /**
@@ -6515,7 +6538,7 @@ final class DatabaseBackupManager
         return $this->verifyPayloadSignature($payload, $raw);
     }
 
-    private function signRawStreamPayload(string $raw): string
+    private function signRawStreamPayload(string $raw, ?string $folder = null): string
     {
         $trimmed = rtrim($raw);
         if (preg_match('/,"signature"\s*:\s*\{\s*"alg"\s*:\s*"hmac-sha256-stream-v1"\s*,\s*"value"\s*:\s*"[a-f0-9]{64}"\s*\}\s*\}\z/s', $trimmed, $match) !== 1) {
@@ -6524,18 +6547,18 @@ final class DatabaseBackupManager
 
         $unsigned = substr($trimmed, 0, -strlen($match[0])) . '}';
 
-        return hash_hmac('sha256', $unsigned, $this->signatureKey());
+        return hash_hmac('sha256', $unsigned, $this->signatureKey($folder));
     }
 
     /**
      * @param array<string,mixed> $payload
      */
-    private function signPayloadInDocumentOrder(array $payload): string
+    private function signPayloadInDocumentOrder(array $payload, ?string $folder = null): string
     {
         unset($payload['signature'], $payload['_path']);
         $json = wp_json_encode($payload, JSON_UNESCAPED_SLASHES);
 
-        return is_string($json) ? hash_hmac('sha256', $json, $this->signatureKey()) : '';
+        return is_string($json) ? hash_hmac('sha256', $json, $this->signatureKey($folder)) : '';
     }
 
     /**
@@ -6552,11 +6575,11 @@ final class DatabaseBackupManager
         unset($value);
     }
 
-    private function signatureKey(): string
+    private function signatureKey(?string $folder = null): string
     {
         $salt = function_exists('wp_salt') ? (string) wp_salt('auth') : '';
 
-        return hash('sha256', $salt . '|shieldx-db-backup|' . $this->storage->baseDir() . BackupScope::binding(), true);
+        return hash('sha256', $salt . '|shieldx-db-backup|' . ($folder ?? $this->storage->baseDir()) . BackupScope::binding(), true);
     }
 
     private function newBackupId(): string

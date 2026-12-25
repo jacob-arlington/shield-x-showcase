@@ -367,6 +367,10 @@ final class ScannerRemediation
 
         $path = (string) ($metadata['original_path'] ?? '');
         $source = (string) ($metadata['quarantined_path'] ?? '');
+        if ($source !== '' && !is_file($source)) {
+            // The private folder moved. The file is always in the folder of its finding.
+            $source = $this->quarantineDirectory($threatId) . '/' . basename(str_replace('\\', '/', $source));
+        }
         $target = $this->restoreTargetPath($path);
 
         if ($source === '' || !is_file($source) || $target === '') {
@@ -422,8 +426,16 @@ final class ScannerRemediation
         $scope = in_array($scope, ['once', 'file', 'rule'], true) ? $scope : 'once';
         $ok = $this->repository->ignoreIssue($threatId, $scope, $userId);
 
+        // Plugin, theme and server findings of older versions get the data that this needs in the next vulnerability scan.
+        $component = $scope === 'file' && preg_match('/^(?:plugin|theme|core|php|software):/', (string) ($this->repository->issueByThreatId($threatId)['affected_path'] ?? '')) === 1;
         if (!$ok) {
-            return $this->result(false, $this->text('SHIELD-X could not ignore that scanner issue.'));
+            return $this->result(false, $component
+                ? $this->text('SHIELD-X could not ignore that item. Run a vulnerability scan, then try again.')
+                : $this->text('SHIELD-X could not ignore that scanner issue.'));
+        }
+
+        if ($component) {
+            return $this->result(true, $this->text('This item is ignored until its advisory or the installed version changes.'));
         }
 
         if ($scope === 'file') {
@@ -434,7 +446,7 @@ final class ScannerRemediation
             return $this->result(true, $this->text('This scanner rule was added to the ignore list.'));
         }
 
-        return $this->result(true, $this->text('This scanner issue was ignored for now.'));
+        return $this->result(true, $this->text('This scanner issue is ignored once. The next scan shows it again if it is still there.'));
     }
 
     /**
@@ -447,7 +459,7 @@ final class ScannerRemediation
             return $this->result(false, $guardError);
         }
 
-        $type = $type === 'rule' ? 'rule' : 'path';
+        $type = in_array($type, ['rule', 'finding'], true) ? $type : 'path';
         $value = trim($value);
         if ($value === '') {
             return $this->result(false, $this->text('Ignored scanner item was not provided.'));
@@ -458,7 +470,7 @@ final class ScannerRemediation
             return $this->result(false, $this->text('SHIELD-X could not remove that scanner ignore item.'));
         }
 
-        return $this->result(true, $this->text('Scanner ignore item was removed.'), $value);
+        return $this->result(true, $this->text('Scanner ignore item was removed.'), $type === 'finding' ? '' : $value);
     }
 
     /**
@@ -1970,13 +1982,13 @@ HTACCESS;
     /**
      * @param array<string,mixed> $metadata
      */
-    private function signMetadata(array $metadata): string
+    private function signMetadata(array $metadata, ?string $folder = null): string
     {
         unset($metadata['signature']);
         $this->sortRecursive($metadata);
         $json = wp_json_encode($metadata, JSON_UNESCAPED_SLASHES);
 
-        return is_string($json) ? hash_hmac('sha256', $json, $this->metadataSignatureKey()) : '';
+        return is_string($json) ? hash_hmac('sha256', $json, $this->metadataSignatureKey($folder)) : '';
     }
 
     /**
@@ -1989,7 +2001,16 @@ HTACCESS;
             : [];
         $value = (string) ($signature['value'] ?? '');
 
-        return $value !== '' && hash_equals($this->signMetadata($metadata), $value);
+        if ($value === '' || hash_equals($this->signMetadata($metadata), $value)) {
+            return $value !== '';
+        }
+        foreach ($this->storage->earlierFolders((string) ($metadata['quarantined_at'] ?? '')) as $folder) {
+            if (hash_equals($this->signMetadata($metadata, $folder), $value)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2006,11 +2027,11 @@ HTACCESS;
         unset($value);
     }
 
-    private function metadataSignatureKey(): string
+    private function metadataSignatureKey(?string $folder = null): string
     {
         $salt = function_exists('wp_salt') ? (string) wp_salt('auth') : '';
 
-        return hash('sha256', $salt . '|shieldx-quarantine|' . $this->storage->baseDir(), true);
+        return hash('sha256', $salt . '|shieldx-quarantine|' . ($folder ?? $this->storage->baseDir()), true);
     }
 
     private function makeDirectory(string $path): void

@@ -144,6 +144,16 @@ final class BackupPolicyTest extends TestCase
         self::assertFalse($worker->retentionStillCurrent());
     }
 
+    /** Issue 1391: an update must not start to delete Google Drive copies. */
+    public function testDriveRetentionIsOffUntilTheOwnerTurnsItOn(): void
+    {
+        $saved = ['enabled' => true, 'retention_mode' => 'count', 'retention_count' => 3, 'retention_days' => 30];
+        self::assertFalse((new RestorePointSettings($saved))->retentionDrive());
+        self::assertFalse((new RestorePointSettings($saved))->all()['retention_drive']);
+        self::assertTrue((new RestorePointSettings($saved + ['retention_drive' => '1']))->retentionDrive());
+        self::assertFalse(RestorePointSettings::validSwitches(['retention_drive' => 'maybe']));
+    }
+
     public function testRetentionSaveWaitsForTheInventoryLockAndChecksPersistence(): void
     {
         $manager = new RestorePointManager($this->storage, new DatabaseBackupManager(null, $this->storage));
@@ -179,10 +189,10 @@ final class BackupPolicyTest extends TestCase
     {
         $types = FileTypeSettings::fromWordPress();
         $GLOBALS['shieldx_test_refused_writes'] = [FileTypeSettings::OPTION_NAME];
-        $selected = array_merge(FileTypeSettings::defaultTypes(), ['txt']);
+        $selected = array_merge(FileTypeSettings::defaultTypes(), ['log']);
         self::assertFalse($types->save(['backup' => $selected, 'malware' => $selected]));
-        self::assertFalse($types->allowsPath('sample.txt', 'backup'));
-        self::assertFalse(FileTypeSettings::fromWordPress()->allowsPath('sample.txt', 'malware'));
+        self::assertFalse($types->allowsPath('sample.log', 'backup'));
+        self::assertFalse(FileTypeSettings::fromWordPress()->allowsPath('sample.log', 'malware'));
     }
 
     public function testRecoveryMarkerHiddenByDirectoryPermissionsStillBlocksCleanup(): void

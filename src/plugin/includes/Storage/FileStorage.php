@@ -10,6 +10,7 @@ defined('ABSPATH') || exit;
 
 use ShieldX\Support\Json;
 use ShieldX\Support\PrivateStoragePath;
+use ShieldX\Support\SiteIdentity;
 use ShieldX\Support\WordPressPaths;
 
 final class FileStorage
@@ -18,7 +19,11 @@ final class FileStorage
     public const FALLBACK_NAMES_OPTION = 'shieldx_fallback_names_used';
     public const FALLBACK_ID_OPTION = 'shieldx_storage_fallback_id';
     public const FALLBACK_MARKER_PREFIX = 'shieldx_storage_marker_';
-    /** What the last web request used, and for which SHIELDX_STORAGE_DIR. A command-line task may not know which folder is served. */
+    /**
+     * What the last web request used, and for which SHIELDX_STORAGE_DIR. A command-line task may not know which folder is served.
+     * Also which site that was, because a copy has the same options, and which folder the site used before. A site with the
+     * same address as the one that used that folder can be a copy or a replacement.
+     */
     public const LOCATION_OPTION = 'shieldx_storage_location';
     private const MARKER_FILE = '.shield-x-storage.json';
     private const MARKER_VERSION = 2;
@@ -58,20 +63,74 @@ final class FileStorage
 
         $configured = self::acceptedConfiguredPath();
         [$path, $exposed] = $configured !== '' ? [$configured, false] : self::defaultStorage();
-        $location = ['configured' => self::configuredStoragePath(), 'used' => $path];
+        $location = ['configured' => self::configuredStoragePath(), 'used' => $path] + self::leftFolder($path)
+            + ['site' => ['root' => SiteIdentity::root(), 'database' => SiteIdentity::database(), 'address' => SiteIdentity::address()]];
         if (self::isWebRequest() && function_exists('get_option') && self::lastLocation() !== $location) {
+            if ($exposed && is_dir($path)) {
+                // The marker of a moved uploads folder is found only through the old location.
+                (new self($path, true))->writeMarkerFile();
+            }
             update_option(self::LOCATION_OPTION, $location, true);
         }
 
         return self::selectStorage($path, $exposed);
     }
 
-    /** @return array{configured:string,used:string} */
+    /** @return array{configured:string,used:string,left:string,left_at:int,same_address:array<string,string>,site:array<string,string>} Version 2.7.16 and older did not save the site. */
     private static function lastLocation(): array
     {
         $saved = function_exists('get_option') ? get_option(self::LOCATION_OPTION, []) : [];
 
-        return ['configured' => (string) ($saved['configured'] ?? ''), 'used' => (string) ($saved['used'] ?? '')];
+        return self::location($saved);
+    }
+
+    /** @param mixed $saved */
+    private static function location($saved): array
+    {
+        $saved = is_array($saved) ? $saved : [];
+
+        return ['configured' => (string) ($saved['configured'] ?? ''), 'used' => (string) ($saved['used'] ?? ''), 'left' => (string) ($saved['left'] ?? ''),
+            'left_at' => (int) ($saved['left_at'] ?? 0),
+            'same_address' => is_array($saved['same_address'] ?? null) ? $saved['same_address'] : [], 'site' => is_array($saved['site'] ?? null) ? $saved['site'] : []];
+    }
+
+    /** The sites of a network share one private folder, so the main site knows it too. */
+    private static function networkLocation(): array
+    {
+        $last = self::lastLocation();
+        if ($last['used'] === '' && function_exists('is_multisite') && is_multisite() && function_exists('get_main_site_id') && function_exists('get_blog_option')) {
+            $last = self::location(get_blog_option((int) get_main_site_id(), self::LOCATION_OPTION, []));
+        }
+
+        return $last;
+    }
+
+    /**
+     * The folder that this site used before the given one. Its records stay there, and the owner must know where.
+     *
+     * @return array{left:string,left_at:int,same_address:array<string,string>}
+     */
+    private static function leftFolder(string $path): array
+    {
+        $last = self::networkLocation();
+        $used = $last['used'];
+        if ($used === '' || strpos($used, "\0") !== false || self::sameNormalizedPath($used, $path)) {
+            return ['left' => $last['left'], 'left_at' => $last['left_at'], 'same_address' => $last['same_address']];
+        }
+        if (!@is_dir($used)) {
+            // The account folder can have another name now. Then the folder at the new place knows the old path.
+            $moved = dirname($path) . '/' . basename($used);
+            $used = !self::sameNormalizedPath($moved, $path) && isset((new self($moved))->folderHistory((new self($moved))->storageMarker())[$used]) ? $moved : '';
+        }
+        $site = $last['site'];
+        // The options of a copy name the folder of the original. A site at another place with the same address can be a new release.
+        $other = $site !== [] && ($site['root'] ?? '') !== SiteIdentity::root() && ($site['database'] ?? '') !== SiteIdentity::database()
+            && @is_file(($site['root'] ?? '') . '/wp-includes/version.php');
+        if ($used === '' || ($other && ($site['address'] ?? '') !== SiteIdentity::address())) {
+            return ['left' => '', 'left_at' => 0, 'same_address' => []];
+        }
+
+        return ['left' => $used, 'left_at' => time(), 'same_address' => $other ? ['folder' => $used, 'address' => SiteIdentity::address()] : $last['same_address']];
     }
 
     private static function configuredStoragePath(): string
@@ -125,11 +184,11 @@ final class FileStorage
         foreach ($private as $path) {
             // Only a site with WordPress in its own folder could use two folders at once. There, logs alone do not count,
             // and approvals alone do not hide the backups that visitor and cron requests saved in uploads.
-            if (self::isRecognizedStorageRootAt($path) && (self::storageHoldsRecords($path, false) || (WordPressPaths::corePrefix() === '' && self::storagePathHasUserData($path)))) {
+            if (self::isRecognizedStorageRootAt($path) && (self::holdsRecords($path, false) || (WordPressPaths::corePrefix() === '' && self::storagePathHasUserData($path)))) {
                 return [$path, false];
             }
         }
-        if ($uploadsRecognized && self::storageHoldsRecords($uploads)) {
+        if ($uploadsRecognized && self::holdsRecords($uploads)) {
             return [$uploads, true];
         }
         foreach ($private as $path) {
@@ -147,7 +206,7 @@ final class FileStorage
     }
 
     /** Backups, restore points, quarantine, jobs, keys, approved plugin versions and everything else that SHIELD-X cannot build again. */
-    private static function storageHoldsRecords(string $path, bool $countApprovals = true): bool
+    public static function holdsRecords(string $path, bool $countApprovals = true): bool
     {
         $entries = is_dir($path) ? @scandir($path) : [];
         if ($entries === false) {
@@ -179,33 +238,239 @@ final class FileStorage
         $warnings = [];
         $configured = self::configuredStoragePath();
         if ($configured !== '' && self::acceptedConfiguredPath() === '') {
+            $reason = $this->unusedFolderWarning($configured);
+            $reason .= $reason !== '' ? $this->alsoHolds($configured, $this->uncopiedRecords($configured)) : '';
             $warnings[] = sprintf(
                 /* translators: 1: folder path from wp-config.php, 2: folder in use. */
-                __('SHIELD-X does not use the folder %1$s that SHIELDX_STORAGE_DIR in wp-config.php names. It uses %2$s instead. The folder must be a full path outside every website folder. It must not be a link, and its name must contain shield-x. Correct the path in wp-config.php.', 'xerotact-shield-x-security'),
+                __('SHIELD-X does not use the folder %1$s that SHIELDX_STORAGE_DIR in wp-config.php names. It uses %2$s instead.', 'xerotact-shield-x-security'),
                 $configured,
                 $this->baseDir
-            );
+            ) . ' ' . ($reason !== '' ? $reason : __('The folder must be a full path outside every website folder. It must not be a link, and its name must contain shield-x. Correct the path in wp-config.php.', 'xerotact-shield-x-security'));
         }
         if ($this->exposed || $this->isInsideWebRoot()) {
             $warnings[] = sprintf(
                 /* translators: 1: folder path, 2: line for wp-config.php. */
-                __('SHIELD-X stores backups, restore points, quarantine samples and logs in %1$s. Visitors may be able to open files there, because this folder is not confirmed to be private. To use a private folder: 1. Create a folder outside every website folder. PHP must be able to write to it, and its name must contain shield-x. 2. Add %2$s to wp-config.php, above the line that loads wp-settings.php, with the path of your folder. 3. Create a new backup and a new restore point, and approve your trusted plugin versions again. SHIELD-X does not move the older files, and they work only in their current folder. Restore or download what you still need before step 2, and keep the old folder until the new backups are complete.', 'xerotact-shield-x-security'),
+                __('SHIELD-X stores backups, restore points, quarantine samples and logs in %1$s. Visitors may be able to open files there, because this folder is not confirmed to be private. To use a private folder: 1. Create a folder outside every website folder. PHP must be able to write to it, and its name must contain shield-x. 2. Add %2$s to wp-config.php, above the line that loads wp-settings.php, with the path of your folder. 3. Create a new backup and a new restore point. SHIELD-X does not move the older files. This message then names the old folder and tells you which folders you can copy from it into the new one. Keep the old folder until you have copied what you still need.', 'xerotact-shield-x-security'),
                 $this->baseDir,
                 "define('SHIELDX_STORAGE_DIR', '/full/path/shield-x-storage');"
             );
         }
-        foreach (array_filter(array_merge([self::uploadsStoragePath()], self::privateLocations())) as $path) {
-            if (!self::sameNormalizedPath($path, $this->baseDir) && self::isRecognizedStorageRootAt($path) && self::storageHoldsRecords($path)) {
-                $warnings[] = sprintf(
-                    /* translators: 1: path of the unused folder, 2: path of the folder in use. */
-                    __('An earlier version of SHIELD-X or another setting also stored records in %1$s. SHIELD-X now uses only %2$s and does not use the records in the other folder, for example backups and approved plugin versions. Nothing was deleted. Keep the other folder while you may need its backups. After you have new backups, you can delete it.', 'xerotact-shield-x-security'),
-                    $path,
-                    $this->baseDir
-                );
+        if ($this->owner() === StorageOwner::UNSURE) {
+            $warnings[] = sprintf(
+                /* translators: 1: folder path, 2: line for wp-config.php. */
+                __('A copy of this site can use the same private folder %1$s, and SHIELD-X cannot tell which of the two sites had it first. Both sites keep using it, so both show the backups of the other one. Automatic cleanup does not delete the restore points of the other site. To separate the sites, add %2$s to the wp-config.php of the copy, above the line that loads wp-settings.php, with the path of a new folder.', 'xerotact-shield-x-security'),
+                $this->baseDir,
+                "define('SHIELDX_STORAGE_DIR', '/full/path/shield-x-storage-copy');"
+            );
+        }
+        $seen = [];
+        // Each folder gets one text only.
+        foreach (array_filter(array_merge([self::defaultOutsidePath()], array_keys($this->foldersBefore()), [self::uploadsStoragePath()], self::privateLocations())) as $path) {
+            $known = array_filter($seen, static function (string $other) use ($path): bool {
+                return self::sameNormalizedPath($path, $other);
+            });
+            if ($known === [] && !self::sameNormalizedPath($path, $this->baseDir) && !($configured !== '' && self::sameNormalizedPath($path, $configured))) {
+                $warnings[] = $this->otherFolderWarning($path);
+            }
+            $seen[] = $path;
+        }
+
+        return implode(' ', array_filter($warnings));
+    }
+
+    /** What the administrator must know about a folder that this site does not use. */
+    private function otherFolderWarning(string $path): string
+    {
+        $folder = new self($path);
+        $marker = @is_dir($path) ? $folder->storageMarker() : [];
+        $isDefault = self::sameNormalizedPath($path, self::defaultOutsidePath());
+        if ($marker === []) {
+            return $isDefault ? $this->unusedFolderWarning($path) : '';
+        }
+        $owner = $folder->owner();
+        $gone = self::privateCandidate(dirname($path)) && StorageOwner::siteIsGone($folder->normalizedBaseDir(), $marker);
+        $line = "define('SHIELDX_STORAGE_DIR', '" . $path . "');";
+        // PHP ignores a second line with the same name.
+        $replace = self::configuredStoragePath() !== '';
+        $useAgain = $gone || self::safeConfiguredStoragePath($path) !== '' ? ' ' . sprintf(
+            $replace
+                /* translators: %s: line for wp-config.php. */
+                ? __('To use the earlier folder again instead, replace the SHIELDX_STORAGE_DIR line in wp-config.php with %s.', 'xerotact-shield-x-security')
+                /* translators: %s: line for wp-config.php. */
+                : __('To use the earlier folder again instead, add %s to wp-config.php, above the line that loads wp-settings.php.', 'xerotact-shield-x-security'),
+            $line
+        ) : '';
+        /* translators: %s: folder path. */
+        $mayBeShared = ' ' . sprintf(__('Another WordPress site may use the folder %s too, so do not delete it.', 'xerotact-shield-x-security'), $path);
+        $usedBefore = isset($this->foldersBefore()[$path]);
+        $kinds = $this->uncopiedRecords($path);
+        $warning = $isDefault && !$gone && $owner === StorageOwner::OTHER ? $this->unusedFolderWarning($path) : '';
+        if ($warning !== '') {
+            unset($kinds['restore-points']);
+
+            return $warning . $this->alsoHolds($path, $kinds);
+        }
+        $kinds = implode(', ', $kinds);
+        if ($kinds !== '' && (self::lastLocation()['same_address']['folder'] ?? '') === $path) {
+            return sprintf(
+                /* translators: 1: folder of the other site, 2: folder in use, 3: list of folder names, for example "db-backups (database backups), quarantine (quarantined files)". */
+                __('Another WordPress site with the same address as this one used the folder %1$s before this site got its own folder, %2$s. If this site is a copy, you do not need to do anything. This message goes away when the copy has its own address. If this site replaces the other one, you can use its records here: copy these folders from there into the new folder, and keep the files that are already there: %3$s.', 'xerotact-shield-x-security'),
+                $path,
+                $this->baseDir,
+                $kinds
+            ) . ($gone ? $useAgain : $mayBeShared);
+        }
+        if ($kinds !== '') {
+            return sprintf(
+                /* translators: 1: earlier folder, 2: folder in use, 3: list of folder names, for example "db-backups (database backups), quarantine (quarantined files)". */
+                __('This site used the folder %1$s before and now uses %2$s. The earlier folder still holds records that are not in the new one: %3$s. Nothing was deleted. To use these records here, copy those folders into the new folder, and keep the files that are already there.', 'xerotact-shield-x-security'),
+                $path,
+                $this->baseDir,
+                $kinds
+            ) . ($gone || $owner === StorageOwner::OWN ? $useAgain : $mayBeShared);
+        }
+        if ($gone && $isDefault && !$usedBefore && self::holdsRecords($path)) {
+            return sprintf(
+                $replace
+                    /* translators: 1: folder of the deleted site, 2: folder in use, 3: line for wp-config.php. */
+                    ? __('The private folder %1$s holds records, for example backups, of a WordPress site that no longer exists. This site uses %2$s and does not use those records. If this site replaces the deleted one and you need them, replace the SHIELDX_STORAGE_DIR line in wp-config.php with %3$s. SHIELD-X then uses that folder instead. Nothing is deleted.', 'xerotact-shield-x-security')
+                    /* translators: 1: folder of the deleted site, 2: folder in use, 3: line for wp-config.php. */
+                    : __('The private folder %1$s holds records, for example backups, of a WordPress site that no longer exists. This site uses %2$s and does not use those records. If this site replaces the deleted one and you need them, add %3$s to wp-config.php, above the line that loads wp-settings.php. SHIELD-X then uses that folder instead. Nothing is deleted.', 'xerotact-shield-x-security'),
+                $path,
+                $this->baseDir,
+                $line
+            );
+        }
+        $isStorageOfThisSite = $isDefault || in_array($path, array_merge([self::uploadsStoragePath()], self::privateLocations()), true);
+        if (!$isStorageOfThisSite || $owner === StorageOwner::OTHER || !self::holdsRecords($path)) {
+            return '';
+        }
+
+        return sprintf(
+            $usedBefore
+                /* translators: 1: earlier folder, 2: folder in use. */
+                ? __('The restore points, database backups, quarantined files and approved plugin versions from %1$s are also in %2$s now, so this site no longer needs the earlier folder for them.', 'xerotact-shield-x-security')
+                /* translators: 1: path of the unused folder, 2: path of the folder in use. */
+                : __('An earlier version of SHIELD-X or another setting also stored records in %1$s. SHIELD-X now uses only %2$s and does not use the records in the other folder, for example backups and approved plugin versions. Nothing was deleted. Keep the other folder while you may need its backups.', 'xerotact-shield-x-security'),
+            $path,
+            $this->baseDir
+        ) . ($owner === StorageOwner::UNSURE ? $mayBeShared : ($owner === StorageOwner::OWN && !$usedBefore ? $useAgain : ''));
+    }
+
+    /** @return array<string,int> The folders that this site used before this one, and until when. */
+    private function foldersBefore(): array
+    {
+        $last = self::lastLocation();
+        $folders = $this->folderHistory($this->storageMarker());
+        if ($last['left'] !== '' && self::sameNormalizedPath($last['used'], $this->baseDir)) {
+            $folders[$last['left']] = max($last['left_at'], $folders[$last['left']] ?? 0);
+        }
+        if ($last['same_address'] !== [] && ($last['same_address']['address'] ?? '') !== SiteIdentity::address()) {
+            // It was a copy that did not have its own address yet, so it never used that folder.
+            unset($folders[$last['same_address']['folder'] ?? '']);
+        }
+        unset($folders[$this->baseDir]);
+
+        return $folders;
+    }
+
+    /** @param array<string,string> $kinds Records that are not in the folder in use. */
+    private function alsoHolds(string $path, array $kinds): string
+    {
+        return $kinds === [] ? '' : ' ' . sprintf(
+            /* translators: 1: earlier folder, 2: folder in use, 3: list of folder names, for example "db-backups (database backups), quarantine (quarantined files)". */
+            __('This site used the folder %1$s before, so its other records can be there too. To use them here, copy these folders from there into %2$s, and keep the files that are already there: %3$s.', 'xerotact-shield-x-security'),
+            $path,
+            $this->baseDir,
+            implode(', ', $kinds)
+        );
+    }
+
+    /**
+     * The kinds of records from before this site left a folder that are not in the folder in use. They work here after the owner copies them.
+     *
+     * @return array<string,string>
+     */
+    private function uncopiedRecords(string $path): array
+    {
+        $before = $this->foldersBefore();
+        if (!isset($before[$path])) {
+            return [];
+        }
+        $kinds = [
+            'restore-points' => __('restore points', 'xerotact-shield-x-security'),
+            'db-backups' => __('database backups', 'xerotact-shield-x-security'),
+            'quarantine' => __('quarantined files', 'xerotact-shield-x-security'),
+            'profiles' => __('approved plugin versions', 'xerotact-shield-x-security'),
+        ];
+        $found = [];
+        foreach ($kinds as $name => $label) {
+            if (self::holdsMoreThan($path . '/' . $name, $this->baseDir . '/' . $name, $before[$path])) {
+                $found[$name] = $name . ' (' . $label . ')';
             }
         }
 
-        return implode(' ', $warnings);
+        return $found;
+    }
+
+    /** Whether a folder holds records from before a moment that another folder does not have. */
+    private static function holdsMoreThan(string $folder, string $other, int $until): bool
+    {
+        $names = [];
+        foreach ([$folder, $other] as $path) {
+            $entries = @is_dir($path) ? @scandir($path) : [];
+            if ($entries === false && $path === $folder) {
+                return true;
+            }
+            $names[] = array_map([self::class, 'logicalFilename'], (array) $entries);
+        }
+        foreach (array_diff($names[0], $names[1]) as $name) {
+            // The names of backups contain their time. Later ones are from the other site.
+            $later = $until > 0 && preg_match('~^(?:restore|db)-(\d{8})-(\d{6})-~', $name, $made) === 1 && (int) strtotime($made[1] . 'T' . $made[2] . 'Z') > $until;
+            if (!$later && $name !== '' && $name[0] !== '.' && $name !== 'index.php' && $name !== 'web.config' && preg_match('~\.(?:lock|tmp)$~D', $name) !== 1) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Why SHIELD-X does not use a private folder that holds its own marker. Empty when it has no marker or needs no attention. */
+    private function unusedFolderWarning(string $path): string
+    {
+        $folder = new self($path);
+        if (self::sameNormalizedPath($path, $this->baseDir) || $folder->markerPath() === '') {
+            return '';
+        }
+        $marker = $folder->storageMarker();
+        if ($marker !== []) {
+            if ($folder->owner() !== StorageOwner::OTHER) {
+                return '';
+            }
+            if (self::sameNormalizedPath($path, self::configuredStoragePath())) {
+                /* translators: %s: folder path. */
+                return sprintf(__('The private folder %s belongs to another WordPress site on this account. This site is a copy and must not use it. Nothing in that folder was changed. Remove the SHIELDX_STORAGE_DIR line from the wp-config.php of this site, or enter the path of a new folder.', 'xerotact-shield-x-security'), $path);
+            }
+
+            return StorageOwner::holdsPointsOfThisSite($folder->normalizedBaseDir(), $marker) ? sprintf(
+                /* translators: 1: folder of the other site, 2: folder in use. */
+                __('This site now has a private folder of its own, %2$s. Older restore points of this site are still in %1$s, which belongs to another WordPress site on this account. Nothing was deleted. To use such a restore point here: 1. Copy its folder from restore-points in the other folder to restore-points in the new one. 2. Open manifest.json in the copied folder. If base_restore_id is not empty, repeat steps 1 and 2 for the restore point with that name. 3. If database_backup in the manifest.json of the restore point that you want has a backup_id, copy the .zip file with that name from db-backups in the other folder to db-backups in the new one.', 'xerotact-shield-x-security'),
+                $path,
+                $this->baseDir
+            ) : '';
+        }
+        if (!$this->exposed && !self::sameNormalizedPath($path, self::configuredStoragePath())) {
+            // The folder in use is private, and a folder with other keys normally belongs to an unrelated site.
+            return '';
+        }
+        $signed = Json::decodeArray((string) file_get_contents($folder->markerPath()));
+        if (is_array($signed) && $folder->markerIsSigned($signed)) {
+            /* translators: 1: folder path, 2: path of the original folder. */
+            return sprintf(__('SHIELD-X does not use the private folder %1$s, because it is a copy of %2$s and that folder still exists. If the site moved and no other site uses the old folder, rename that folder. SHIELD-X then uses the new one.', 'xerotact-shield-x-security'), $path, (string) $signed['base_dir']);
+        }
+
+        /* translators: %s: folder path. */
+        return sprintf(__('SHIELD-X does not use the private folder %s, because the signature in it does not match the security keys in wp-config.php. This happens after the keys were replaced, or when the folder belongs to another site. Nothing in it was changed. To use it again, put back the earlier keys.', 'xerotact-shield-x-security'), $path);
     }
 
     private static function selectStorage(string $path, bool $exposed): self
@@ -250,6 +515,26 @@ final class FileStorage
     public function baseDir(): string
     {
         return $this->baseDir;
+    }
+
+    /**
+     * Signatures in this folder contain its path. After a move, a signature can still contain an earlier path that the
+     * signed marker names. A path that was given up cannot have signed anything later.
+     *
+     * @param string $signedAt When the signed data was made, as the data itself says.
+     * @return array<int,string>
+     */
+    public function earlierFolders(string $signedAt): array
+    {
+        $signed = strtotime($signedAt);
+        $folders = [];
+        foreach ($this->folderHistory($this->storageMarker()) as $folder => $until) {
+            if ($folder !== $this->baseDir && ($until === 0 || ($signed !== false && $signed <= $until))) {
+                $folders[] = $folder;
+            }
+        }
+
+        return $folders;
     }
 
     /**
@@ -650,13 +935,35 @@ final class FileStorage
 
     public static function clearRuntimeCache(): void
     {
+        StorageOwner::forget();
         self::$ensured = [];
         self::$wordpressBaseDir = null;
     }
 
     public function isManagedStorageRoot(): bool
     {
-        return $this->storageMarker() !== [];
+        return $this->hasRecognizedStorageMarker();
+    }
+
+    /** True for the folder that a site gets for itself, because the default one belongs to another site. */
+    public function isOwnSeparateFolder(): bool
+    {
+        return preg_match('~^shield-x-storage-[a-f0-9]{16}$~D', basename($this->baseDir)) === 1 && $this->owner() === StorageOwner::OWN;
+    }
+
+    /** Whose folder this is, or an empty string when no valid marker is in it. */
+    private function owner(): string
+    {
+        $marker = $this->storageMarker();
+        // The options of this site hold the marker of a folder below uploads, so that one needs no other proof.
+        if ($marker === [] || isset($marker['in_options'])) {
+            return $marker === [] ? '' : StorageOwner::OWN;
+        }
+
+        $owner = StorageOwner::of($this->normalizedBaseDir(), $marker, $this->lastUsed());
+
+        // Nobody claims or leaves the folder while a restore still reads it.
+        return $owner === StorageOwner::OTHER && $this->recoveryStillUses() ? StorageOwner::UNSURE : $owner;
     }
 
     private function makeDirectory(string $path): void
@@ -718,9 +1025,11 @@ final class FileStorage
         if ($hmac !== '') {
             $marker['hmac'] = $hmac;
         }
+        $marker = $this->withFolders($marker, $this->foldersFrom($existing));
         if ($this->exposed || $this->isInsideWebRoot()) {
             $option = $this->markerOption();
-            if (!$this->markerIsValid((array) get_option($option, []))) {
+            $stored = (array) get_option($option, []);
+            if (!$this->markerIsValid($stored) || !$this->namesThisFolder($stored) || !$this->namesLeftFolder($stored)) {
                 update_option($option, $marker, false);
             }
             if ($this->markerIsValid((array) get_option($option, [])) && $this->markerPath() !== '') {
@@ -728,10 +1037,114 @@ final class FileStorage
             }
             return;
         }
-        $json = wp_json_encode($marker, JSON_PRETTY_PRINT);
-        if (is_string($json) && !is_link($markerPath)) {
-            file_put_contents($markerPath, $json . "\n");
+        // Older versions ignore the site and read the same signature.
+        $site = StorageOwner::identity();
+        $marker += $site;
+        $marker['site_hmac'] = $this->siteHmac($marker);
+        if ($existing !== []) {
+            // Only a web request may say that a folder now belongs to this site, or that it moved.
+            $owner = self::isWebRequest() ? $this->owner() : '';
+            if ($owner === StorageOwner::UNSURE && !isset($existing['in_options']) && !($this->namesThisFolder($existing) && $this->namesLeftFolder($existing))) {
+                // Only the path is noted. The marker still does not say whose folder this is.
+                $marker = $this->withFolders($existing, $this->foldersFrom($existing));
+            } elseif ($owner !== StorageOwner::OWN || (array_intersect_key($existing, $site) === $site && $existing['base_dir'] === $marker['base_dir']
+                && $this->namesThisFolder($existing) && $this->namesLeftFolder($existing) && $this->markerPath() !== '')) {
+                return;
+            }
         }
+        $json = wp_json_encode($marker, JSON_PRETTY_PRINT);
+        if (!is_string($json) || is_link($markerPath)) {
+            return;
+        }
+        // Another request can read the marker at the same time. A half-written one would look like a foreign folder.
+        $temporary = self::temporaryFile($this->baseDir, 'marker');
+        if ($temporary === null || file_put_contents($temporary, $json . "\n") !== strlen($json) + 1 || !FilesystemAdapter::nativeChmod($temporary, 0644, $this->baseDir)
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename -- Atomic replacement inside the private storage folder.
+            || !@rename($temporary, $markerPath)) {
+            $temporary !== null && @unlink($temporary);
+        }
+    }
+
+    /**
+     * Every path that this folder had, and until when. Zero means that the path was not given up.
+     *
+     * @param array<string,mixed> $marker
+     * @return array<string,int>
+     */
+    private function folderHistory(array $marker): array
+    {
+        if ($marker === []) {
+            return [];
+        }
+        $folders = $marker['folders'] ?? null;
+        $signed = is_array($folders) && is_string($marker['folders_hmac'] ?? null) && hash_equals($this->foldersHmac($marker), $marker['folders_hmac']);
+
+        // Version 2.7.16 and older recorded only the last path.
+        return ($signed ? array_map('intval', $folders) : []) + [(string) $marker['base_dir'] => 0];
+    }
+
+    /** @param array<string,mixed> $marker */
+    private function namesThisFolder(array $marker): bool
+    {
+        return ($this->folderHistory($marker)[$this->baseDir] ?? -1) === 0;
+    }
+
+    /** @return array{left:string,left_at:int} The folder that this site used before this one. Other folders than that of the site have none. */
+    private function left(): array
+    {
+        return self::$wordpressBaseDir === $this->baseDir ? self::leftFolder($this->baseDir) : ['left' => '', 'left_at' => 0];
+    }
+
+    /** @param array<string,mixed> $marker */
+    private function namesLeftFolder(array $marker): bool
+    {
+        $left = $this->left();
+
+        return $left['left'] === '' || ($this->folderHistory($marker)[$left['left']] ?? -1) >= $left['left_at'];
+    }
+
+    /**
+     * @param array<string,mixed> $existing The marker before this change, or an empty array for a new folder.
+     * @return array<string,int>
+     */
+    private function foldersFrom(array $existing): array
+    {
+        $folders = $this->folderHistory($existing);
+        $left = $this->left();
+        if ($left['left'] !== '') {
+            // The records in the folder that this site leaves keep their signatures when they are copied here.
+            $before = new self($left['left']);
+            $folders = [$left['left'] => $left['left_at']] + $folders + $before->folderHistory($before->storageMarker());
+        }
+        foreach ($folders as $folder => $until) {
+            // A link can give the same folder two paths at the same time.
+            if ($until === 0 && $folder !== $this->baseDir && WordPressPaths::canonicalPath($folder) !== $this->normalizedBaseDir()) {
+                $folders[$folder] = time();
+            }
+        }
+
+        return [$this->baseDir => 0] + $folders;
+    }
+
+    /**
+     * @param array<string,mixed> $marker
+     * @param array<string,int> $folders
+     * @return array<string,mixed>
+     */
+    private function withFolders(array $marker, array $folders): array
+    {
+        $marker['folders'] = $folders;
+        $marker['folders_hmac'] = $this->foldersHmac($marker);
+
+        return $marker;
+    }
+
+    /** @param array<string,mixed> $marker */
+    private function foldersHmac(array $marker): string
+    {
+        // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_serialize -- Exact bytes for a signature. Nothing is unserialized.
+        return hash_hmac('sha256', implode("\n", ['shieldx-storage-folders', (string) ($marker['hmac'] ?? ''), serialize($marker['folders'])]),
+            function_exists('wp_salt') ? (string) wp_salt('secure_auth') : '');
     }
 
     private function ensureKey(): string
@@ -742,14 +1155,95 @@ final class FileStorage
     /** @return array{0:string,1:string} The folder above the site, and the folder beside WordPress when it has its own folder. */
     private static function privateLocations(): array
     {
+        return [
+            self::outsideOfThisSite(self::defaultOutsidePath()),
+            WordPressPaths::corePrefix() !== '' ? WordPressPaths::root() . DIRECTORY_SEPARATOR . 'shield-x-storage' : '',
+        ];
+    }
+
+    /** Sites beside each other all start with this folder. */
+    private static function defaultOutsidePath(): string
+    {
         $root = WordPressPaths::root();
         $real = $root !== '' ? realpath($root) : false;
         $parent = dirname(rtrim(is_string($real) ? $real : $root, '/\\'));
 
-        return [
-            in_array($parent, ['', '.', $real], true) ? '' : $parent . DIRECTORY_SEPARATOR . 'shield-x-storage',
-            WordPressPaths::corePrefix() !== '' ? $root . DIRECTORY_SEPARATOR . 'shield-x-storage' : '',
-        ];
+        return in_array($parent, ['', '.', $real], true) ? '' : $parent . DIRECTORY_SEPARATOR . 'shield-x-storage';
+    }
+
+    /**
+     * The site that had the default folder first keeps it. A copy of that site gets a folder of its own, because both
+     * have the same security keys, and one would delete or restore the backups of the other.
+     */
+    private static function outsideOfThisSite(string $shared): string
+    {
+        if ($shared === '') {
+            return '';
+        }
+        $separate = $shared . '-' . substr(hash('sha256', implode("\0", [(string) StorageOwner::identity()['site_root'], (string) StorageOwner::identity()['database']])), 0, 16);
+        $last = self::networkLocation()['used'];
+        $lastIsSeparate = strpos($last, $shared . '-') === 0 && dirname($last) === dirname($shared);
+        $find = static function (array $paths, bool $byDatabase): string {
+            foreach ($paths as $path) {
+                if ((new self($path))->namesThisSite($byDatabase)) {
+                    return $path;
+                }
+            }
+
+            return '';
+        };
+        // A marker with the database of this site is the best proof, in whatever folder it is. Then comes a marker with the
+        // folder of this site, also after the site moved or got another database. Of two such folders the one in use stays.
+        $usual = $lastIsSeparate ? [$last, $shared, $separate] : [$shared, $separate];
+        $path = $find($usual, true);
+        $others = $path === '' ? (glob(addcslashes($shared, '*?[]') . '-????????????????', GLOB_ONLYDIR) ?: []) : [];
+        $path = $path ?: ($find($others, true) ?: $find(array_merge($usual, $others), false));
+        if ($path !== '') {
+            return $path;
+        }
+        // The options come last, because they can be from a copy whose database replaced that of this site.
+        $owner = (new self($shared))->owner();
+        if (in_array($owner, [StorageOwner::OWN, StorageOwner::UNSURE], true) && self::holdsRecords($shared)) {
+            return $shared;
+        }
+        if ($lastIsSeparate && (new self($last))->isOwnSeparateFolder()) {
+            return $last;
+        }
+        if ($owner === StorageOwner::OWN || $owner === StorageOwner::UNSURE) {
+            return $shared;
+        }
+        foreach ($others as $path) {
+            if ((new self($path))->isOwnSeparateFolder()) {
+                return $path;
+            }
+        }
+
+        return $owner === StorageOwner::OTHER ? $separate : $shared;
+    }
+
+    /** The folder that the settings of this site name. One in wp-config.php is the choice of the site owner. */
+    private function lastUsed(): string
+    {
+        $configured = self::configuredStoragePath();
+
+        return $configured !== '' && self::sameNormalizedPath($configured, $this->baseDir) ? $this->normalizedBaseDir() : self::networkLocation()['used'];
+    }
+
+    private function namesThisSite(bool $byDatabase): bool
+    {
+        $marker = $this->storageMarker();
+
+        return $marker !== [] && !isset($marker['in_options'])
+            && ($byDatabase ? StorageOwner::namesDatabase($marker) : StorageOwner::namesFolder($this->normalizedBaseDir(), $marker, $this->lastUsed()));
+    }
+
+    /** An unfinished restore of this site can still read the folder that both sites used. */
+    private function recoveryStillUses(): bool
+    {
+        $settings = get_option('shieldx_recovery_settings', []);
+        $vault = is_array($settings) && is_string($settings['vault_dir'] ?? null) && strpos($settings['vault_dir'], "\0") === false ? $settings['vault_dir'] : '';
+
+        return $vault !== '' && self::sameNormalizedPath(self::lastLocation()['used'], $this->baseDir) && @file_exists($vault . '/jobs/.active');
     }
 
     private static function usablePrivatePath(string $path, string $siteRoot = ''): string
@@ -797,7 +1291,7 @@ final class FileStorage
 
     private function hasRecognizedStorageMarker(): bool
     {
-        return $this->storageMarker() !== [];
+        return !in_array($this->owner(), ['', StorageOwner::OTHER], true);
     }
 
     private function markerOption(): string
@@ -805,21 +1299,27 @@ final class FileStorage
         return self::FALLBACK_MARKER_PREFIX . hash('sha256', $this->normalizedBaseDir());
     }
 
+    /** @return array<string,mixed> The signed marker of this folder, also after the folder moved. The site in it is optional. */
     private function storageMarker(): array
     {
         $stored = function_exists('get_option') ? get_option($this->markerOption(), []) : [];
         if (is_array($stored) && $this->markerIsValid($stored)) {
-            return $stored;
+            return ['in_options' => true] + $stored;
         }
         $marker = $this->markerPath();
-        if ($marker === '') {
+        if ($marker !== '') {
+            $decoded = Json::decodeArray(file_get_contents($marker));
+
+            return is_array($decoded) && $this->markerIsSigned($decoded) && $this->markerIsHere($decoded) ? $this->withVerifiedSite($decoded) : [];
+        }
+        // After a move, the options still name the old uploads folder and hold its marker.
+        $last = self::lastLocation()['used'];
+        if ($last === '' || basename($last) !== basename($this->baseDir) || strpos(basename($last), '.shield-x') !== 0 || !is_dir($this->baseDir)) {
             return [];
         }
+        $stored = get_option((new self($last))->markerOption(), []);
 
-        $raw = file_get_contents($marker);
-        $decoded = Json::decodeArray($raw);
-
-        return is_array($decoded) && $this->markerIsValid($decoded) ? $decoded : [];
+        return is_array($stored) && $this->markerIsSigned($stored) && $this->markerIsHere($stored) ? ['in_options' => true] + $stored : [];
     }
 
     /**
@@ -827,10 +1327,25 @@ final class FileStorage
      */
     private function markerIsValid(array $marker): bool
     {
+        return $this->markerIsSigned($marker) && $marker['base_dir'] === $this->normalizedBaseDir();
+    }
+
+    /** False for a copy of a storage folder that still exists. The folder at the recorded path is the original. */
+    private function markerIsHere(array $marker): bool
+    {
+        $recorded = (string) $marker['base_dir'];
+
+        return $recorded === $this->normalizedBaseDir() || ($recorded !== '' && strpos($recorded, "\0") === false
+            && (!@file_exists($recorded) || WordPressPaths::canonicalPath($recorded) === $this->normalizedBaseDir()));
+    }
+
+    /** @param array<string,mixed> $marker */
+    private function markerIsSigned(array $marker): bool
+    {
         if (
-            (string) ($marker['product'] ?? '') !== 'SHIELD-X'
-            || (string) ($marker['purpose'] ?? '') !== 'private-plugin-storage'
-            || (string) ($marker['base_dir'] ?? '') !== $this->normalizedBaseDir()
+            ($marker['product'] ?? '') !== 'SHIELD-X'
+            || ($marker['purpose'] ?? '') !== 'private-plugin-storage'
+            || !is_string($marker['base_dir'] ?? null)
         ) {
             return false;
         }
@@ -842,6 +1357,24 @@ final class FileStorage
         $expected = $this->markerHmac($marker);
 
         return $expected !== '' && hash_equals($expected, (string) $marker['hmac']);
+    }
+
+    /** An older version rewrites the marker without the site. A site with another signature does not count. */
+    private function withVerifiedSite(array $marker): array
+    {
+        if (is_string($marker['site_root'] ?? null) && $marker['site_root'] !== '' && is_int($marker['site_folder'] ?? null) && is_string($marker['database'] ?? null)
+            && is_string($marker['site_hmac'] ?? null) && hash_equals($this->siteHmac($marker), $marker['site_hmac'])) {
+            return $marker;
+        }
+
+        return array_diff_key($marker, StorageOwner::identity() + ['site_hmac' => '', 'in_options' => '']);
+    }
+
+    /** @param array<string,mixed> $marker */
+    private function siteHmac(array $marker): string
+    {
+        return hash_hmac('sha256', implode("\n", ['shieldx-storage-site', (string) ($marker['hmac'] ?? ''), (string) $marker['site_root'],
+            (string) $marker['site_folder'], (string) $marker['database']]), function_exists('wp_salt') ? (string) wp_salt('secure_auth') : '');
     }
 
     /**
@@ -938,6 +1471,11 @@ final class FileStorage
         // unsafe here because plugin updates replace plugin files.
         $pluginsDirectory = WordPressPaths::pluginParentDir();
         if ($pluginsDirectory !== '' && self::pathStartsWith($path, $pluginsDirectory)) {
+            return '';
+        }
+
+        // A copied wp-config.php names the folder of the original.
+        if ((new self($path))->owner() === StorageOwner::OTHER) {
             return '';
         }
 

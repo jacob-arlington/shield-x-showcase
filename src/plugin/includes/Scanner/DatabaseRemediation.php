@@ -535,10 +535,12 @@ final class DatabaseRemediation
         $addresses = is_string($backup['site_url'] ?? null) ? [$backup['site_url']]
             : [$current, (string) preg_replace('~^https~i', 'http', $current), (string) preg_replace('~^http:~i', 'https:', $current)];
         foreach (array_unique($addresses) as $address) {
-            $bytes = CryptoBox::reveal((string) ($backup['scope'] ?? ''), $this->repairBackupSignatureKey(),
-                $content ? $this->contentBackupContext($id, $address) : $this->autoloadBackupContext($id, $address));
-            if ($bytes !== '') {
-                return $bytes;
+            foreach (array_merge([$this->storage->baseDir()], $this->storage->earlierFolders((string) ($backup['created_at'] ?? ''))) as $folder) {
+                $bytes = CryptoBox::reveal((string) ($backup['scope'] ?? ''), $this->repairBackupSignatureKey($folder),
+                    $content ? $this->contentBackupContext($id, $address) : $this->autoloadBackupContext($id, $address));
+                if ($bytes !== '') {
+                    return $bytes;
+                }
             }
         }
 
@@ -2085,19 +2087,28 @@ final class DatabaseRemediation
             return false;
         }
 
-        return hash_equals($this->signRepairBackupPayload($payload), $value);
+        if (hash_equals($this->signRepairBackupPayload($payload), $value)) {
+            return true;
+        }
+        foreach ($this->storage->earlierFolders((string) ($payload['created_at'] ?? '')) as $folder) {
+            if (hash_equals($this->signRepairBackupPayload($payload, $folder), $value)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * @param array<string,mixed> $payload
      */
-    private function signRepairBackupPayload(array $payload): string
+    private function signRepairBackupPayload(array $payload, ?string $folder = null): string
     {
         unset($payload['signature']);
         $this->sortRepairBackupPayload($payload);
         $json = wp_json_encode($payload, JSON_UNESCAPED_SLASHES);
 
-        return is_string($json) ? hash_hmac('sha256', $json, $this->repairBackupSignatureKey()) : '';
+        return is_string($json) ? hash_hmac('sha256', $json, $this->repairBackupSignatureKey($folder)) : '';
     }
 
     /**
@@ -2114,11 +2125,11 @@ final class DatabaseRemediation
         unset($value);
     }
 
-    private function repairBackupSignatureKey(): string
+    private function repairBackupSignatureKey(?string $folder = null): string
     {
         $salt = function_exists('wp_salt') ? (string) wp_salt('auth') : '';
 
-        return hash('sha256', $salt . '|shieldx-db-repair-backup|' . $this->storage->baseDir(), true);
+        return hash('sha256', $salt . '|shieldx-db-repair-backup|' . ($folder ?? $this->storage->baseDir()), true);
     }
 
     /**

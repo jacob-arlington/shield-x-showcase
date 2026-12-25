@@ -1524,6 +1524,656 @@ namespace ShieldX\Tests {
             }
         }
 
+        /** @var FakeDrive */
+        private $drive;
+
+        private function driveManager(FileStorage $storage, string $mode = BackupStorageSettings::MODE_BOTH): BackupStorageManager
+        {
+            require_once dirname(__DIR__) . '/fixtures/FakeDrive.php';
+            $this->drive = $this->drive ?? new FakeDrive();
+            $google = new GoogleDriveSettings(['status' => GoogleDriveSettings::STATUS_CONNECTED, 'refresh_token' => 'refresh-token', 'root_folder_id' => 'root-folder']);
+
+            return new BackupStorageManager($storage, new BackupStorageSettings(['mode' => $mode]), $google, new GoogleDriveClient($google, $this->drive));
+        }
+
+        /**
+         * Writes a signed v2 restore point that is sent file by file, with its own database backup.
+         *
+         * @return array<string,mixed>
+         */
+        private function partsPoint(FileStorage $storage, string $restoreId, int $count = 6, string $parent = '', bool $database = true, array $extra = []): array
+        {
+            $storage->ensure();
+            $directory = $storage->baseDir() . '/restore-points/' . $restoreId;
+            mkdir($directory . '/files', 0755, true);
+            $files = [];
+            for ($i = 0; $i < $count; ++$i) {
+                $body = $restoreId . ' file ' . $i;
+                file_put_contents($directory . '/files/f' . $i . '.txt', $body);
+                $files[] = ['backup_path' => 'f' . $i . '.txt', 'existed' => true, 'hash' => hash('sha256', $body), 'relative_path' => 'f' . $i . '.txt', 'size' => strlen($body)];
+            }
+            $databaseId = $database ? 'db-20260628-010203-' . md5($restoreId) : '';
+            $manifest = ['format' => 'shieldx-restore-point-v2', 'format_version' => 2, 'restore_id' => $restoreId, 'created_at' => '2026-06-28T01:02:03+00:00',
+                'reason' => 'unit_test', 'files_count' => $count, 'files' => $files, 'hashes_count' => $count, 'indexed_files_count' => $count, 'bytes_exported' => 1,
+                'snapshot_scope' => 'full_site', 'snapshot_mode' => $parent === '' ? 'full' : 'incremental', 'base_restore_id' => $parent,
+                'include_database' => $database, 'database_backup' => $database ? ['backup_id' => $databaseId, 'ok' => true] : []];
+            $manifest = $extra + $manifest;
+            ksort($manifest);
+            $manifest['manifest_hmac'] = hash_hmac('sha256', wp_json_encode($manifest, JSON_UNESCAPED_SLASHES), wp_salt('secure_auth'));
+            file_put_contents($directory . '/manifest.json', json_encode($manifest, JSON_UNESCAPED_SLASHES) . "\n");
+            file_put_contents($directory . '/remote-upload.json', '{}');
+            if ($database) {
+                $page = json_encode([['ID' => 1, 'post_title' => $restoreId]], JSON_UNESCAPED_SLASHES) . "\n";
+                $dump = ['backup_id' => $databaseId, 'format' => 'shieldx-db-json-v2', 'format_version' => 2, 'row_export_mode' => 'complete',
+                    'tables' => [['name' => 'wp_posts', 'create_sql' => 'CREATE TABLE wp_posts (ID bigint, post_title text)', 'rows_exported' => 1,
+                        'pages' => [['path' => 'parts/table-000000-page-000000000001.json', 'rows' => 1, 'bytes' => strlen($page), 'sha256' => hash('sha256', $page)]]]],
+                    'table_count' => 1, 'rows_exported' => 1, 'truncated_tables' => 0];
+                $dump['signature'] = ['alg' => 'hmac-sha256-stream-v1', 'value' => hash_hmac('sha256', wp_json_encode($dump, JSON_UNESCAPED_SLASHES),
+                    hash('sha256', wp_salt('auth') . '|shieldx-db-backup|' . $storage->baseDir(), true))];
+                $path = $storage->baseDir() . '/db-backups/' . $databaseId . '.zip';
+                $zip = new \ZipArchive();
+                $zip->open($path, \ZipArchive::CREATE | \ZipArchive::OVERWRITE);
+                $zip->addFromString($databaseId . '.json', json_encode($dump, JSON_UNESCAPED_SLASHES));
+                $zip->addFromString('parts/table-000000-page-000000000001.json', $page);
+                $zip->close();
+                file_put_contents(dirname($path) . '/.remote-upload-' . $databaseId . '.json', '{}');
+            }
+
+            return ['ok' => true, 'restore_id' => $restoreId, 'path' => $directory, 'files' => $count, 'bytes_exported' => 1, 'database_backup_id' => $databaseId, 'truncated' => false];
+        }
+
+        private function pointId(string $letter): string
+        {
+            return 'restore-20260628-010203-' . str_repeat($letter, 32);
+        }
+
+        /** @return array<string,mixed> */
+        private function driveCatalog(FileStorage $storage): array
+        {
+            return (array) json_decode((string) file_get_contents($storage->baseDir() . '/remote-storage/google-drive-catalog.json'), true);
+        }
+
+        public static function uploadStops(): array
+        {
+            return ['database folder' => ['folder'], 'database file' => ['database'], 'final check' => ['check'], 'timeout in the final check' => ['timeout'], 'token expired' => ['token']];
+        }
+
+        /**
+         * Issue 1389: a stop after the last site file must not send that file again or delete it.
+         *
+         * @dataProvider uploadStops
+         */
+        public function testStoppedPartUploadContinuesWithoutSendingFinishedFilesAgain(string $stop): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'));
+            $manager = $this->driveManager($storage);
+            $checks = 0;
+            $this->drive->fail = function (string $method, string $path, array $query, array $args) use ($stop, &$checks) {
+                $sent = count($this->drive->uploaded);
+                if ($stop === 'folder' && $method === 'POST' && $path === '/drive/v3/files' && strpos((string) $args['body'], '"database"') !== false) {
+                    return FakeDrive::outage();
+                }
+                if ($stop === 'database' && $method === 'POST' && $path !== '/drive/v3/files' && $sent === 8) {
+                    return FakeDrive::outage();
+                }
+                if ($stop === 'token' && $sent === 8 && $path !== '/token') {
+                    return FakeDrive::expiredToken();
+                }
+                if (in_array($stop, ['check', 'timeout'], true) && $method === 'GET' && strpos($path, '/drive/v3/files/file-') === 0 && $sent === 9 && ++$checks > 3) {
+                    if ($stop === 'timeout') {
+                        throw new \RuntimeException('Operation timed out');
+                    }
+                    return FakeDrive::outage();
+                }
+                return null;
+            };
+            $first = $manager->handleRestorePointCreated($point);
+            self::assertSame('paused', $first['remote_status'], (string) ($first['storage_message'] ?? ''));
+            self::assertGreaterThanOrEqual(7, count($this->drive->uploaded));
+            self::assertSame([], $this->drive->deleted);
+
+            $this->drive->fail = null;
+            $second = $this->driveManager($storage)->handleRestorePointCreated($point);
+
+            self::assertSame('uploaded', $second['remote_status'], (string) ($second['storage_message'] ?? ''));
+            self::assertSame(9, count($this->drive->uploaded), implode(' ', $this->drive->uploaded));
+            self::assertSame(9, count($this->drive->names()));
+            self::assertSame([], $this->drive->deleted);
+            // The upload record is only removed when the catalog has the backup.
+            self::assertFileDoesNotExist($point['path'] . '/remote-upload.json');
+            self::assertDirectoryDoesNotExist($point['path'] . '/remote-upload-parts');
+            self::assertArrayHasKey($point['restore_id'], $this->driveCatalog($storage)['restore_points']);
+        }
+
+        /** Issue 1389: a file that reached Drive just before the stop, without a record, is adopted and not sent twice. */
+        public function testUploadAdoptsACopyThatAStoppedRequestDidNotRecord(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 4, '', false);
+            $manager = $this->driveManager($storage);
+            $real = null;
+            $this->drive->fail = function (string $method, string $path) use (&$real) {
+                if (!$real && $method === 'PUT' && count($this->drive->uploaded) === 2) {
+                    $real = true;
+                    $session = (function () {
+                        return end($this->sessions);
+                    })->call($this->drive);
+                    $source = $this->baseDir . '/restore-points/' . $this->pointId('a') . '/files/' . $session['name'];
+                    $this->drive->put($session['name'], $session['parent'], (string) file_get_contents(is_file($source) ? $source : dirname($source, 2) . '/' . $session['name']));
+                }
+                if ($real) {
+                    throw new \RuntimeException('Operation timed out');
+                }
+                return null;
+            };
+            self::assertSame('paused', $manager->handleRestorePointCreated($point)['remote_status']);
+            $this->drive->fail = null;
+            self::assertSame('uploaded', $this->driveManager($storage)->handleRestorePointCreated($point)['remote_status']);
+            self::assertSame(5, count($this->drive->uploaded), implode(' ', $this->drive->uploaded));
+            self::assertSame(array_values(array_unique($this->drive->names())), $this->drive->names());
+        }
+
+        /** Issue 1389: the browser sends a large backup in short requests. */
+        public function testUploadStepsContinueUntilTheBackupIsComplete(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'));
+            $steps = 0;
+            do {
+                $result = $this->driveManager($storage)->limitStep(0.000001)->handleRestorePointCreated($point);
+                $last = $result['upload_done'] ?? 9;
+            } while (!empty($result['upload_continues']) && ++$steps < 60);
+
+            self::assertGreaterThan(5, $steps);
+            self::assertSame('uploaded', $result['remote_status'], (string) ($result['storage_message'] ?? ''));
+            self::assertSame(9, count($this->drive->uploaded));
+            self::assertSame([], $this->drive->deleted);
+        }
+
+        /** Issue 1389: files of an upload that never finished do not stay in Drive when the local point is deleted. */
+        public function testDeletingAPointWithAnUnfinishedUploadCleansDrive(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'));
+            update_option('shieldx_drive_cleanup_pending', []); // Other tests use the same option.
+            $foreign = $this->driveManager($storage) ? $this->drive->put('photo.jpg', 'root-folder', 'mine') : '';
+            $this->drive->fail = function (string $method, string $path) {
+                return count($this->drive->uploaded) >= 5 && strpos($path, '/token') === false ? FakeDrive::outage() : null;
+            };
+            $manager = $this->driveManager($storage);
+            self::assertSame('paused', $manager->handleRestorePointCreated($point)['remote_status']);
+            $this->drive->fail = null;
+            $manager->releaseUnfinishedUpload($point['restore_id'], $point['path'], $point['database_backup_id']);
+            $manager->cleanDrive();
+            self::assertCount(4, $this->drive->deleted);
+            self::assertSame(['photo.jpg'], $this->drive->names());
+            self::assertArrayHasKey($foreign, $this->drive->files);
+        }
+
+        /** A large site has many small files. Drive needs seconds for each file, so they are sent in packs. */
+        public function testManySmallFilesAreSentInPacksAndRestoredFromDrive(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 4500);
+            $result = $this->driveManager($storage)->handleRestorePointCreated($point);
+            self::assertSame('uploaded', $result['remote_status'], (string) ($result['storage_message'] ?? ''));
+            $packs = preg_grep('/^\d{5}-[a-f0-9]{64}\.zip$/', $this->drive->names());
+            self::assertCount(3, $packs);
+            // Three packs, the manifest and two parts of the database.
+            self::assertCount(6, $this->drive->uploaded, implode(' ', $this->drive->uploaded));
+            $entry = $this->driveCatalog($storage)['restore_points'][$point['restore_id']];
+            self::assertSame('packs-v1', $entry['archive_format']);
+            self::assertSame(4, $entry['files_count']);
+            self::assertSame([], glob($storage->baseDir() . '/tmp/google-restore-archives/*'));
+
+            $this->removeLocal($storage, $point);
+            self::assertSame(4500, $this->driveManager($storage)->mergeRestorePoints([])[0]['files_count']);
+            $steps = 0;
+            while (!empty(($step = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001))['continues']) && ++$steps < 60) {
+                self::assertDirectoryDoesNotExist($point['path']);
+            }
+            self::assertTrue($step['ok'], (string) ($step['message'] ?? ''));
+            self::assertGreaterThan(3, $steps);
+            self::assertCount(6, $this->drive->downloaded, implode(' ', $this->drive->downloaded));
+            self::assertCount(4500, glob($point['path'] . '/files/*'));
+            self::assertSame($point['restore_id'] . ' file 4321', file_get_contents($point['path'] . '/files/f4321.txt'));
+            self::assertSame([], glob($storage->baseDir() . '/restore-points/.restore-download-*'));
+        }
+
+        /** Every step sends at least one pack, and a stopped request never sends a finished pack again. */
+        public function testPackedUploadContinuesAfterEveryStopAndAdoptsAnUnrecordedPack(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 4500);
+            $steps = 0;
+            do {
+                $result = $this->driveManager($storage)->limitStep(0.000001)->handleRestorePointCreated($point);
+                if ($steps === 1) {
+                    // The record of the last pack is lost. The copy in Drive must be found again.
+                    unlink($point['path'] . '/remote-upload.json');
+                }
+                if (!empty($result['upload_continues'])) {
+                    self::assertGreaterThanOrEqual($result['upload_done'], $result['upload_total']);
+                }
+            } while (!empty($result['upload_continues']) && ++$steps < 40);
+            self::assertSame('uploaded', $result['remote_status'], (string) ($result['storage_message'] ?? ''));
+            self::assertGreaterThan(3, $steps);
+            self::assertCount(6, $this->drive->uploaded, implode(' ', $this->drive->uploaded));
+            self::assertSame([], $this->drive->deleted);
+        }
+
+        /** An unfinished upload of single files starts again with packs and leaves nothing in Drive. */
+        public function testUnfinishedFileByFileUploadContinuesWithPacks(): void
+        {
+            $this->restartOldUpload('own');
+        }
+
+        /** A copied site has the same upload record. The files in Drive can belong to the original, so they stay. */
+        public function testCopiedSiteNeverDeletesTheOldUploadOfTheOriginal(): void
+        {
+            $this->restartOldUpload('other');
+        }
+
+        /** Version 2.7.16 did not save which site made a point, so its single files stay too. */
+        public function testUnfinishedUploadOfAnOlderVersionLeavesItsFilesInDrive(): void
+        {
+            $this->restartOldUpload('unknown');
+        }
+
+        private function restartOldUpload(string $madeBy): void
+        {
+            $madeHere = $madeBy === 'own';
+            $storage = new FileStorage($this->baseDir);
+            $storage->ensure();
+            @mkdir($storage->baseDir() . '/remote-storage', 0755, true);
+            defined('DB_HOST') || define('DB_HOST', 'localhost');
+            defined('DB_NAME') || define('DB_NAME', 'shop');
+            update_option('siteurl', 'https://shop.example.test');
+            $own = BackupStorageManager::siteProof($storage);
+            self::assertNotSame('', $own);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 300, '', true, $madeBy === 'unknown' ? [] : ['site_proof' => $madeHere ? $own : str_repeat('a', 64) . '-1']);
+            $manager = $this->driveManager($storage);
+            $old = [];
+            $checkpoint = ['files_parts' => [], 'files_count' => 0];
+            $append = new \ReflectionMethod($manager, 'appendRestorePointUploadRecord');
+            if (PHP_VERSION_ID < 80100) {
+                $append->setAccessible(true);
+            }
+            for ($i = 0; $i < 40; ++$i) {
+                $body = $point['restore_id'] . ' file ' . $i;
+                $old[] = $id = $this->drive->put('f' . $i . '.txt', 'root-folder', $body);
+                self::assertTrue($append->invokeArgs($manager, [$point['path'], $point['path'] . '/remote-upload.json', $point['restore_id'],
+                    ['relative_path' => 'files/f' . $i . '.txt', 'google_file_id' => $id, 'size' => strlen($body), 'sha256' => hash('sha256', $body), 'md5_checksum' => md5($body)], &$checkpoint]));
+            }
+            $result = $manager->handleRestorePointCreated($point);
+            self::assertSame('uploaded', $result['remote_status'], (string) ($result['storage_message'] ?? ''));
+            self::assertSame('packs-v1', $this->driveCatalog($storage)['restore_points'][$point['restore_id']]['archive_format']);
+            $manager->cleanDrive();
+            sort($old);
+            sort($this->drive->deleted);
+            self::assertSame($madeHere ? $old : [], $this->drive->deleted);
+            self::assertCount($madeHere ? 4 : 44, $this->drive->names(), implode(' ', $this->drive->names()));
+        }
+
+        /** Few files are left of an old upload: finish it as it is. A point that Drive already has stays file by file too. */
+        public function testNearlyFinishedAndCatalogedFileUploadsAreNotRestarted(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 90);
+            self::assertSame('uploaded', $this->driveManager($storage)->handleRestorePointCreated($point)['remote_status']);
+            self::assertSame('parts-v2', $this->driveCatalog($storage)['restore_points'][$point['restore_id']]['archive_format']);
+            self::assertCount(93, $this->drive->uploaded);
+            for ($i = 0; $i < 60; ++$i) {
+                // More local files than the limit now, but the catalog uses the single copies.
+                file_put_contents($point['path'] . '/files/more' . $i . '.txt', 'x' . $i);
+            }
+            $lost = array_search('f7.txt', array_column($this->drive->files, 'name'), true);
+            unset($this->drive->files[array_keys($this->drive->files)[$lost]]);
+            file_put_contents($point['path'] . '/remote-upload.json', '{}');
+            self::assertSame('uploaded', $this->driveManager($storage)->handleRestorePointCreated($point)['remote_status']);
+            self::assertSame('parts-v2', $this->driveCatalog($storage)['restore_points'][$point['restore_id']]['archive_format']);
+            self::assertSame(1, count(array_keys($this->drive->names(), 'f7.txt', true)));
+            self::assertSame(1, count(array_keys($this->drive->names(), 'f8.txt', true)));
+        }
+
+        /** A damaged pack, a changed unpacked file and a planted file must never reach a restore. */
+        public function testDamagedPackAndChangedUnpackedFilesAreNeverRestored(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint(300);
+            $tree = $storage->baseDir() . '/restore-points/.restore-download-' . $point['restore_id'];
+            for ($i = 0; $i < 60 && !is_file($tree . '/files/f1.txt'); ++$i) {
+                $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001);
+            }
+            self::assertFileExists($tree . '/files/f1.txt');
+            file_put_contents($tree . '/files/f1.txt', str_repeat('X', (int) filesize($tree . '/files/f1.txt')));
+            $refused = 0;
+            for ($i = 0; $i < 60 && empty(($step = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001))['ok']); ++$i) {
+                self::assertDirectoryDoesNotExist($point['path']);
+                $refused += empty($step['continues']) ? 1 : 0;
+            }
+            self::assertTrue($step['ok'], (string) ($step['message'] ?? ''));
+            self::assertSame(1, $refused);
+            self::assertSame($point['restore_id'] . ' file 1', file_get_contents($point['path'] . '/files/f1.txt'));
+
+            $this->removeLocal($storage, $point);
+            foreach ($this->drive->files as $id => $file) {
+                if (substr($file['name'], -4) === '.zip' && strpos($file['name'], 'db-') !== 0) {
+                    $this->drive->files[$id]['body'][100] = '~';
+                }
+            }
+            self::assertFalse($this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google')['ok']);
+            self::assertDirectoryDoesNotExist($point['path']);
+        }
+
+        /** A folder that another job left behind is never mixed with files from packs. */
+        public function testPackedDownloadStartsWithAnEmptyFolder(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint(300);
+            $tree = $storage->baseDir() . '/restore-points/.restore-download-' . $point['restore_id'];
+            mkdir($tree . '/files', 0755, true);
+            file_put_contents($tree . '/files/planted.php', 'planted');
+            self::assertTrue($this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google')['ok']);
+            self::assertFileDoesNotExist($point['path'] . '/files/planted.php');
+        }
+
+        /** The page status asks Drive once and remembers the answer. A restore asks again. */
+        public function testPageStatusRemembersThePacksInDrive(): void
+        {
+            $index = [];
+            for ($i = 0; $i < 300; ++$i) {
+                $body = $this->pointId('a') . ' file ' . $i;
+                $index['f' . $i . '.txt'] = ['existed' => true, 'hash' => hash('sha256', $body), 'relative_path' => 'f' . $i . '.txt', 'size' => strlen($body)];
+            }
+            ksort($index);
+            [$storage, $point] = $this->driveOnlyPoint(300, ['file_type_policy' => ['selected' => ['txt']], 'file_index' => $index]);
+            $id = $point['restore_id'];
+            self::assertTrue($this->driveCatalog($storage)['restore_points'][$id]['recovery_ready']);
+            self::assertTrue($this->driveManager($storage)->recoverySourcesListed($id));
+            foreach ($this->drive->files as $key => $file) {
+                if (preg_match('/^\d{5}-/', $file['name']) === 1) {
+                    unset($this->drive->files[$key]);
+                }
+            }
+            self::assertTrue($this->driveManager($storage)->recoverySourcesListed($id));
+            self::assertFalse($this->driveManager($storage)->recoverySourcesAvailable($id));
+            delete_option(\ShieldX\Maintenance\RecoveryStatusMemory::OPTION);
+            self::assertFalse($this->driveManager($storage)->recoverySourcesListed($id));
+        }
+
+        /** A restore that continues the next day keeps its unpacked files. */
+        public function testPackedDownloadContinuesTheNextDay(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint(300);
+            $tree = $storage->baseDir() . '/restore-points/.restore-download-' . $point['restore_id'];
+            for ($i = 0; $i < 60 && !is_file($tree . '/files/f1.txt'); ++$i) {
+                $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001);
+            }
+            self::assertFileExists($tree . '/files/f1.txt');
+            $logs = glob($storage->baseDir() . '/remote-storage/checks/*download-' . $point['restore_id'] . '.log');
+            self::assertCount(1, $logs);
+            $manager = $this->driveManager($storage);
+            $method = function (string $name) {
+                $method = new \ReflectionMethod(BackupStorageManager::class, $name);
+                if (PHP_VERSION_ID < 80100) {
+                    $method->setAccessible(true);
+                }
+                return $method;
+            };
+            $scope = 'download-' . $point['restore_id'] . '|' . $method('driveDestination')->invoke($manager);
+            $lines = [];
+            foreach (array_filter(explode("\n", (string) file_get_contents($logs[0]))) as $line) {
+                $time = (string) ((int) explode(' ', $line)[1] - 20 * 3600);
+                $lines[] = explode(' ', $line)[0] . ' ' . $time . ' ' . hash_hmac('sha256', $scope . '|' . explode(' ', $line)[0] . '|' . $time, $method('catalogHmacKey')->invoke($manager));
+            }
+            file_put_contents($logs[0], implode("\n", $lines));
+            self::assertTrue($this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google')['ok']);
+            self::assertCount(1, preg_grep('/^\d{5}-/', $this->drive->downloaded), implode(' ', $this->drive->downloaded));
+        }
+
+        /** Without a usable log no later request could continue, so one request finishes the download. */
+        public function testPackedDownloadWithoutALogFinishesInOneRequest(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint(300);
+            $log = $storage->baseDir() . '/remote-storage/checks/download-' . $point['restore_id'] . '.log';
+            @mkdir($log, 0755, true);
+            for ($i = 0; $i < 5 && !empty(($step = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001))['continues']); ++$i) {
+                self::assertDirectoryDoesNotExist($point['path']);
+            }
+            self::assertTrue($step['ok'], (string) ($step['message'] ?? ''));
+            // The restore uses this copy without a second download.
+            $before = count($this->drive->downloaded);
+            self::assertTrue($this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google')['ok']);
+            self::assertCount($before, $this->drive->downloaded);
+        }
+
+        /** The new folder must not drop the checks of the Drive files, or every file is checked twice. */
+        public function testPackedDownloadProgressNeverGoesBack(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint(4500);
+            $done = 0;
+            for ($i = 0; $i < 60 && !empty(($step = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001))['continues']); ++$i) {
+                self::assertGreaterThanOrEqual($done, $step['done']);
+                $done = $step['done'];
+            }
+            self::assertTrue($step['ok'], (string) ($step['message'] ?? ''));
+            self::assertGreaterThan(5, $done);
+        }
+
+        /** A stopped request can leave a pack behind, also where storage names have a random part. */
+        public function testLeftoverPacksOfStoppedRequestsAreRemoved(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 300);
+            $directory = $storage->baseDir() . '/tmp/google-restore-archives';
+            @mkdir($directory, 0755, true);
+            foreach (['restore-old.zip' => 3, str_repeat('b', 32) . '-restore-old.zip' => 3, 'restore-new.zip' => 0, 'other.zip' => 3] as $name => $days) {
+                file_put_contents($directory . '/' . $name, 'x');
+                touch($directory . '/' . $name, time() - $days * 86400);
+            }
+            self::assertSame('uploaded', $this->driveManager($storage)->handleRestorePointCreated($point)['remote_status']);
+            self::assertSame(['other.zip', 'restore-new.zip'], array_map('basename', glob($directory . '/*')));
+        }
+
+        /** The Drive files of a pack are found again for deletion. */
+        public function testPackedDriveCopyIsDeletedCompletely(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint(300);
+            $manager = $this->driveManager($storage);
+            self::assertTrue($manager->forgetDrivePoint($point['restore_id'])['ok']);
+            $manager->cleanDrive();
+            self::assertSame([], $this->drive->names());
+        }
+
+        /** @return array{0:FileStorage,1:array<string,mixed>} */
+        private function driveOnlyPoint(int $count = 6, array $extra = []): array
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), $count, '', true, $extra);
+            $result = $this->driveManager($storage)->handleRestorePointCreated($point);
+            self::assertSame('uploaded', $result['remote_status'], (string) ($result['storage_message'] ?? ''));
+            $this->removeLocal($storage, $point);
+
+            return [$storage, $point];
+        }
+
+        private function removeLocal(FileStorage $storage, array $point): void
+        {
+            $items = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($point['path'], \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::CHILD_FIRST);
+            foreach ($items as $item) {
+                $item->isDir() ? rmdir($item->getPathname()) : unlink($item->getPathname());
+            }
+            rmdir($point['path']);
+            foreach (glob($storage->baseDir() . '/db-backups/' . $point['database_backup_id'] . '.*') ?: [] as $path) {
+                unlink($path);
+            }
+            self::assertDirectoryDoesNotExist($point['path']);
+        }
+
+        /** Issue 1390: a failed or killed download continues with the missing files. */
+        public function testInterruptedDownloadContinuesWithTheMissingFiles(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint();
+            foreach (['outage', 'timeout'] as $stop) {
+                $before = count($this->drive->downloaded);
+                $this->drive->fail = function (string $method, string $path, array $query) use ($stop, $before) {
+                    if (($query['alt'] ?? '') === 'media' && count($this->drive->downloaded) >= $before + 3) {
+                        if ($stop === 'timeout') {
+                            throw new \RuntimeException('Operation timed out');
+                        }
+                        return FakeDrive::outage();
+                    }
+                    return null;
+                };
+                self::assertFalse($this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google')['ok']);
+                self::assertDirectoryDoesNotExist($point['path']);
+            }
+            $this->drive->fail = null;
+            $result = $this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google');
+            self::assertTrue($result['ok'], (string) ($result['message'] ?? ''));
+            self::assertCount(9, $this->drive->downloaded, implode(' ', $this->drive->downloaded));
+            self::assertSame($point['restore_id'] . ' file 5', file_get_contents($point['path'] . '/files/f5.txt'));
+            self::assertFileExists($storage->baseDir() . '/db-backups/' . $point['database_backup_id'] . '.zip');
+            self::assertSame([], glob($storage->baseDir() . '/restore-points/.restore-download-*'));
+            self::assertSame([], glob($storage->baseDir() . '/db-backups/.google-*'));
+        }
+
+        /** Issue 1390: short requests finish the download, and the restore then uses that copy without a second download. */
+        public function testDownloadStepsFinishAndTheRestoreReusesTheCopy(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint();
+            self::assertTrue($this->driveManager($storage)->restoreNeedsDrive($point['restore_id'], 'auto'));
+            $steps = 0;
+            $done = 0;
+            while (!empty(($step = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001))['continues']) && ++$steps < 60) {
+                self::assertGreaterThanOrEqual($done, $step['done']);
+                self::assertLessThanOrEqual($step['total'], $step['done']);
+                self::assertDirectoryDoesNotExist($point['path']);
+                $done = $step['done'];
+            }
+            self::assertTrue($step['ok'], (string) ($step['message'] ?? ''));
+            self::assertGreaterThan(5, $steps);
+            self::assertCount(9, $this->drive->downloaded);
+            self::assertTrue($this->driveManager($storage)->ensureRestorePointLocalFromSource($point['restore_id'], 'google')['ok']);
+            self::assertCount(9, $this->drive->downloaded);
+            self::assertFalse($this->driveManager($storage)->restoreNeedsDrive($point['restore_id'], 'auto'));
+        }
+
+        /** Issue 1390: a kept file is checked again before the restore, so a changed copy is never restored. */
+        public function testChangedPartialDownloadIsNeverRestored(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint();
+            for ($i = 0; $i < 13; ++$i) {
+                $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001);
+            }
+            $kept = $storage->baseDir() . '/restore-points/.restore-download-' . $point['restore_id'] . '/files/f0.txt';
+            self::assertFileExists($kept);
+            file_put_contents($kept, str_repeat('X', (int) filesize($kept)));
+            file_put_contents(dirname($kept) . '/extra.php', 'planted');
+            for ($i = 0; $i < 60 && empty(($step = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true, 0.000001))['ok']); ++$i) {
+                self::assertDirectoryDoesNotExist($point['path']);
+            }
+            self::assertTrue($step['ok'], (string) ($step['message'] ?? ''));
+            self::assertSame($point['restore_id'] . ' file 0', file_get_contents($point['path'] . '/files/f0.txt'));
+            self::assertFileDoesNotExist($point['path'] . '/files/extra.php');
+        }
+
+        /** Issue 1390: a large file continues at the byte where it stopped. */
+        public function testLargeDownloadContinuesInsideTheFile(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'), 1, '', false);
+            $body = str_repeat('0123456789abcdef', 1310720); // 20 MiB
+            file_put_contents($point['path'] . '/files/f0.txt', $body);
+            $manifest = json_decode((string) file_get_contents($point['path'] . '/manifest.json'), true);
+            unset($manifest['manifest_hmac']);
+            $manifest['files'][0]['hash'] = hash('sha256', $body);
+            $manifest['files'][0]['size'] = strlen($body);
+            $manifest['manifest_hmac'] = hash_hmac('sha256', wp_json_encode($manifest, JSON_UNESCAPED_SLASHES), wp_salt('secure_auth'));
+            file_put_contents($point['path'] . '/manifest.json', json_encode($manifest, JSON_UNESCAPED_SLASHES) . "\n");
+            $manager = $this->driveManager($storage);
+            $id = $this->drive->put('f0.txt', 'root-folder', $body);
+            $directory = $storage->baseDir() . '/part-work';
+            mkdir($directory);
+            $fetch = new \ReflectionMethod($manager, 'fetchOnce');
+            if (PHP_VERSION_ID < 80100) {
+                $fetch->setAccessible(true);
+            }
+            $this->drive->fail = function (string $method, string $path, array $query) {
+                return ($query['alt'] ?? '') === 'media' && count($this->drive->downloaded) === 2 ? FakeDrive::outage() : null;
+            };
+            $arguments = [$id, $directory . '/out.bin', strlen($body), hash('sha256', $body), $directory, 'out.bin'];
+            self::assertFalse($fetch->invokeArgs($manager, $arguments)['ok']);
+            self::assertFileDoesNotExist($directory . '/out.bin');
+            $this->drive->fail = null;
+            $result = $fetch->invokeArgs($manager, $arguments);
+            self::assertTrue($result['ok'], (string) ($result['message'] ?? ''));
+            self::assertSame(['f0.txt@0', 'f0.txt@8388608', 'f0.txt@16777216'], $this->drive->downloaded);
+            self::assertSame(hash('sha256', $body), hash_file('sha256', $directory . '/out.bin'));
+        }
+
+        /** Issue 1390: two requests cannot write the same copy, and old partial copies are removed only when unused. */
+        public function testDownloadLockAndCleanupOfAbandonedDownloads(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint();
+            $root = $storage->baseDir() . '/restore-points';
+            $old = $root . '/.restore-download-' . $point['restore_id'] . '-' . str_repeat('f', 32);
+            $recent = $root . '/.restore-download-' . $this->pointId('b');
+            foreach ([$old, $recent, $root . '/' . $this->pointId('c')] as $directory) {
+                mkdir($directory, 0755, true);
+                file_put_contents($directory . '/a.txt', 'partial');
+            }
+            touch($old, time() - 3 * 86400);
+            touch($root . '/' . $this->pointId('c'), time() - 30 * 86400);
+            $lock = fopen($root . '/.restore-download.lock', 'c');
+            self::assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            $busy = $this->driveManager($storage)->prepareRestorePointStep($point['restore_id'], 'google', true);
+            self::assertFalse($busy['ok']);
+            self::assertTrue($busy['busy']);
+            self::assertSame([], $this->drive->downloaded);
+            $this->driveManager($storage)->maintain();
+            self::assertDirectoryExists($old);
+            fclose($lock);
+            $this->driveManager($storage)->maintain();
+            self::assertDirectoryDoesNotExist($old);
+            self::assertDirectoryExists($recent);
+            self::assertDirectoryExists($root . '/' . $this->pointId('c'));
+        }
+
+        /** Issue 1391: the owner can delete a copy that exists only in Drive, but nothing else. */
+        public function testDriveOnlyPointCanBeForgottenAndOnlyItsFilesAreDeleted(): void
+        {
+            [$storage, $point] = $this->driveOnlyPoint();
+            $child = $this->partsPoint($storage, $this->pointId('b'), 2, $point['restore_id']);
+            self::assertSame('uploaded', $this->driveManager($storage)->handleRestorePointCreated($child)['remote_status']);
+            $this->removeLocal($storage, $child);
+            $this->drive->put('photo.jpg', 'root-folder', 'mine');
+            $manager = $this->driveManager($storage);
+            $total = count($this->drive->names());
+
+            $refused = $manager->forgetDrivePoint($point['restore_id']);
+            self::assertFalse($refused['ok']);
+            self::assertStringContainsString('newer restore point', $refused['message']);
+            self::assertFalse($manager->forgetDrivePoint($this->pointId('d'))['ok']);
+
+            self::assertTrue($manager->forgetDrivePoint($child['restore_id'])['ok']);
+            self::assertSame([], $this->drive->deleted);
+            self::assertArrayNotHasKey($child['restore_id'], $this->driveCatalog($storage)['restore_points']);
+            // An outage keeps the list. The next run continues.
+            $this->drive->fail = static function (string $method) {
+                return $method === 'DELETE' ? FakeDrive::outage() : null;
+            };
+            $manager->cleanDrive();
+            self::assertCount($total, $this->drive->names());
+            $this->drive->fail = null;
+            $manager->cleanDrive();
+            self::assertCount($total - 5, $this->drive->names());
+
+            self::assertTrue($manager->forgetDrivePoint($point['restore_id'])['ok']);
+            $manager->cleanDrive();
+            self::assertSame(['photo.jpg'], $this->drive->names());
+        }
+
         private function writeBackupFile(FileStorage $storage, string $backupId): string
         {
             $path = $storage->baseDir() . '/db-backups/' . $backupId . '.json';

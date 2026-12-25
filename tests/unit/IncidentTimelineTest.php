@@ -911,6 +911,68 @@ final class IncidentTimelineTest extends TestCase
         self::assertCount(3, $summary['events']);
         self::assertArrayNotHasKey('followup', $summary['events'][0]);
     }
+
+    /** @param array<int,array{0:string,1:array<string,mixed>}> $events */
+    private function auditLines(array $events): string
+    {
+        $lines = '';
+        foreach ($events as [$event, $context]) {
+            $lines .= json_encode(['time' => gmdate('c'), 'severity' => 'warning', 'event' => $event, 'context' => $context]) . PHP_EOL;
+        }
+
+        return $lines;
+    }
+
+    public function testIssue1395AdminActionsAreNotPushedOutByOtherEvents(): void
+    {
+        $storage = new FileStorage($this->baseDir);
+        $storage->ensure();
+        $older = dirname($storage->logFile()) . '/' . gmdate('Y-m-d', time() - 40 * 86400) . '.log';
+        $actions = [];
+        for ($i = 0; $i < 20; $i++) {
+            $actions[] = ['activity.plugin_activated', ['user_login' => 'admin', 'plugin' => 'p' . $i . '/p.php']];
+        }
+        file_put_contents($older, $this->auditLines($actions));
+        $noise = [];
+        for ($i = 0; $i < 3000; $i++) {
+            $noise[] = $i % 2 ? ['login.failure', ['username' => 'u' . $i]] : ['waf.match', ['uri' => '/?x="event":"activity.fake"', 'ip' => '203.0.113.9']];
+        }
+        file_put_contents($storage->logFile(), $this->auditLines(array_merge($noise, [['activity.plugin_deactivated', ['user_login' => 'admin', 'plugin' => 'last/last.php']]])));
+
+        $timeline = new IncidentTimeline($storage, null, new WafSettings());
+        $logs = $timeline->activityLogs(1, 1, 16);
+        self::assertSame([21, true, 1, 2], [$logs['activity']['total'], $logs['activity']['complete'], $logs['activity']['page'], $logs['activity']['pages']]);
+        self::assertCount(16, $logs['activity']['events']);
+        self::assertStringContainsString('last/last.php', (string) json_encode($logs['activity']['events'][0], JSON_UNESCAPED_SLASHES));
+        self::assertStringContainsString('p19/p.php', (string) json_encode($logs['activity']['events'][1], JSON_UNESCAPED_SLASHES));
+        self::assertSame(1500, $logs['login']['total']);
+        self::assertStringContainsString('u2999', (string) json_encode($logs['login']['events'][0]));
+
+        $logs = $timeline->activityLogs(99, 2, 16);
+        self::assertSame(2, $logs['activity']['page']);
+        self::assertCount(5, $logs['activity']['events']);
+        self::assertStringContainsString('p0/p.php', (string) json_encode($logs['activity']['events'][4], JSON_UNESCAPED_SLASHES));
+        self::assertStringContainsString('u2967', (string) json_encode($logs['login']['events'][0]));
+    }
+
+    public function testIssue1405ListedCountsCoverOnlyTheListedEvents(): void
+    {
+        $storage = new FileStorage($this->baseDir);
+        $storage->ensure();
+        $context = ['ip' => '203.0.113.9', 'uri' => '/a', 'rules' => ['SX-WAF-CRS-001'], 'action' => 'block', 'would_block' => true];
+        $events = array_fill(0, 30, ['login.failure', ['username' => 'admin']]);
+        for ($i = 0; $i < 5; $i++) {
+            array_push($events, ['waf.match', $context], ['waf.block', $context + ['reason' => 'rule_match']]);
+        }
+        file_put_contents($storage->logFile(), $this->auditLines($events));
+        $summary = (new IncidentTimeline($storage, null, new WafSettings()))->summary(20);
+        self::assertCount(20, $summary['events']);
+        self::assertSame(15, $summary['listed_total'], 'Ten listed events belong to five blocked requests.');
+        self::assertSame(15, array_sum($summary['listed_severity_counts']));
+        self::assertSame(15, array_sum($summary['listed_category_counts']));
+        self::assertSame(10, $summary['listed_category_counts']['login']);
+        self::assertSame(35, array_sum($summary['severity_counts']));
+    }
 }
 
 final class IncidentTimelineFakeWpdb

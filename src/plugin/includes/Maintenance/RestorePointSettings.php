@@ -73,7 +73,7 @@ final class RestorePointSettings
 
     public static function validSwitches(array $settings): bool
     {
-        foreach (['enabled', 'include_database', 'allow_full_site_snapshots'] as $key) {
+        foreach (['enabled', 'include_database', 'allow_full_site_snapshots', 'retention_drive'] as $key) {
             if (!array_key_exists($key, $settings) || is_bool($settings[$key])) {
                 continue;
             }
@@ -143,7 +143,8 @@ final class RestorePointSettings
             return false;
         }
 
-        if (!is_array($stored) || ($stored['retention_mode'] ?? '') !== $this->retentionMode()) {
+        if (!is_array($stored) || ($stored['retention_mode'] ?? '') !== $this->retentionMode()
+            || ($this->retentionDrive() && empty($stored['retention_drive']))) {
             return false;
         }
 
@@ -186,6 +187,12 @@ final class RestorePointSettings
         return (int) ($this->settings['retention_days'] ?? 30);
     }
 
+    /** Off by default. Only the owner can let the limit delete copies in Google Drive. */
+    public function retentionDrive(): bool
+    {
+        return !empty($this->settings['retention_drive']);
+    }
+
     public function allowFullSiteSnapshots(): bool
     {
         // This policy opt-in authorizes wp-config.php capture for ordinary
@@ -221,6 +228,7 @@ final class RestorePointSettings
             'retention_mode' => 'unlimited',
             'retention_count' => 10,
             'retention_days' => 30,
+            'retention_drive' => false,
             'default_paths' => [],
             'allow_full_site_snapshots' => false,
         ];
@@ -264,6 +272,7 @@ final class RestorePointSettings
             'retention_mode' => $retentionMode,
             'retention_count' => self::validLimit($settings['retention_count']) ? (int) $settings['retention_count'] : 10,
             'retention_days' => self::validLimit($settings['retention_days']) ? (int) $settings['retention_days'] : 30,
+            'retention_drive' => filter_var($settings['retention_drive'], FILTER_VALIDATE_BOOLEAN),
             'default_paths' => array_values($paths),
             'allow_full_site_snapshots' => filter_var($settings['allow_full_site_snapshots'], FILTER_VALIDATE_BOOLEAN),
         ];

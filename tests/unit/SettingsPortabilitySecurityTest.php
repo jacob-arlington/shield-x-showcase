@@ -346,6 +346,23 @@ namespace ShieldX\Tests {
             $this->schedulePlan('restore_policy', ['retention_mode' => 'count', 'retention_count' => 'bad']);
         }
 
+        /** Issue 1391: a settings file cannot turn on the deletion of Google Drive copies. */
+        public function testDriveRetentionChoiceStaysOnThisSite(): void
+        {
+            $import = new \ReflectionMethod(SettingsPortability::class, 'importRuntimeSettings');
+            if (PHP_VERSION_ID < 80100) { $import->setAccessible(true); }
+            foreach ([true, false] as $local) {
+                update_option(RestorePointSettings::OPTION_NAME, (new RestorePointSettings(['retention_drive' => $local]))->all());
+                \ShieldX\Core\RequestCache::clear();
+                self::assertArrayNotHasKey('retention_drive', SettingsPortability::export(false)['settings']['restore_policy']);
+                $file = (new RestorePointSettings(['retention_drive' => !$local]))->all();
+                $result = $import->invoke(null, ['restore_policy' => $file], true, '', '');
+                self::assertTrue($result['ok'], (string) ($result['message'] ?? ''));
+                \ShieldX\Core\RequestCache::clear();
+                self::assertSame($local, RestorePointSettings::fromWordPress()->retentionDrive());
+            }
+        }
+
         public function testSnapshotPermissionStaysLocalAcrossReplacement(): void
         {
             $import = new \ReflectionMethod(SettingsPortability::class, 'importRuntimeSettings');

@@ -620,7 +620,7 @@ test.describe('SHIELD-X firewall WAF', () => {
     await band.locator('input[name="waf_mode"][value="temporary"]').check();
     await expect(band).toHaveAttribute('data-shieldx-waf-mode', 'temporary');
     await expect.poll(() => band.evaluate(node => window.getComputedStyle(node).backgroundColor)).toBe('rgb(255, 255, 255)');
-    await expect.poll(() => band.locator('.shieldx-waf-mode-band-state').evaluate(node => window.getComputedStyle(node).backgroundColor)).toBe('rgb(168, 117, 0)');
+    await expect.poll(() => band.locator('.shieldx-waf-mode-band-state').evaluate(node => window.getComputedStyle(node).backgroundColor)).toBe('rgb(138, 75, 0)');
 
     await band.locator('input[name="waf_mode"][value="enforce"]').check();
     await expect(band).toHaveAttribute('data-shieldx-waf-mode', 'enforce');

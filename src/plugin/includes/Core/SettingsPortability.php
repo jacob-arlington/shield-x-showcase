@@ -61,7 +61,7 @@ final class SettingsPortability
             'backup_storage' => self::backupStorageExport(BackupStorageSettings::fromWordPress()->all()),
             'login_security' => self::loginSecurityExport(LoginSecuritySettings::fromWordPress()->all()),
             'human_challenge' => self::humanChallengeExport(HumanChallengeSettings::fromWordPress()),
-            'restore_policy' => array_diff_key(RestorePointSettings::fromWordPress()->all(), ['allow_full_site_snapshots' => true]),
+            'restore_policy' => array_diff_key(RestorePointSettings::fromWordPress()->all(), ['allow_full_site_snapshots' => true, 'retention_drive' => true]),
             'file_types' => FileTypeSettings::fromWordPress()->all(),
             'notifications' => NotificationSettings::fromWordPress()->export(),
         ];
@@ -1399,7 +1399,7 @@ final class SettingsPortability
             'default_paths',
         ]);
         $current = RestorePointSettings::fromWordPress();
-        $base = $replace ? ['allow_full_site_snapshots' => $current->allowFullSiteSnapshots()] : $current->all();
+        $base = $replace ? ['allow_full_site_snapshots' => $current->allowFullSiteSnapshots(), 'retention_drive' => $current->retentionDrive()] : $current->all();
         if (!RestorePointManager::fromWordPress()->saveRetentionPolicy(array_merge($base, $incoming))) {
             throw new \RuntimeException('The restore point policy could not be saved. Check the current limit and retry when backups are idle.');
         }

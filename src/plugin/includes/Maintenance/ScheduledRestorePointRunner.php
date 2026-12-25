@@ -23,7 +23,8 @@ final class ScheduledRestorePointRunner
     private const PROGRESS_CONTINUATION_DELAY = 60;
     private const HANDOFF_RETRIES = 3;
     private const PAUSE_NOTICE = 'shieldx_restore_point_pause_notice';
-    private const PROGRESS_BATCH_FILES = 500;
+    private const SPACE_NOTICE = 'shieldx_restore_point_space_notice';
+    private const PROGRESS_BATCH_FILES = 2500;
     private const PROGRESS_MAX_SECONDS = 8;
 
     /** @var RestorePointManager */
@@ -38,8 +39,12 @@ final class ScheduledRestorePointRunner
     /** @var string */
     private $lockOwnerToken = '';
 
-    public function __construct(RestorePointManager $restorePoints, ScheduledRestorePointSettings $settings, ?AuditLogger $logger = null)
+    /** @var int Time for one schedule tick. */
+    private $captureSeconds;
+
+    public function __construct(RestorePointManager $restorePoints, ScheduledRestorePointSettings $settings, ?AuditLogger $logger = null, int $captureSeconds = self::PROGRESS_MAX_SECONDS)
     {
+        $this->captureSeconds = $captureSeconds;
         $this->restorePoints = $restorePoints;
         $this->settings = $settings;
         $this->logger = $logger;
@@ -257,7 +262,7 @@ final class ScheduledRestorePointRunner
                 return $result;
             }
 
-            $notified = $this->safeSendNotification($result);
+            $notified = $this->notifyFinished($result);
             $this->safeRecordRun($result, $notified);
             if (!SchedulerBridge::controlsTask('core.backup.restore_point')) {
                 $this->safeEnsureScheduled();
@@ -299,6 +304,27 @@ final class ScheduledRestorePointRunner
                 $this->safeReleaseOwnedLock();
             }
         }
+    }
+
+    /** Every run repeats the space warning until the owner frees space. When it is the only warning, mail it once a week. */
+    private function notifyFinished(array $result): bool
+    {
+        if (empty($result['space_limited'])) {
+            if (($result['status'] ?? '') === 'completed' && function_exists('delete_transient')) {
+                delete_transient(self::SPACE_NOTICE);
+            }
+            return $this->safeSendNotification($result);
+        }
+        $known = function_exists('get_transient') && get_transient(self::SPACE_NOTICE);
+        if ($known) {
+            $result['warning_count'] = max(0, (int) $result['warning_count'] - 1);
+        }
+        $sent = $this->safeSendNotification($result);
+        if ($sent && !$known && function_exists('set_transient')) {
+            set_transient(self::SPACE_NOTICE, 1, 7 * 86400);
+        }
+
+        return $sent;
     }
 
     /** Every schedule retries a paused point. Report each cause once a week, not at every retry. */
@@ -426,6 +452,11 @@ final class ScheduledRestorePointRunner
             array_unshift($warningDetails, 'This legacy restore point is marked incomplete; SHIELD-X did not expand it during migration.');
         }
 
+        $spaceLimited = !empty($progress['space_limited']);
+        if ($spaceLimited) {
+            array_unshift($warningDetails, RestorePointManager::spaceNotice());
+        }
+
         $pause = $status === 'paused' ? trim((string) ($progress['paused_reason'] ?? '')) : '';
         if ($status === 'paused' && $pause === '') {
             $pause = (string) ($progress['message'] ?? $progress['error'] ?? '');
@@ -438,7 +469,8 @@ final class ScheduledRestorePointRunner
             'bytes_exported' => (int) ($progress['bytes_exported'] ?? 0),
             'database_backup_id' => (string) ($progress['database_backup_id'] ?? ''),
             'truncated' => $truncated,
-            'warning_count' => ($truncated ? 1 : 0) + $databaseWarningCount,
+            'space_limited' => $spaceLimited,
+            'warning_count' => ($truncated ? 1 : 0) + ($spaceLimited ? 1 : 0) + $databaseWarningCount,
             'warning_details' => $this->sanitizeWarningDetails($warningDetails),
             'duration_ms' => (int) round((microtime(true) - $started) * 1000),
             'error' => $status === 'failed' ? (string) ($progress['error'] ?? $progress['message'] ?? 'Restore point failed.') : $pause,
@@ -480,7 +512,7 @@ final class ScheduledRestorePointRunner
         }
 
         $progress = $upload ? $this->restorePoints->localRestorePointResult($restoreId)
-            : $this->restorePoints->runProgressiveCreateBatch($restoreId, self::PROGRESS_BATCH_FILES, self::PROGRESS_MAX_SECONDS);
+            : $this->captureWithinBudget($restoreId);
         // A worker may have stopped after publishing the manifest but before saving the upload phase.
         if (!$upload && ($progress['status'] ?? '') === 'failed' && $this->restorePoints->completedLocalManifest($restoreId) !== []) {
             $progress = $this->restorePoints->localRestorePointResult($restoreId);
@@ -545,6 +577,25 @@ final class ScheduledRestorePointRunner
         if (($progress['retire_local'] ?? null) instanceof \Closure) {
             $progress['retire_local']();
         }
+        return $progress;
+    }
+
+    /** One schedule tick uses its whole time budget. A large site would otherwise need days for its first full copy. */
+    private function captureWithinBudget(string $restoreId): array
+    {
+        $deadline = microtime(true) + $this->captureSeconds;
+        $progress = [];
+        $unchanged = 0;
+        do {
+            $previous = $progress;
+            $progress = $this->restorePoints->runProgressiveCreateBatch($restoreId, self::PROGRESS_BATCH_FILES, max(2, (int) ceil($deadline - microtime(true))));
+            $unchanged = $progress === $previous ? $unchanged + 1 : 0;
+            if ($unchanged > 0) {
+                // A short step can leave the numbers as they are. More of them mean that another request holds this job.
+                usleep(100000);
+            }
+        } while (($progress['status'] ?? '') === 'running' && $unchanged < 4 && microtime(true) < $deadline);
+
         return $progress;
     }
 

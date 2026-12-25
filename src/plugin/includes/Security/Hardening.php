@@ -48,6 +48,9 @@ final class Hardening
     /** @var HardeningSettings */
     private $settings;
 
+    /** @var bool */
+    private static $openedByMagicLink = false;
+
     public function __construct(HardeningSettings $settings)
     {
         $this->settings = $settings;
@@ -86,6 +89,8 @@ final class Hardening
         if ($this->settings->genericLoginErrors()) {
             add_filter('login_errors', [$this, 'genericLoginErrorMessage'], 999);
             add_filter('lostpassword_errors', [$this, 'genericLostPasswordErrors'], 999, 2);
+            add_filter('wp_login_errors', [$this, 'genericLoginErrors'], 999);
+            add_action('lost_password', [$this, 'hideUnknownResetAccount'], 0);
         }
 
         if ($this->settings->hideWordPressSignature()) {
@@ -266,6 +271,65 @@ final class Hardening
     }
 
     /**
+     * The login form keeps the typed name only after a wrong password. Use the same error for an unknown name, so that
+     * the username box also looks the same.
+     *
+     * @param mixed $errors
+     * @return mixed
+     */
+    public function genericLoginErrors($errors)
+    {
+        if (!$errors instanceof \WP_Error || array_intersect($errors->get_error_codes(), ['invalid_username', 'invalid_email', 'incorrect_password']) === []) {
+            return $errors;
+        }
+
+        $generic = new \WP_Error('incorrect_password', __('Login failed. Check your username or email address and password, then try again.', 'xerotact-shield-x-security'));
+        foreach ($errors->get_error_codes() as $code) {
+            if (in_array($code, ['invalid_username', 'invalid_email', 'incorrect_password'], true)) {
+                continue;
+            }
+            foreach ($errors->get_error_messages($code) as $message) {
+                $generic->add($code, $message, $errors->get_error_data($code));
+            }
+        }
+
+        return $generic;
+    }
+
+    /**
+     * wp-login.php runs this before it shows the lost-password form again. WordPress goes to the "check your email" page
+     * only for an account that exists. Do the same when the only problem depends on the account. No email is sent.
+     *
+     * @param mixed $errors
+     */
+    public function hideUnknownResetAccount($errors = null): void
+    {
+        if (strtoupper(self::serverText('REQUEST_METHOD')) !== 'POST' || !self::onlyAccountResetErrors($errors)) {
+            return;
+        }
+
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- The same address that wp-login.php uses after a sent email. wp_safe_redirect() allows only this site.
+        $redirect = !empty($_REQUEST['redirect_to']) && is_string($_REQUEST['redirect_to']) ? $_REQUEST['redirect_to'] : 'wp-login.php?checkemail=confirm';
+        if (wp_safe_redirect($redirect)) {
+            exit;
+        }
+    }
+
+    /** @param mixed $errors */
+    private static function onlyAccountResetErrors($errors): bool
+    {
+        if (!$errors instanceof \WP_Error) {
+            return false;
+        }
+
+        $codes = $errors->get_error_codes();
+        // WordPress adds the last two from the address of an old reset link. They say nothing about the account.
+        $account = ['shieldx_generic_password_reset', 'invalid_email', 'invalidcombo', 'no_password_reset', 'retrieve_password_email_failure'];
+
+        return array_intersect($codes, $account) !== [] && array_diff($codes, $account, ['invalidkey', 'expiredkey']) === [];
+    }
+
+    /**
      * WordPress still needs an error object on failed reset attempts, but the
      * message should not disclose whether the submitted username/email exists.
      *
@@ -283,8 +347,9 @@ final class Hardening
             return $errors;
         }
 
+        // Another check, such as an empty name or a captcha, refuses known and unknown accounts alike.
         return new \WP_Error(
-            'shieldx_generic_password_reset',
+            array_diff((array) $errors->get_error_codes(), ['invalid_email', 'invalidcombo']) === [] ? 'shieldx_generic_password_reset' : 'shieldx_password_reset_refused',
             __('If an account matches the submitted identifier, WordPress will email reset instructions.', 'xerotact-shield-x-security')
         );
     }
@@ -1517,9 +1582,19 @@ final class Hardening
             unset($query['author_name']);
         }
 
-        if (self::isAuthorScan('', $query) && !self::hasAuthenticatedWordPressSession()) {
+        if (self::queryNamesAuthor($query) && !self::hasAuthenticatedWordPressSession()) {
             self::denyAs403();
         }
+    }
+
+    /** @param array<string,mixed> $query The values that WordPress is about to use for the page. */
+    private static function queryNamesAuthor(array $query): bool
+    {
+        // WordPress removes the other characters from the author value, so "1a" and "x1" also show author 1. It ignores a list.
+        $author = $query['author'] ?? '';
+        $query['author'] = is_scalar($author) ? (string) preg_replace('/[^0-9]/', '', (string) $author) : '';
+
+        return self::isAuthorScan('', $query);
     }
 
     public function enforceRequestHardening(): void
@@ -1631,6 +1706,11 @@ final class Hardening
             return;
         }
 
+        if (self::isMagicLinkRequest($path)) {
+            self::$openedByMagicLink = true;
+            return;
+        }
+
         self::denyAs404();
     }
 
@@ -1677,6 +1757,23 @@ final class Hardening
 
         return is_string($login) && is_string($key) && $login !== '' && $key !== ''
             && check_password_reset_key(wp_unslash($key), wp_unslash($login)) instanceof \WP_User;
+    }
+
+    /** An emailed Magic Login link can be opened on any device while it is valid. The login form itself stays hidden. */
+    private static function isMagicLinkRequest(string $path): bool
+    {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing,WordPress.Security.NonceVerification.Recommended -- Compare the exact values that wp-login.php uses. Nothing is stored or shown.
+        return preg_match('~^(?!.*(?:/wp-admin/|\.php/)).*/wp-login\.php$~s', self::normalizedSecurityPath($path)) === 1
+            && !isset($_GET['checkemail']) && !isset($_GET['key'])
+            && ($_REQUEST['action'] ?? '') === 'shieldx_magic_login'
+            && LoginSecurity::fromWordPress()->isValidMagicLinkRequest();
+        // phpcs:enable WordPress.Security.NonceVerification.Missing,WordPress.Security.NonceVerification.Recommended
+    }
+
+    /** True when only a Magic Login link opened wp-login.php. Its pages must then not show the login or request form. */
+    public static function openedByMagicLink(): bool
+    {
+        return self::$openedByMagicLink;
     }
 
     public static function requestPath(string $uri): string
@@ -2135,6 +2232,14 @@ final class Hardening
 
     private static function isEmergencyRecoverySslEndpoint(string $requestUri): bool
     {
+        // The address that SHIELD-X gives to the owner, exactly as written. Any other query is redirected as usual.
+        $parts = explode('?', $requestUri, 2);
+        if (($parts[1] ?? '') === 'shieldx_recovery=1') {
+            $home = function_exists('home_url') ? (string) home_url('/index.php') : '/index.php';
+
+            return self::requestPath($parts[0]) === self::requestPath($home);
+        }
+
         return rtrim(self::requestPath($requestUri), '/') === rtrim(self::emergencyRecoveryPath(), '/');
     }
 
@@ -4560,9 +4665,13 @@ HTACCESS;
             return [];
         }
 
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- Compare with one fixed value. Nothing is stored or shown.
+        $jetpackTarget = ($_GET['for'] ?? null) === 'jetpack';
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
+
         return [
             'xmlrpc_request' => true,
-            'jetpack_target' => ($_GET['for'] ?? null) === 'jetpack',
+            'jetpack_target' => $jetpackTarget,
             'method' => self::serverText('REQUEST_METHOD'),
             'remote_addr' => ClientIpResolver::remoteAddr($_SERVER),
             // Jetpack Connection fires this filter only after signature and nonce verification.
@@ -4620,7 +4729,7 @@ HTACCESS;
         if (isset($query['author_name']) && is_string($query['author_name']) && $query['author_name'] !== '') {
             return true;
         }
-        if (isset($query['author']) && preg_match('/^\d+$/', (string) $query['author']) === 1) {
+        if (isset($query['author']) && is_scalar($query['author']) && preg_match('/^\d+$/', (string) $query['author']) === 1) {
             return true;
         }
 

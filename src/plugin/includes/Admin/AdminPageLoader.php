@@ -66,9 +66,12 @@ final class AdminPageLoader
         add_submenu_page('shield-x', __('Cleanup', 'xerotact-shield-x-security'), __('Cleanup', 'xerotact-shield-x-security'), $capability, 'shield-x-log-rotation', [$this, 'renderLogRotation']);
         add_submenu_page('shield-x', __('System', 'xerotact-shield-x-security'), __('System', 'xerotact-shield-x-security'), $capability, 'shield-x-system', [$this, 'renderSystem']);
         // Preserve the private-management route without exposing it in core navigation.
-        add_submenu_page(null, __('Extensions', 'xerotact-shield-x-security'), __('Extensions', 'xerotact-shield-x-security'), $capability, 'shield-x-addons', [$this, 'renderAddons']);
-        add_submenu_page(null, __('WAF Access', 'xerotact-shield-x-security'), __('WAF Access', 'xerotact-shield-x-security'), $capability, 'shield-x-waf-access', [$this, 'renderWafAccess']);
-        add_submenu_page(null, __('Restore Point Contents', 'xerotact-shield-x-security'), __('Restore Point Contents', 'xerotact-shield-x-security'), $capability, 'shield-x-backup-restore', [$this, 'renderRestorePoint']);
+        $hook = add_submenu_page(null, __('Extensions', 'xerotact-shield-x-security'), __('Extensions', 'xerotact-shield-x-security'), $capability, 'shield-x-addons', [$this, 'renderAddons']);
+        self::titleHiddenPage($hook, __('Extensions', 'xerotact-shield-x-security'));
+        $hook = add_submenu_page(null, __('WAF Access', 'xerotact-shield-x-security'), __('WAF Access', 'xerotact-shield-x-security'), $capability, 'shield-x-waf-access', [$this, 'renderWafAccess']);
+        self::titleHiddenPage($hook, __('WAF Access', 'xerotact-shield-x-security'));
+        $hook = add_submenu_page(null, __('Restore Point Contents', 'xerotact-shield-x-security'), __('Restore Point Contents', 'xerotact-shield-x-security'), $capability, 'shield-x-backup-restore', [$this, 'renderRestorePoint']);
+        self::titleHiddenPage($hook, __('Restore Point Contents', 'xerotact-shield-x-security'));
 
         foreach (AddonRegistry::fromWordPress()->submenus() as $submenu) {
             $callback = $submenu['callback'] ?? null;
@@ -86,6 +89,21 @@ final class AdminPageLoader
                 $callback,
                 (int) ($submenu['position'] ?? 90)
             );
+        }
+    }
+
+    /**
+     * WordPress finds no title for a page that is not in the menu, so set it before the page header.
+     *
+     * @param mixed $hook Result of add_submenu_page(), false when the user cannot open the page.
+     */
+    public static function titleHiddenPage($hook, string $title): void
+    {
+        if (is_string($hook) && $hook !== '') {
+            add_action('load-' . $hook, static function () use ($title): void {
+                // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- WordPress reads this global as the page title and leaves it empty for pages without a menu item.
+                $GLOBALS['title'] = $title;
+            });
         }
     }
 

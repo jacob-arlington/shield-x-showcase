@@ -24,6 +24,10 @@ final class NativePackageCapture
     // shortcut: bound re-seeking a directory until an indexed enumeration can resume larger single directories.
     private const CURSOR_ENTRIES = 4096;
     private const CHUNK_BYTES = 262144;
+    /** Seconds before an unfinished update, or a download that is still running, can no longer need its copies. */
+    private const UNUSED_AFTER = 172800;
+    /** Seconds before a capture that never became a restore point is removed. */
+    private const UNLINKED_AFTER = 2592000;
     private $storage;
     private $jobs;
     private $key;
@@ -412,6 +416,177 @@ final class NativePackageCapture
         if (is_array($state) && get_option($state['binding'], '') === $id) {
             delete_option($state['binding']);
         }
+    }
+
+    /**
+     * Delete one capture with all its encrypted copies. The caller has checked that no restore point uses it.
+     * An interrupted removal continues at the next call, because the job state goes last.
+     *
+     * @return array{done:bool,files:int,bytes:int}
+     */
+    public function discard(string $id, float $deadline): array
+    {
+        $result = ['done' => false, 'files' => 0, 'bytes' => 0];
+        $directory = $this->directory($id);
+        if (!is_dir($directory)) {
+            $this->forget($id, '');
+            return ['done' => true] + $result;
+        }
+        $state = $this->jobs->read(self::TYPE, $id);
+        $binding = (string) ($state['binding'] ?? '');
+        if (!in_array($state['status'] ?? '', ['completed', 'failed', 'cancelled'], true) || !is_array($state['scope'] ?? null)
+            // A finished capture can still wait for the owner to retry the update.
+            || ($binding !== '' && get_option($binding, '') === $id && !self::olderThan($state, self::UNUSED_AFTER))) {
+            return $result;
+        }
+        $core = $this->jobs->read('native-core', 'core-' . substr($id, 7));
+        if (in_array($core['status'] ?? '', ['running', 'paused'], true)) {
+            return $result;
+        }
+        $lock = null;
+        try {
+            $lock = PackageUpdateBackup::lock(ScopedLocalFile::stagingDirectory(), $state['scope']);
+            $snapshots = new TargetedFileSnapshot($this->storage, WordPressPaths::root(), $this->key);
+            $release = function (string $snapshot) use ($snapshots, $id, &$result): void {
+                if ($snapshot !== '') {
+                    $freed = $snapshots->releaseUpdateSnapshot($snapshot, $id);
+                    $result['files'] += $freed['files'];
+                    $result['bytes'] += $freed['bytes'];
+                }
+            };
+            foreach ((array) scandir($directory) as $name) {
+                if (preg_match('/^entry-([0-9]+)$/D', (string) $name, $match) !== 1) {
+                    continue;
+                }
+                if (microtime(true) >= $deadline) {
+                    return $result;
+                }
+                $release((string) ($this->record($id, (int) $match[1])['snapshot'] ?? ''));
+                self::removeFile($directory . '/' . $name, $result);
+            }
+            foreach ([$state['file']['snapshot'] ?? '', $state['zip_snapshot'] ?? '', $state['rollback_zip'] ?? ''] as $snapshot) {
+                $release((string) $snapshot);
+            }
+            if (!$this->discardZipWorkspace($id, $deadline)) {
+                return $result;
+            }
+            $last = basename($this->storage->sensitiveFile($directory . '/state.json'));
+            foreach (array_diff((array) scandir($directory), ['.', '..', $last]) as $name) {
+                while (!self::discardCandidateEntry($directory . '/' . $name)) {
+                    if (microtime(true) >= $deadline) {
+                        return $result;
+                    }
+                }
+            }
+            self::removeFile($directory . '/' . $last, $result);
+            $result['done'] = @rmdir($directory);
+            $this->forget($id, $binding);
+        } catch (\RuntimeException $unavailable) {
+            // Another operation uses the package, or a copy belongs to another site. Keep the rest.
+            return $result;
+        } finally {
+            if (is_resource($lock)) {
+                fclose($lock);
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Remove captures that nothing on this site can use any more. Unclear ones stay.
+     *
+     * @param array<string,mixed> $referenced Capture IDs named by the restore points in this storage, as keys.
+     * @return array{captures:int,files:int,bytes:int,done:bool}
+     */
+    public function sweep(array $referenced, float $deadline): array
+    {
+        $result = ['captures' => 0, 'files' => 0, 'bytes' => 0, 'done' => true];
+        $root = $this->storage->baseDir() . '/jobs-v2/' . self::TYPE;
+        foreach (is_dir($root) && !is_link($root) ? (array) scandir($root) : [] as $name) {
+            if (preg_match('/^[a-f0-9]{64}$/D', (string) $name) !== 1 || is_link($root . '/' . $name)) {
+                continue;
+            }
+            if (microtime(true) >= $deadline) {
+                return ['done' => false] + $result;
+            }
+            $path = $this->storage->sensitiveFile($root . '/' . $name . '/state.json');
+            $raw = $path !== '' && is_file($path) && filesize($path) <= 1048576 ? file_get_contents($path) : false;
+            $id = is_string($raw) ? (Json::decodeArrayRaw($raw, 0)['job_id'] ?? '') : '';
+            if (!is_string($id) || !self::validId($id) || hash('sha256', $id) !== $name || isset($referenced[$id])) {
+                continue;
+            }
+            $state = $this->jobs->read(self::TYPE, $id);
+            $point = NativePackageRestore::linkedPoint($id);
+            $gone = $point !== '' && !file_exists($this->storage->baseDir() . '/restore-points/' . $point);
+            if (!is_array($state) || !self::olderThan($state, $gone ? self::UNUSED_AFTER : self::UNLINKED_AFTER) || ($point !== '' && !$gone)) {
+                continue;
+            }
+            $freed = $this->discard($id, $deadline);
+            $result['captures'] += $freed['done'] ? 1 : 0;
+            $result['files'] += $freed['files'];
+            $result['bytes'] += $freed['bytes'];
+        }
+
+        return $result;
+    }
+
+    /** Real size of the encrypted copies on the disk. Null when it cannot be counted before the deadline. */
+    public function storedBytes(string $id, float $deadline): ?int
+    {
+        try {
+            $directory = $this->directory($id);
+            $cache = $directory . '/stored-bytes';
+            $known = !is_link($cache) && is_file($cache) ? file_get_contents($cache) : '';
+            if (is_string($known) && preg_match('/^[0-9]{1,18}$/D', $known) === 1) {
+                return (int) $known;
+            }
+            $reference = $this->reference($id);
+            $snapshots = new TargetedFileSnapshot($this->storage, WordPressPaths::root(), $this->key);
+            $bytes = isset($reference['rollback_zip']) ? $snapshots->storedBytes((string) $reference['rollback_zip']['snapshot']) : 0;
+            for ($index = 0; $index < $reference['entries']; $index++) {
+                if (microtime(true) >= $deadline) {
+                    return null;
+                }
+                $bytes += (int) filesize($directory . '/entry-' . $index)
+                    + $snapshots->storedBytes((string) ($this->record($id, $index)['snapshot'] ?? ''));
+            }
+            // A finished capture never changes.
+            if (($this->jobs->read(self::TYPE, $id)['status'] ?? '') === 'completed') {
+                @file_put_contents($cache, (string) $bytes, LOCK_EX);
+                @chmod($cache, 0600);
+            }
+
+            return $bytes;
+        } catch (\Throwable $unavailable) {
+            return null;
+        }
+    }
+
+    private static function olderThan(array $state, int $seconds): bool
+    {
+        $updated = strtotime((string) ($state['updated_at'] ?? ''));
+
+        return is_int($updated) && $updated < time() - $seconds;
+    }
+
+    private static function removeFile(string $path, array &$result): void
+    {
+        $size = is_file($path) ? (int) filesize($path) : 0;
+        if (!@unlink($path)) {
+            throw new \RuntimeException('An old update copy could not be removed.');
+        }
+        ++$result['files'];
+        $result['bytes'] += $size;
+    }
+
+    private function forget(string $id, string $binding): void
+    {
+        if ($binding !== '' && get_option($binding, '') === $id) {
+            delete_option($binding);
+        }
+        delete_option('shieldx_native_package_point_' . $id);
+        wp_clear_scheduled_hook(self::HOOK, [$id]);
     }
 
     /** Authenticate captured paths against the staged release and the current core writer. */

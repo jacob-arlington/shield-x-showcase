@@ -2713,6 +2713,70 @@ final class MinimalWafTest extends TestCase
         }
     }
 
+    /**
+     * Issue 1386: random bytes of a picture match attack patterns. Only a proved upload of a proved picture is not read as text.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testIssue1386RawMediaUploadsAreReadAsPicturesOnlyWhenProved(): void
+    {
+        eval('function rest_get_url_prefix() { return "wp-json"; }
+            function user_can($id, $cap) { return $cap === "upload_files" && (int) $id === 5; }
+            function remove_filter($hook, $callback, $priority = 10) { unset($GLOBALS["shieldx_test_filter_callbacks"][$hook]); return true; }
+            function __return_true() { return true; }
+            function wp_validate_application_password($user) { return apply_filters("application_password_is_api_request", false) ? ($GLOBALS["shieldx_test_app_user"] ?? $user) : $user; }');
+        $settings = new WafSettings(['mode' => 'enforce']);
+        $waf = new MinimalWaf(null, $settings);
+        $attack = "\n1' union select user_pass from wp_users where 1=1 -- ";
+        $jpeg = "\xFF\xD8\xFF\xE0" . str_repeat("\x01\x9C", 40) . $attack . str_repeat("\xE1\x02", 40);
+        $blocked = function (string $body, array $server = [], array $get = [], array $post = []) use ($settings, $waf): bool {
+            $_GET = $get;
+            $request = $this->requestWithRawBody($server + ['REQUEST_URI' => '/wp-json/wp/v2/media', 'CONTENT_TYPE' => 'image/jpeg'], $body, $settings, $post);
+            self::assertFalse(isset($GLOBALS['shieldx_test_filter_callbacks']['application_password_is_api_request']));
+
+            return $waf->evaluate($request)['action'] === 'block';
+        };
+
+        $GLOBALS['shieldx_test_current_user_id'] = 0;
+        $GLOBALS['shieldx_test_app_user'] = 5;
+        self::assertFalse($blocked($jpeg));
+        self::assertFalse($blocked($jpeg, ['REQUEST_URI' => '/index.php/wp-json/wp/v2/media/']));
+        self::assertFalse($blocked($jpeg, ['REQUEST_URI' => '/index.php?rest_route=/wp/v2/media'], ['rest_route' => '/wp/v2/media']));
+        self::assertFalse($blocked("\x89PNG\r\n\x1A\n" . $attack, ['CONTENT_TYPE' => 'image/png']));
+        self::assertFalse($blocked('RIFF' . "\x01\x02\x03\x04" . 'WEBPVP8 ' . $attack, ['CONTENT_TYPE' => 'image/webp']));
+
+        // The file itself does not prove to be a plain picture.
+        foreach ([
+            'magic' => [$attack], 'other magic' => [$jpeg, ['CONTENT_TYPE' => 'image/png']], 'text type' => [$jpeg, ['CONTENT_TYPE' => 'text/plain']],
+            'svg type' => ['<svg>' . $attack . '</svg>', ['CONTENT_TYPE' => 'image/svg+xml']], 'php' => [$jpeg . '<?php system($_GET["c"]);'], 'PHP' => [$jpeg . '<?PHP system(1);'],
+            'echo tag' => [$jpeg . '<?=`$_GET[0]`?>'], 'short tag' => [$jpeg . '<? system($_GET[0]);'], 'script' => [$jpeg . '<script>alert(1)</script>'], 'svg' => [$jpeg . '<svg onload=alert(1)>'],
+            'phar' => [$jpeg . '__HALT_COMPILER();'], 'php far behind' => [$jpeg . str_repeat("\x02", 1048576 - strlen($jpeg) - 3) . '<?php system($_GET["c"]);'],
+            // The request does not go to the media address.
+            'other route' => [$jpeg, ['REQUEST_URI' => '/wp-json/wp/v2/posts']], 'sub route' => [$jpeg, ['REQUEST_URI' => '/wp-json/wp/v2/media/7']], 'home' => [$jpeg, ['REQUEST_URI' => '/']],
+            'route in query' => [$jpeg, ['REQUEST_URI' => '/wp-json/wp/v2/media?rest_route=/wp/v2/posts'], ['rest_route' => '/wp/v2/posts']],
+            'method in query' => [$jpeg, ['REQUEST_URI' => '/wp-json/wp/v2/media?_method=PUT'], ['_method' => 'PUT']],
+            'method header' => [$jpeg, ['HTTP_X_HTTP_METHOD_OVERRIDE' => 'PUT']], 'put' => [$jpeg, ['REQUEST_METHOD' => 'PUT']],
+            'attack in query' => [$jpeg, ['REQUEST_URI' => '/wp-json/wp/v2/media?x=' . rawurlencode(trim($attack))], ['x' => trim($attack)]],
+            'attack in header' => [$jpeg, ['HTTP_X_TEST' => '<script>alert(1)</script>']],
+        ] as $name => $case) {
+            self::assertTrue($blocked(...$case), $name);
+        }
+
+        // Nobody proved who is asking.
+        foreach ([0, 9, null] as $user) {
+            $GLOBALS['shieldx_test_app_user'] = $user;
+            self::assertTrue($blocked($jpeg), (string) json_encode($user));
+        }
+        $GLOBALS['shieldx_test_current_user_id'] = 5;
+        self::assertTrue($blocked($jpeg));
+        $GLOBALS['shieldx_test_valid_nonces'] = ['wp_rest' => 'good'];
+        self::assertTrue($blocked($jpeg, ['HTTP_X_WP_NONCE' => 'bad']));
+        self::assertFalse($blocked($jpeg, ['HTTP_X_WP_NONCE' => 'good']));
+        $GLOBALS['shieldx_test_current_user_id'] = 9;
+        self::assertTrue($blocked($jpeg, ['HTTP_X_WP_NONCE' => 'good']));
+    }
+
     /** Issue 1341: an ordinary form or checkout that needs several decoded copies stays within the check limit. */
     public function testIssue1341AdLinkFormsAndCheckoutsStayWithinTheCheckLimit(): void
     {

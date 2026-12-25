@@ -3999,7 +3999,7 @@ final class MaintenanceTest extends TestCase
             $root,
             $settings,
             new FileTypeSettings([
-                FileTypeSettings::CONTEXT_BACKUP => array_merge(FileTypeSettings::defaultTypes(), ['jpg']),
+                FileTypeSettings::CONTEXT_BACKUP => array_merge(FileTypeSettings::defaultTypes(FileTypeSettings::CONTEXT_BACKUP), ['jpg']),
             ])
         );
         $base = $withMedia->create('isolated-policy-base', [], 7, true);
@@ -4036,7 +4036,7 @@ final class MaintenanceTest extends TestCase
         return ['new capture' => [false], 'existing chain' => [true]];
     }
 
-    private function restorePlanFixture(int $retention = 1): array
+    private function restorePlanFixture(int $retention = 1, bool $wholeSite = false): array
     {
         $root = $this->baseDir . '/site';
         $target = $root . '/wp-content/plugins/demo';
@@ -4044,7 +4044,7 @@ final class MaintenanceTest extends TestCase
         $storage = new FileStorage($this->baseDir . '/backups');
         $storage->ensure();
         $wpdb = new MaintenanceFakeWpdb();
-        $policy = new RestorePointSettings(['default_paths' => [$target], 'retention_count' => $retention]);
+        $policy = new RestorePointSettings(['default_paths' => $wholeSite ? [] : [$target], 'retention_count' => $retention]);
         $manager = new RestorePointManager($storage, new DatabaseBackupManager($wpdb, $storage), $root, $policy);
         return [$manager, $target, $wpdb];
     }
@@ -4291,6 +4291,505 @@ final class MaintenanceTest extends TestCase
         self::assertSame('image', file_get_contents($target . "/r\xE9sum\xE9/caf\xE9.jpg"));
     }
 
+    public function testOrdinaryPointHoldsTheWholeSiteAndRepairsABrokenPlugin(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(3, true);
+        $theme = $this->baseDir . '/site/wp-content/themes/plain';
+        mkdir($theme, 0777, true);
+        file_put_contents($this->baseDir . '/site/wp-config.php', 'secret');
+        file_put_contents($target . '/one.php', 'healthy');
+        file_put_contents($theme . '/functions.php', 'old theme');
+        $first = $manager->create('manual');
+        self::assertTrue($first['ok'], $first['message']);
+        $manifest = $this->restoreManifest($first['path']);
+        self::assertSame('full_site', $manifest['snapshot_scope']);
+        self::assertSame(['wp-content/plugins/demo/one.php', 'wp-content/themes/plain/functions.php'], array_keys($manifest['file_index']));
+        self::assertTrue($manager->recoveryReady($first['restore_id']));
+
+        file_put_contents($theme . '/functions.php', 'new theme');
+        $second = $manager->create('scheduled_restore_point');
+        $manifest = $this->restoreManifest($second['path']);
+        self::assertSame($first['restore_id'], $manifest['base_restore_id']);
+        self::assertSame(['wp-content/themes/plain/functions.php'], array_column($manifest['files'], 'relative_path'));
+
+        file_put_contents($target . '/one.php', '<?php broken');
+        self::assertTrue($manager->restore($second['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('healthy', file_get_contents($target . '/one.php'));
+        self::assertSame('new theme', file_get_contents($theme . '/functions.php'));
+    }
+
+    public function testOldPointWithOnlyCriticalFilesIsNotAFullBackup(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(3, true);
+        file_put_contents($this->baseDir . '/site/index.php', 'original');
+        file_put_contents($target . '/one.php', 'plugin');
+        $storage = new FileStorage($this->baseDir . '/backups');
+        $old = new RestorePointManager($storage, new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage), $this->baseDir . '/site',
+            new RestorePointSettings(['default_paths' => $manager->defaultCriticalPaths()]));
+        $point = $old->create('scheduled_restore_point');
+        // Version 2.7.16 marked these few files as the full site.
+        $manifest = ['snapshot_scope' => 'full_site'] + $this->restoreManifest($point['path']);
+        $write = new ReflectionMethod($manager, 'writeManifest');
+        if (PHP_VERSION_ID < 80100) {
+            $write->setAccessible(true);
+        }
+        self::assertTrue($write->invoke($manager, $point['restore_id'], $manifest));
+
+        self::assertSame('important_files', $manager->recent(1)[0]['snapshot_scope']);
+        self::assertSame('important_files', $manager->details($point['restore_id'])['snapshot_scope']);
+        self::assertFalse($manager->recoveryReady($point['restore_id']));
+        $full = $manager->create('manual');
+        self::assertSame('', $this->restoreManifest($full['path'])['base_restore_id']);
+        self::assertTrue($manager->recoveryReady($full['restore_id']));
+        file_put_contents($this->baseDir . '/site/index.php', 'broken');
+        self::assertTrue($manager->restore($point['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('original', file_get_contents($this->baseDir . '/site/index.php'));
+    }
+
+    /** Issue 1373: a new kind of file needs a new baseline, and a restore never touches kinds that are not in the point. */
+    public function testAddedFileTypeStartsANewBaselineAndRestoreKeepsOtherKinds(): void
+    {
+        [, $target, $wpdb] = $this->restorePlanFixture(3, true);
+        $storage = new FileStorage($this->baseDir . '/backups');
+        $make = function (array $types) use ($storage, $wpdb): RestorePointManager {
+            return new RestorePointManager($storage, new DatabaseBackupManager($wpdb, $storage), $this->baseDir . '/site',
+                new RestorePointSettings(['retention_count' => 9]), new FileTypeSettings(['backup' => $types]));
+        };
+        foreach (['a.php', 'style.css', 'photo.jpg', 'gone.jpg'] as $name) {
+            file_put_contents($target . '/' . $name, 'first ' . $name);
+        }
+        $old = $make(FileTypeSettings::defaultTypes())->create('manual', [], 7, false);
+        $new = $make(FileTypeSettings::defaultTypes('backup'));
+        $full = $new->create('manual', [], 7, false);
+        $manifest = $this->restoreManifest($full['path']);
+        self::assertSame('full', $manifest['snapshot_mode']);
+        self::assertContains('css', $manifest['file_type_policy']['selected']);
+        file_put_contents($target . '/style.css', 'second');
+        $next = $new->create('manual', [], 7, false);
+        self::assertSame($full['restore_id'], $this->restoreManifest($next['path'])['base_restore_id']);
+
+        // The older point does not know the stylesheet or the pictures, so its restore leaves them alone.
+        foreach ([[$old, 'second'], [$full, 'first style.css'], [$next, 'second']] as [$point, $style]) {
+            file_put_contents($target . '/a.php', 'broken');
+            file_put_contents($target . '/photo.jpg', 'edited');
+            self::assertTrue($new->restore($point['restore_id'], 7, ['include_database' => false])['ok']);
+            self::assertSame(['first a.php', $style, 'edited', 'first gone.jpg'], array_map(static function (string $name) use ($target): string {
+                return (string) file_get_contents($target . '/' . $name);
+            }, ['a.php', 'style.css', 'photo.jpg', 'gone.jpg']));
+        }
+        self::assertNotContains('css', $new->listedPoint($old['restore_id'])['file_types']);
+        self::assertStringContainsString('CSS', RestorePointManager::coverageNotice($new->listedPoint($old['restore_id'])));
+        self::assertStringNotContainsString('CSS', RestorePointManager::coverageNotice($new->details($next['restore_id'])));
+    }
+
+    /** Issue 1373: a copy without wp-content is not a full site point. */
+    public function testSiteWithContentOutsideTheMainFolderIsNotCalledAFullSitePoint(): void
+    {
+        mkdir($this->baseDir . '/html', 0777, true);
+        mkdir($this->baseDir . '/shared/plugins/demo', 0777, true);
+        file_put_contents($this->baseDir . '/html/index.php', 'front');
+        file_put_contents($this->baseDir . '/shared/plugins/demo/demo.php', 'demo');
+        $base = str_replace('\\', '/', (string) realpath($this->baseDir));
+        $contents = [$base . '/shared' => ['index.php']];
+        if (@symlink($base . '/shared', $base . '/html/wp-content')) {
+            $contents[$base . '/html/wp-content'] = ['index.php'];
+        }
+        foreach ($contents as $content => $files) {
+            $output = [];
+            exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, dirname(__DIR__) . '/fixtures/outside-content-site.php', $base, $content])) . ' 2>&1', $output, $code);
+            self::assertSame(0, $code, implode("\n", $output));
+            $seen = json_decode((string) end($output), true);
+            self::assertSame([$content], $seen['outside'], implode("\n", $output));
+            foreach (['default', 'full'] as $kind) {
+                self::assertSame('important_files', $seen[$kind]['scope']);
+                self::assertSame('important_files', $seen[$kind]['old'], 'A point of 2.7.16 has the wrong name.');
+                self::assertSame([true, true, false], $seen[$kind]['whole'], 'Also a point of 2.7.16 has the whole site folder.');
+                self::assertStringContainsString('not a full site backup', $seen[$kind]['message']);
+                self::assertStringContainsString($content, $seen[$kind]['notice']);
+            }
+            self::assertSame($files, $seen['full']['files']);
+            self::assertSame('important_files', $seen['catalog']);
+            self::assertSame('full_site', $seen['elsewhere'], 'Another folder says nothing about this site.');
+        }
+        @unlink($this->baseDir . '/html/wp-content');
+    }
+
+    public static function spaceScenarios(): array
+    {
+        return ['known before the copy' => [0], 'found during the copy' => [3]];
+    }
+
+    /** @dataProvider spaceScenarios */
+    public function testSiteThatDoesNotFitIsSavedUnderAnHonestName(int $roomyAnswers): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(3, true);
+        file_put_contents($this->baseDir . '/site/index.php', 'front');
+        for ($i = 0; $i < 30; ++$i) {
+            file_put_contents($target . '/f' . $i . '.php', str_repeat('x', 100));
+        }
+        $answers = 0;
+        $GLOBALS['shieldx_test_filter_callbacks']['shieldx_backup_free_bytes'] = [['callback' => static function () use (&$answers, $roomyAnswers): int {
+            return ++$answers <= $roomyAnswers ? PHP_INT_MAX : 1000000;
+        }, 'accepted_args' => 1]];
+        try {
+            $small = $manager->create('scheduled_restore_point');
+        } finally {
+            unset($GLOBALS['shieldx_test_filter_callbacks']['shieldx_backup_free_bytes']);
+        }
+        self::assertSame('completed', $small['status'], $small['message']);
+        self::assertTrue($small['space_limited']);
+        self::assertStringContainsString('Not enough free disk space', $small['message']);
+        $manifest = $this->restoreManifest($small['path']);
+        self::assertSame('important_files', $manifest['snapshot_scope']);
+        self::assertFalse($manifest['whole_folder']);
+        self::assertNotEmpty($manifest['database_backup']['backup_id']);
+        self::assertSame(['front'], array_map('file_get_contents', array_values(array_filter(array_map(static function (array $file) use ($small): string {
+            return $file['backup_path'] === '' ? '' : $small['path'] . '/files/' . $file['backup_path'];
+        }, $manifest['files'])))));
+        self::assertDirectoryDoesNotExist($small['path'] . '/files/wp-content/plugins');
+        self::assertFalse($manager->recoveryReady($small['restore_id']));
+
+        $full = $manager->create('scheduled_restore_point');
+        self::assertFalse($full['space_limited']);
+        self::assertTrue($this->restoreManifest($full['path'])['whole_folder']);
+        self::assertTrue($manager->recoveryReady($full['restore_id']));
+    }
+
+    public function testExplicitFullBackupIsNeverReplacedByASmallOne(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(3, true);
+        file_put_contents($target . '/one.php', 'plugin');
+        $GLOBALS['shieldx_test_filter_callbacks']['shieldx_backup_free_bytes'] = [['callback' => static function (): int { return 0; }, 'accepted_args' => 1]];
+        try {
+            $full = $manager->create('manual_full', [], 7, true, true);
+        } finally {
+            unset($GLOBALS['shieldx_test_filter_callbacks']['shieldx_backup_free_bytes']);
+        }
+        self::assertSame('full_site', $this->restoreManifest($full['path'])['snapshot_scope']);
+        self::assertFalse($full['space_limited']);
+    }
+
+    public function testScheduledRunUsesItsTimeAndReportsAFullDisk(): void
+    {
+        $GLOBALS['shieldx_test_options'] = $GLOBALS['shieldx_test_cron_events'] = $GLOBALS['shieldx_test_cron_mutations'] = $GLOBALS['shieldx_test_transients'] = [];
+        try {
+            [$manager, $target] = $this->restorePlanFixture(3, true);
+            for ($i = 0; $i < 1200; ++$i) {
+                file_put_contents($target . '/f' . $i . '.php', 'x');
+            }
+            $settings = new ScheduledRestorePointSettings(['enabled' => true, 'include_database' => false]);
+            $run = (new ScheduledRestorePointRunner($manager, $settings))->run(false);
+            self::assertSame('completed', $run['status']);
+            self::assertSame(1200, $run['files']);
+            self::assertSame(0, $run['warning_count']);
+
+            file_put_contents($target . '/f1.php', 'changed');
+            $GLOBALS['shieldx_test_filter_callbacks']['shieldx_backup_free_bytes'] = [['callback' => static function (): int { return 1000; }, 'accepted_args' => 1]];
+            $run = (new ScheduledRestorePointRunner($manager, $settings))->run(false);
+            self::assertSame('completed', $run['status']);
+            self::assertSame(1, $run['warning_count']);
+            self::assertStringContainsString('Not enough free disk space', $run['warning_details'][0]);
+        } finally {
+            unset($GLOBALS['shieldx_test_filter_callbacks']['shieldx_backup_free_bytes'], $GLOBALS['shieldx_test_options'],
+                $GLOBALS['shieldx_test_cron_events'], $GLOBALS['shieldx_test_cron_mutations'], $GLOBALS['shieldx_test_transients']);
+        }
+    }
+
+    /** @return array{0:FileStorage,1:callable} A real storage folder, and a writer for signed test points. */
+    private function changePointFixture(): array
+    {
+        $_SERVER['DOCUMENT_ROOT'] = rtrim((string) ABSPATH, '/');
+        define('SHIELDX_STORAGE_DIR', $this->baseDir . '/shield-x-data');
+        $GLOBALS['wpdb'] = new class () {
+            public $options = 'wp_options';
+            public $prefix = 'wp_';
+            public $dbname = 'test';
+            public $last_error = '';
+            public function prepare(string $query, ...$args): string
+            {
+                return $query;
+            }
+            public function get_var(string $query): string
+            {
+                return '1';
+            }
+            public function __call(string $name, array $arguments)
+            {
+                return [];
+            }
+        };
+        $GLOBALS['shieldx_test_options'] = $GLOBALS['shieldx_test_transients'] = [];
+        mkdir($this->baseDir, 0700, true);
+        $storage = FileStorage::fromWordPress();
+        $storage->ensure();
+        $write = function (string $id, array $extra) use ($storage): void {
+            $manager = new RestorePointManager($storage, new DatabaseBackupManager(null, $storage));
+            $method = new ReflectionMethod($manager, 'writeManifest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            self::assertTrue($method->invoke($manager, $id, $extra + ['restore_id' => $id, 'snapshot_mode' => 'full', 'base_restore_id' => '']));
+        };
+        return [$storage, $write];
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testUpdatePointsNeverUseUpTheNumberOfFullBackups(): void
+    {
+        [$storage, $write] = $this->changePointFixture();
+        // One fixed time: the names are used again after the cleanup, which can be in the next second.
+        $now = time();
+        $day = static function (int $age, string $letter) use ($now): string {
+            return 'restore-' . gmdate('Ymd-His', $now - $age * 86400) . '-' . str_repeat($letter, 32);
+        };
+        $full = ['snapshot_scope' => 'full_site', 'full_root_export' => true, 'files_count' => 5];
+        foreach ([90, 80, 70] as $age) {
+            $write($day($age, 'a'), $full);
+        }
+        for ($age = 1; $age <= 25; ++$age) {
+            $write($day($age, 'b'), ['snapshot_scope' => 'setup_changes', 'snapshot_mode' => 'targeted', 'scope_status' => 'sealed', 'scope_events' => ['status' => 'unchanged']]);
+        }
+        $count = static function (string $letter) use ($storage): int {
+            return count(glob($storage->baseDir() . '/restore-points/restore-*-' . str_repeat($letter, 32)));
+        };
+        $prune = static function (array $policy) use ($storage): void {
+            $manager = new RestorePointManager($storage, new DatabaseBackupManager(null, $storage), '', new RestorePointSettings($policy));
+            $method = new ReflectionMethod($manager, 'enforceRetention');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $method->invoke($manager);
+        };
+        $prune(['retention_mode' => 'unlimited']);
+        self::assertSame([3, 25], [$count('a'), $count('b')]);
+        $prune(['retention_mode' => 'count', 'retention_count' => 2]);
+        self::assertSame([2, 20], [$count('a'), $count('b')]);
+        self::assertDirectoryExists($storage->baseDir() . '/restore-points/' . $day(1, 'b'));
+        self::assertDirectoryDoesNotExist($storage->baseDir() . '/restore-points/' . $day(25, 'b'));
+    }
+
+    /**
+     * Issue 1374: whatever the limit is, the newest usable point of everything stays, with the points that it needs.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testLocalLimitAlwaysLeavesTheNewestUsablePoints(): void
+    {
+        require_once dirname(__DIR__) . '/fixtures/retention-inventories.php';
+        [$storage] = $this->changePointFixture();
+        $root = $this->baseDir . '/wordpress';
+        $demo = $root . '/wp-content/plugins/demo';
+        mkdir($demo, 0777, true);
+        file_put_contents($demo . '/one.php', 'one');
+        $manager = static function (array $policy) use ($storage, $root): RestorePointManager {
+            return new RestorePointManager($storage, new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage), $root, new RestorePointSettings($policy));
+        };
+        $call = static function (RestorePointManager $on, string $method, ...$arguments) {
+            $reflection = new ReflectionMethod($on, $method);
+            if (PHP_VERSION_ID < 80100) {
+                $reflection->setAccessible(true);
+            }
+            return $reflection->invokeArgs($on, $arguments);
+        };
+        $samples = [];
+        foreach (['site' => $root, 'small' => $demo] as $kind => $path) {
+            foreach ([false, true] as $database) {
+                $made = $manager(['include_database' => $database, 'default_paths' => [$path]])->create($kind, [], 7, $database, $kind === 'site');
+                self::assertTrue($made['ok'], $made['message']);
+                $samples[$kind][(int) $database] = [$made['restore_id'], $this->restoreManifest($made['path'])];
+                // Without it, the next sample is a full copy too.
+                is_dir($this->baseDir . '/samples') || mkdir($this->baseDir . '/samples');
+                rename($made['path'], $this->baseDir . '/samples/' . $made['restore_id']);
+            }
+        }
+        // Up to 2.7.16 a small point was marked as a full site.
+        $samples['old'] = $samples['small'];
+        $samples['database'] = $samples['space'] = $samples['selected'] = $samples['small'];
+        $samples['folder'] = $samples['site'];
+        $points = $storage->baseDir() . '/restore-points/';
+        $call($manager([]), 'removePath', $points);
+        foreach (shieldx_test_retention_inventories(['site', 'folder', 'small', 'space', 'selected', 'old', 'database', 'change'], ['cut', 'failed', 'pending'], 160) as $name => [$policy, $list, $left]) {
+            mkdir($points, 0700, true);
+            $ids = [];
+            foreach ($list as $key => [$age]) {
+                $ids[$key] = 'restore-' . gmdate('Ymd-His', time() - (int) ($age * 86400)) . '-' . md5($key);
+            }
+            foreach ($list as $key => [$age, $kind, $database, $base, $state]) {
+                $id = $ids[$key];
+                if ($kind === 'change') {
+                    $manifest = ['snapshot_scope' => 'setup_changes', 'snapshot_mode' => 'targeted', 'scope_status' => 'sealed', 'scope_events' => ['status' => 'unchanged']];
+                } else {
+                    [$sample, $manifest] = $samples[$kind][(int) $database];
+                    $manifest = json_decode(str_replace($sample, $id, (string) json_encode($manifest)), true);
+                    $manifest = ['truncated' => $state === 'cut', 'snapshot_mode' => $base === '' ? 'full' : 'incremental', 'base_restore_id' => $base === '' ? '' : $ids[$base],
+                        'created_us' => ''] + $manifest;
+                    if ($kind === 'old') {
+                        $manifest['snapshot_scope'] = 'full_site';
+                    }
+                    $manifest = (['folder' => ['snapshot_scope' => 'important_files', 'folders_outside' => ['/srv/uploads']],
+                        'space' => ['space_limited' => ['free_bytes' => 9]], 'selected' => ['snapshot_scope' => 'selected_paths']][$kind] ?? []) + $manifest;
+                    if (!$database) {
+                        // Up to 2.7.16 these facts were not recorded.
+                        unset($manifest['whole_folder'], $manifest['site_proof']);
+                    }
+                    if ($kind === 'database') {
+                        $manifest = ['files' => [], 'hashes_count' => 0, 'files_count' => 0] + $manifest;
+                    }
+                    foreach ($manifest['files'] as $file) {
+                        $target = $points . $id . '/files/' . $file['backup_relative_path'];
+                        is_dir(dirname($target)) || mkdir(dirname($target), 0700, true);
+                        copy($this->baseDir . '/samples/' . $sample . '/files/' . $file['backup_relative_path'], $target);
+                    }
+                }
+                $manifest = ['restore_id' => $id] + $manifest;
+                unset($manifest['manifest_hmac']);
+                if (in_array($state, ['failed', 'pending'], true)) {
+                    is_dir($points . $id) || mkdir($points . $id, 0700, true);
+                    $job = ['restore_id' => $id, 'status' => $state === 'failed' ? 'failed' : 'running', 'manifest' => $manifest];
+                    $job['job_checksum'] = $call($manager([]), 'jobChecksum', $job);
+                    file_put_contents($storage->sensitiveFile($points . $id . '/job.json', true), json_encode($job, JSON_UNESCAPED_SLASHES));
+                } else {
+                    self::assertTrue($call($manager([]), 'writeManifest', $id, $manifest));
+                }
+            }
+            $on = $manager($policy);
+            $call($on, 'pruneByRetentionPolicy');
+            $kept = array_keys(array_filter($ids, static function (string $id) use ($points): bool {
+                return is_dir($points . $id);
+            }));
+            sort($kept);
+            self::assertSame([], array_diff(shieldx_test_retention_best($list), $kept), 'The best copy is gone. ' . $name . ' ' . json_encode([$policy, $list]));
+            self::assertSame($left, $kept, $name . ' ' . json_encode([$policy, $list]));
+            $call($on, 'removePath', $points);
+        }
+        // Damaged copies never replace a good older point.
+        $day = static function (int $age): string {
+            return 'restore-' . gmdate('Ymd-His', time() - $age * 86400) . '-' . str_repeat((string) ($age % 10), 32);
+        };
+        [$sample, $manifest] = $samples['small'][0];
+        foreach ([44, 43, 42] as $age) {
+            $file = $manifest['files'][0]['backup_relative_path'];
+            mkdir(dirname($points . $day($age) . '/files/' . $file), 0700, true);
+            file_put_contents($points . $day($age) . '/files/' . $file, $age === 42 ? 'damaged' : file_get_contents($this->baseDir . '/samples/' . $sample . '/files/' . $file));
+            $copy = json_decode(str_replace($sample, $day($age), (string) json_encode($manifest)), true);
+            unset($copy['manifest_hmac']);
+            self::assertTrue($call($manager([]), 'writeManifest', $day($age), $copy));
+        }
+        $call($manager(['retention_mode' => 'days', 'retention_days' => 30]), 'pruneByRetentionPolicy');
+        self::assertSame([false, true, true], array_map(static function (int $age) use ($points, $day): bool {
+            return is_dir($points . $day($age));
+        }, [44, 43, 42]));
+    }
+
+    /** One finished package capture with an encrypted copy, as an update leaves it. */
+    private function storedCapture(FileStorage $storage, string $id, int $age, array $extra = []): string
+    {
+        $key = (string) wp_salt('auth');
+        $source = \ShieldX\Support\WordPressPaths::root() . '/composer.json';
+        $snapshots = new \ShieldX\Maintenance\TargetedFileSnapshot($storage, dirname($source), $key);
+        $snapshot = $snapshots->start('composer.json')['id'];
+        while ($snapshots->step($snapshot)['status'] !== 'ready') {
+            continue;
+        }
+        $snapshots->pinUpdateManifest($snapshot, $id);
+        $jobs = new \ShieldX\Storage\ResumableJobStore($storage);
+        $directory = $storage->baseDir() . '/jobs-v2/native-package/' . hash('sha256', $id);
+        self::assertNotEmpty($jobs->start('native-package', $id, $extra + ['status' => 'completed', 'phase' => 'verified', 'items_completed' => 1,
+            'binding' => 'shieldx_package_capture_x' . $id, 'chain' => str_repeat('a', 64), 'old' => 'demo', 'new' => 'demo', 'file' => null,
+            'scope' => ['base' => 'wp-content/plugins', 'label' => 'plugin/demo']]));
+        $record = \ShieldX\Support\CryptoBox::protect(wp_json_encode(['index' => 0, 'snapshot' => $snapshot]), $key, 'package/' . $id . '/0');
+        file_put_contents($directory . '/entry-0', $record);
+        // Age the signed state the way the store writes it.
+        $state = $jobs->read('native-package', $id);
+        $state['updated_at'] = gmdate('c', time() - $age);
+        $sign = new ReflectionMethod($jobs, 'stateChecksum');
+        $save = new ReflectionMethod($jobs, 'writeState');
+        if (PHP_VERSION_ID < 80100) {
+            $sign->setAccessible(true);
+            $save->setAccessible(true);
+        }
+        $state['checksum'] = $sign->invoke($jobs, $state);
+        self::assertTrue($save->invoke($jobs, 'native-package', $id, $state));
+        self::assertDirectoryExists($storage->baseDir() . '/restore-points/targeted-files/' . $snapshot);
+        return $snapshot;
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testDeletedUpdatePointRemovesItsEncryptedCopiesOnlyWhenUnused(): void
+    {
+        [$storage, $write] = $this->changePointFixture();
+        $capture = 'update-' . str_repeat('1', 32);
+        $snapshot = $this->storedCapture($storage, $capture, 60);
+        $copies = $storage->baseDir() . '/restore-points/targeted-files/' . $snapshot;
+        $job = $storage->baseDir() . '/jobs-v2/native-package/' . hash('sha256', $capture);
+        $ids = [];
+        foreach (['a', 'b'] as $letter) {
+            $ids[] = $id = 'restore-20261201-000000-' . str_repeat($letter, 32);
+            $write($id, ['snapshot_scope' => 'setup_changes', 'snapshot_mode' => 'targeted', 'scope_status' => 'sealed', 'scope_events' => ['status' => 'unchanged'],
+                'scope_package_update' => ['package' => 'plugin/demo', 'stream' => ['job_id' => $capture]]]);
+        }
+        update_option('shieldx_native_package_point_' . $capture, $ids[1]);
+        $manager = new RestorePointManager($storage, new DatabaseBackupManager(null, $storage));
+        $size = $manager->recent(5)[0]['encrypted_bytes'];
+        self::assertGreaterThan(filesize(\ShieldX\Support\WordPressPaths::root() . '/composer.json'), $size);
+
+        self::assertTrue($manager->deleteById($ids[0])['ok']);
+        self::assertDirectoryExists($copies);
+        update_option('shieldx_setup_scope_restore', ['restore_id' => 'other', 'status' => 'paused']);
+        self::assertFalse($manager->cleanupUnusedCopies()['ok']);
+        delete_option('shieldx_setup_scope_restore');
+
+        $deleted = $manager->deleteById($ids[1]);
+        self::assertTrue($deleted['ok'], $deleted['message']);
+        self::assertGreaterThanOrEqual($size, $deleted['deleted_bytes']);
+        self::assertDirectoryDoesNotExist($copies);
+        self::assertDirectoryDoesNotExist($job);
+        self::assertFalse(get_option('shieldx_native_package_point_' . $capture));
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testCleanupRemovesOnlyProvablyUnusedUpdateCopies(): void
+    {
+        [$storage, $write] = $this->changePointFixture();
+        $gone = 'restore-20261201-000000-' . str_repeat('c', 32);
+        $kept = 'restore-20261202-000000-' . str_repeat('d', 32);
+        $captures = [];
+        foreach (['orphan' => 3 * 86400, 'recent' => 3600, 'unlinked' => 3 * 86400, 'unfinished' => 3 * 86400, 'used' => 90 * 86400] as $name => $age) {
+            $id = 'update-' . md5($name);
+            $snapshot = $this->storedCapture($storage, $id, $age, $name === 'unfinished' ? ['status' => 'running'] : []);
+            $captures[$name] = $storage->baseDir() . '/restore-points/targeted-files/' . $snapshot;
+            if ($name !== 'unlinked') {
+                update_option('shieldx_native_package_point_' . $id, $gone);
+            }
+        }
+        $write($kept, ['snapshot_scope' => 'setup_changes', 'snapshot_mode' => 'targeted', 'scope_status' => 'sealed', 'scope_events' => ['status' => 'unchanged'],
+            'scope_package_update' => ['package' => 'plugin/demo', 'stream' => ['job_id' => 'update-' . md5('used')]]]);
+        $manager = new RestorePointManager($storage, new DatabaseBackupManager(null, $storage));
+        // A download from Drive can install copies before its restore point is visible.
+        $download = $storage->baseDir() . '/restore-points/.scope-download-' . $gone;
+        mkdir($download);
+        $manager->cleanupUnusedCopies();
+        self::assertDirectoryExists($captures['orphan']);
+        rmdir($download);
+
+        $result = $manager->cleanupUnusedCopies();
+        self::assertSame(1, $result['captures']);
+        self::assertDirectoryDoesNotExist($captures['orphan']);
+        foreach (['recent', 'unlinked', 'unfinished', 'used'] as $name) {
+            self::assertDirectoryExists($captures[$name], $name);
+        }
+    }
+
     /** @return array<int,array<string,mixed>> */
     private function storedPoints(RestorePointManager $manager): array
     {
@@ -4328,7 +4827,7 @@ final class MaintenanceTest extends TestCase
 
     public function testNewFullPointThatIsNotFinishedKeepsTheOldChain(): void
     {
-        [$manager, $target] = $this->restorePlanFixture(2);
+        [$manager, $target] = $this->restorePlanFixture(2, true);
         for ($i = 0; $i < 25; ++$i) {
             file_put_contents($target . '/a' . $i . '.php', 'x');
         }
@@ -4604,6 +5103,46 @@ final class MaintenanceTest extends TestCase
         self::assertSame('saved', file_get_contents($path));
     }
 
+    /** The page header must not read a whole backup on every page. A restore still does. */
+    public function testPageStatusRemembersTheLastCompleteCheck(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(3, true);
+        file_put_contents($target . '/one.php', 'original');
+        $point = $manager->create('first', [], 7, true, true);
+        $id = $point['restore_id'];
+        self::assertTrue($manager->recoveryStatus($id));
+        $file = $point['path'] . '/files/' . $manager->completedLocalManifest($id)['files'][0]['backup_path'];
+        file_put_contents($file, 'modified');
+        self::assertTrue($manager->recoveryStatus($id));
+        self::assertFalse($manager->recoveryReady($id));
+        // The complete check also corrects what the page shows.
+        self::assertFalse($manager->recoveryStatus($id));
+        file_put_contents($file, 'original');
+        self::assertTrue($manager->recoveryReady($id));
+        self::assertTrue($manager->recoveryStatus($id));
+        // Drive keeps no empty folders. A point without changed files is still complete.
+        unlink($target . '/one.php');
+        file_put_contents($target . '/two.php', 'two');
+        $second = $manager->create('second');
+        $third = $manager->create('third');
+        self::assertSame('incremental', $this->restoreManifest($third['path'])['snapshot_mode']);
+        self::assertSame([], array_map('basename', glob($third['path'] . '/files/*')));
+        if (is_dir($third['path'] . '/files') && $third['path'] !== '') {
+            rmdir($third['path'] . '/files');
+        }
+        self::assertDirectoryDoesNotExist($third['path'] . '/files');
+        self::assertTrue($manager->recoveryReady($third['restore_id']));
+        self::assertTrue($manager->recoveryStatus($third['restore_id']));
+        self::assertTrue($manager->recoveryStatus($second['restore_id']));
+        $archive = dirname($point['path'], 2) . '/db-backups/' . $point['database_backup_id'] . '.zip';
+        self::assertFileExists($archive);
+        file_put_contents($archive, 'damaged');
+        self::assertFalse($manager->recoveryStatus($id));
+        unlink($archive);
+        self::assertFalse($manager->recoveryStatus($id));
+        self::assertFalse($manager->recoveryStatus('restore-20260101-000000-' . str_repeat('a', 32)));
+    }
+
     public function testRetentionVerifiesReplacementBeforePruningHealthyPoint(): void
     {
         [$manager, $target] = $this->restorePlanFixture(2);
@@ -4639,7 +5178,7 @@ final class MaintenanceTest extends TestCase
 
     public function testLimitedPointCannotReplaceLastRecoveryReadyBackup(): void
     {
-        [$manager, $target] = $this->restorePlanFixture(2);
+        [$manager, $target] = $this->restorePlanFixture(1);
         file_put_contents($target . '/one.php', 'original');
         $first = $manager->create('manual', [], 7, true, true);
         $limited = $manager->create('selected', [$target], 7, false);
@@ -4758,7 +5297,7 @@ final class MaintenanceTest extends TestCase
             self::assertTrue($manager->recoveryReady($first['restore_id']));
         }
         file_put_contents($target . '/one.php', 'new');
-        $replacement = $manager->create('scheduled_restore_point');
+        $replacement = $manager->create('scheduled_restore_point', [], 7, true, true);
         self::assertTrue($manager->recoveryReady($replacement['restore_id']));
         self::assertDirectoryDoesNotExist($first['path']);
     }
@@ -5713,7 +6252,7 @@ final class MaintenanceTest extends TestCase
         $storage->ensure();
         $target = $root . '/wp-content/plugins/demo';
         mkdir($target, 0777, true);
-        $settings = new RestorePointSettings(['default_paths' => [$target], 'allow_full_site_snapshots' => true]);
+        $settings = new RestorePointSettings(['default_paths' => [$root], 'allow_full_site_snapshots' => true]);
         $database = new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage);
         $manager = new RestorePointManager($storage, $database, $root, $settings);
         $empty = $manager->create('empty', [], 7, true);
@@ -6549,7 +7088,7 @@ final class MaintenanceTest extends TestCase
             $storage = new FileStorage($root . '/wp-content/uploads/.shield-x');
             $storage->ensure();
             mkdir($target, 0777, true);
-            for ($index = 0; $index < 505; $index++) {
+            for ($index = 0; $index < 2505; $index++) {
                 file_put_contents($target . '/file-' . str_pad((string) $index, 4, '0', STR_PAD_LEFT) . '.php', '<?php // stable');
             }
 
@@ -6566,7 +7105,8 @@ final class MaintenanceTest extends TestCase
                 'enabled' => true,
                 'include_database' => false,
             ]);
-            $runner = new ScheduledRestorePointRunner($manager, $settings);
+            // Without extra time, a tick runs one batch of at most 2500 files.
+            $runner = new ScheduledRestorePointRunner($manager, $settings, null, 0);
 
             $GLOBALS['shieldx_test_refused_writes'] = [ScheduledRestorePointRunner::PROGRESS_OPTION];
             try {
@@ -6594,7 +7134,7 @@ final class MaintenanceTest extends TestCase
             $second = $runner->run(false);
 
             self::assertSame('completed', $second['status']);
-            self::assertSame(505, $second['files']);
+            self::assertSame(2505, $second['files']);
             self::assertSame($first['restore_id'], $second['restore_id']);
             self::assertSame([], $manager->scheduledCheckpoint());
             self::assertArrayNotHasKey('shieldx_scheduled_restore_point_progress', $GLOBALS['shieldx_test_options']);
@@ -7043,7 +7583,7 @@ final class MaintenanceTest extends TestCase
             'max_files' => 1,
             'max_bytes' => 1048576,
             'retention_count' => 1,
-            'default_paths' => [$root . '/wp-content/plugins/demo'],
+            'default_paths' => [$root],
         ]);
         $manager = new RestorePointManager($storage, new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage), $root, $policy);
 
@@ -7061,6 +7601,99 @@ final class MaintenanceTest extends TestCase
         self::assertFalse($first['truncated']);
         self::assertCount(1, $recent);
         self::assertSame($second['restore_id'], $recent[0]['restore_id']);
+    }
+
+    /**
+     * Issue 1373: the site folder together with paths inside it is still the complete site.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testSiteFolderWithPathsInsideItIsACompleteBackup(): void
+    {
+        [$storage] = $this->changePointFixture();
+        $root = $this->baseDir . '/wordpress';
+        mkdir($root . '/wp-content/plugins/demo', 0777, true);
+        file_put_contents($root . '/index.php', 'site');
+        file_put_contents($root . '/wp-content/plugins/demo/one.php', 'one');
+        $real = str_replace('\\', '/', (string) realpath($root));
+        $paths = [$real, $real . '/wp-content', $real . '/index.php'];
+        $saved = ['default_paths' => $paths, 'include_database' => false];
+        $manager = new RestorePointManager($storage, new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage), $real, new RestorePointSettings($saved));
+        $made = $manager->create('nested', [], 7, false);
+        $manifest = $this->restoreManifest($made['path']);
+        self::assertSame(['full_site', 'full_site', 2], [$manifest['snapshot_scope'], RestorePointManager::effectiveScope($manifest), $made['files']]);
+
+        // Version 2.7.16 kept every path in the hash, and marked every point as a full site.
+        sort($paths, SORT_STRING);
+        $manifest['capture_scope_sha256'] = hash('sha256', "0\0" . implode("\0", $paths));
+        self::assertSame('important_files', RestorePointManager::effectiveScope($manifest));
+        update_option(RestorePointSettings::OPTION_NAME, $saved);
+        \ShieldX\Core\RequestCache::clear();
+        self::assertSame('full_site', RestorePointManager::effectiveScope($manifest));
+        $manifest['capture_scope_sha256'] = hash('sha256', "0\0" . $paths[1]);
+        self::assertSame('important_files', RestorePointManager::effectiveScope($manifest));
+    }
+
+    /**
+     * Issue 1380: the private folders of other network sites are not part of a backup, and an older one never restores them.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testNetworkBackupLeavesOutThePrivateFoldersOfOtherSites(): void
+    {
+        eval('namespace { function is_multisite() { return defined("SHIELDX_TEST_NETWORK"); } }');
+        [$storage] = $this->changePointFixture();
+        $root = $this->baseDir . '/wordpress';
+        $id = str_repeat('a', 32);
+        $private = ['wp-content/uploads/.shield-x-' . $id . '/addons/state.txt', 'wp-content/uploads/sites/2/.shield-x-' . $id . '/addons/state.txt',
+            'wp-content/uploads/sites/3/.shield-x/shadow/index.php', 'wp-content/blogs.dir/4/files/.shield-x-' . $id . '/state.txt', 'shield-x-storage/logs/state.txt'];
+        $public = ['wp-content/uploads/sites/2/photo.txt', 'wp-content/uploads/sites/2/.shield-x-notes/a.txt', 'wp-content/themes/demo/.shield-x/a.txt', 'wp-content/themes/shield-x-storage/a.txt'];
+        foreach (array_merge($private, $public) as $file) {
+            is_dir(dirname($root . '/' . $file)) || mkdir(dirname($root . '/' . $file), 0777, true);
+            file_put_contents($root . '/' . $file, 'old');
+        }
+        $manager = static function () use ($storage, $root): RestorePointManager {
+            return new RestorePointManager($storage, new DatabaseBackupManager(new MaintenanceFakeWpdb(), $storage), $root,
+                new RestorePointSettings(['default_paths' => [$root], 'include_database' => false]), new \ShieldX\Core\FileTypeSettings(['backup' => ['php', 'txt']]));
+        };
+        $files = function (array $made): array {
+            self::assertTrue($made['ok'], $made['message']);
+            $names = array_column(array_filter($this->restoreManifest($made['path'])['files'], static function (array $file): bool {
+                return !empty($file['existed']);
+            }), 'relative_path');
+            sort($names);
+            return $names;
+        };
+        sort($public);
+        $all = array_merge($private, $public);
+        sort($all);
+        // A point from before this rule holds everything.
+        $old = $manager()->create('old', [], 7, false, true);
+        self::assertSame($all, $files($old));
+        define('SHIELDX_TEST_NETWORK', true);
+        sleep(1);
+        self::assertSame($public, $files($manager()->create('new', [], 7, false, true)));
+
+        foreach ($all as $file) {
+            file_put_contents($root . '/' . $file, 'now');
+        }
+        unlink($root . '/' . $private[1]);
+        $plan = $manager()->isolatedRestorePlan($old['restore_id']);
+        self::assertTrue($plan['ok'], (string) ($plan['message'] ?? ''));
+        $planned = array_column($plan['files'], 'relative_path');
+        sort($planned);
+        self::assertSame($public, $planned);
+        $restored = $manager()->restore($old['restore_id'], 7, ['database' => false]);
+        self::assertTrue($restored['ok'], $restored['message']);
+        foreach ($public as $file) {
+            self::assertSame('old', file_get_contents($root . '/' . $file), $file);
+        }
+        foreach ([0, 2, 3, 4] as $index) {
+            self::assertSame('now', file_get_contents($root . '/' . $private[$index]), $private[$index]);
+        }
+        self::assertFileDoesNotExist($root . '/' . $private[1]);
     }
 
     public function testCaptureContinuesPastFormerFileAndByteCaps(): void

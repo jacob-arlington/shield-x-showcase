@@ -1416,6 +1416,70 @@ final class TargetedFileSnapshot
         });
     }
 
+    /**
+     * Delete the encrypted copy of one update that no restore point uses any more. The receipt goes last, so an
+     * interrupted removal can continue. The caller holds the package lock and has checked the restore points.
+     *
+     * @return array{files:int,bytes:int}
+     */
+    public function releaseUpdateSnapshot(string $id, string $manifestId): array
+    {
+        $freed = ['files' => 0, 'bytes' => 0];
+        if (preg_match('/^file-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) !== 1) {
+            throw new \InvalidArgumentException('The targeted file backup identifier is invalid.');
+        }
+        $path = $this->storageRoot(false) . '/' . $id;
+        if (!file_exists($path) && !is_link($path)) {
+            return $freed;
+        }
+        $this->withLock($id, function (string $dir) use ($id, $manifestId, &$freed): void {
+            $names = array_values(array_diff((array) scandir($dir), ['.', '..', '.lock', 'receipt.enc']));
+            if (!file_exists($dir . '/receipt.enc') && $names === []) {
+                return;
+            }
+            $state = $this->readReceipt($dir, $id);
+            foreach ([$state['operation'] ?? null, $state['restore']['owner'] ?? null, $state['resumable_restore_owner'] ?? null] as $owner) {
+                if (is_array($owner) && !in_array($owner['status'] ?? '', ['committed', 'aborted'], true)) {
+                    throw new \RuntimeException('The targeted file snapshot still has an active operation.');
+                }
+            }
+            if (isset($state['reviewed_claim']) || array_diff((array) ($state['manifest_pins'] ?? []), [$manifestId]) !== []) {
+                throw new \RuntimeException('The targeted file snapshot is still in use.');
+            }
+            foreach (array_merge($names, ['receipt.enc']) as $name) {
+                $file = $dir . '/' . $name;
+                $size = !is_link($file) && is_file($file) ? (int) filesize($file) : 0;
+                if (is_dir($file) && !is_link($file) || !@unlink($file)) {
+                    throw new \RuntimeException('An old update copy could not be removed.');
+                }
+                ++$freed['files'];
+                $freed['bytes'] += $size;
+            }
+        });
+        @unlink($path . '/.lock');
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Removes one empty, validated folder of the private snapshot storage.
+        if (!@rmdir($path)) {
+            throw new \RuntimeException('An old update copy could not be removed.');
+        }
+
+        return $freed;
+    }
+
+    /** Bytes that one encrypted copy uses on the disk. */
+    public function storedBytes(string $id): int
+    {
+        if (preg_match('/^file-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) !== 1) {
+            return 0;
+        }
+        $bytes = 0;
+        foreach ((array) @scandir($this->storageRoot(false) . '/' . $id) as $name) {
+            $file = $this->storageRoot(false) . '/' . $id . '/' . $name;
+            $bytes += is_file($file) ? (int) filesize($file) : 0;
+        }
+
+        return $bytes;
+    }
+
     /** Injected metadata checks are confined to isolated, non-WordPress fixtures. */
     private function requirePublicationAuthorization(string $id, ?callable $metadataPolicy): void
     {

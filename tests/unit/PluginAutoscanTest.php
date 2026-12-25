@@ -313,6 +313,73 @@ namespace ShieldX\Tests {
             self::assertStringNotContainsString('shieldx_recovery=1&token=', $source);
         }
 
+        /** Issue 1384: the forms go back over the same connection, also when https is broken. */
+        public function testIssue1384RecoveryFormsKeepTheScheme(): void
+        {
+            $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod($plugin, 'emergencyRecoveryUrl');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $home = $GLOBALS['shieldx_test_home_url'] ?? null;
+            try {
+                foreach (['https://example.test' => '', 'http://example.test:8080' => '', 'https://example.test/blog' => '/blog'] as $url => $path) {
+                    $GLOBALS['shieldx_test_home_url'] = $url;
+                    self::assertSame($path . '/index.php?shieldx_recovery=1', $method->invoke($plugin));
+                }
+            } finally {
+                $GLOBALS['shieldx_test_home_url'] = $home;
+                if ($home === null) {
+                    unset($GLOBALS['shieldx_test_home_url']);
+                }
+            }
+        }
+
+        /** Issue 1385: endpoint limits have their own mode, so recovery must change them too. */
+        public function testIssue1385RecoveryAlsoSetsEndpointLimitsToLogOnly(): void
+        {
+            $options = $GLOBALS['shieldx_test_options'] ?? null;
+            $name = \ShieldX\Security\RateLimitSettings::OPTION_NAME;
+            $profiles = (new \ShieldX\Security\RateLimitSettings([]))->endpointProfiles();
+            $first = (string) array_key_first($profiles);
+            foreach ($profiles as $key => $profile) {
+                $profiles[$key] = ['enabled' => $key === 'login_post' || $key === $first, 'mode' => 'enforce'] + $profile;
+            }
+            $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
+            $method = new \ReflectionMethod($plugin, 'performEmergencyRecovery');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $run = static function (array $selection) use ($method, $plugin): array {
+                foreach ($method->invoke($plugin, 1, '203.0.113.55', 'totp', $selection)['actions'] as $action) {
+                    if ($action['label'] === 'Request rate blocking') {
+                        return $action;
+                    }
+                }
+                self::fail('No rate action.');
+            };
+            try {
+                $before = ['request_rate_mode' => 'enforce', 'login_protection_enabled' => true, 'endpoint_profiles' => $profiles];
+                $GLOBALS['shieldx_test_options'] = [$name => $before];
+                $run([]);
+                self::assertSame($before, $GLOBALS['shieldx_test_options'][$name]);
+
+                $action = $run(['rate_log_only']);
+                $saved = new \ShieldX\Security\RateLimitSettings($GLOBALS['shieldx_test_options'][$name]);
+                self::assertSame('log_only', $saved->requestRateMode());
+                foreach ($saved->endpointProfiles() as $key => $profile) {
+                    self::assertFalse($profile['enabled'] && $profile['mode'] !== 'log_only', (string) $key);
+                    self::assertSame($key === 'login_post' || $key === $first, $profile['enabled'], (string) $key);
+                }
+                self::assertTrue($saved->loginProtectionEnabled());
+                self::assertSame('Log only', $action['status']);
+                self::assertStringContainsString('login post', $action['detail']);
+                self::assertStringContainsString('Enforce 429', $action['detail']);
+            } finally {
+                $GLOBALS['shieldx_test_options'] = $options;
+            }
+        }
+
         public function testWordPressUpdateRoutesBypassInspection(): void
         {
             $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');

@@ -244,17 +244,20 @@ final class GoogleDriveClient
         }
 
         $parentId = $rootId;
+        $created = false;
         foreach ($segments as $segment) {
             $folder = $this->ensureFolderWithToken($this->cleanDriveName($segment), $parentId, (string) $token['access_token']);
             if (empty($folder['ok'])) {
                 return $folder;
             }
             $parentId = (string) ($folder['id'] ?? '');
+            $created = !empty($folder['created']);
         }
 
         return [
             'ok' => true,
             'id' => $parentId,
+            'created' => $created,
         ];
     }
 
@@ -666,26 +669,80 @@ final class GoogleDriveClient
     }
 
     /**
+     * List the files in one backup folder, so a stopped upload can reuse a copy that it did not record.
+     *
+     * @return array<string,mixed>
+     */
+    public function folderFiles(string $folderId, string $name = ''): array
+    {
+        $folderId = $this->cleanId($folderId);
+        if ($folderId === '') {
+            return $this->error('Google Drive parent folder is missing.');
+        }
+        $token = $this->accessToken();
+        if (empty($token['ok'])) {
+            return $token;
+        }
+        $query = ($name === '' ? '' : 'name = ' . $this->driveQueryLiteral($this->cleanDriveName($name)) . ' and ')
+            . 'mimeType != ' . $this->driveQueryLiteral(self::FOLDER_MIME) . ' and trashed = false and ' . $this->driveQueryLiteral($folderId) . ' in parents';
+        $files = [];
+        $seen = [];
+        $page = '';
+        do {
+            $params = ['q' => $query, 'pageSize' => 1000, 'fields' => 'nextPageToken,incompleteSearch,files(id,name,size,md5Checksum,sha256Checksum)'];
+            if ($page !== '') {
+                $params['pageToken'] = $page;
+                $seen[$page] = true;
+            }
+            $response = $this->authorizedRequest('GET', self::DRIVE_ENDPOINT . '/files?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986),
+                (string) $token['access_token'], [], self::MAX_CONTROL_BYTES);
+            $decoded = $this->decodeResponse($response);
+            $page = $decoded['nextPageToken'] ?? '';
+            if (!$this->isHttpOk($response['code'] ?? 0) || !is_array($decoded['files'] ?? null) || !empty($decoded['incompleteSearch'])
+                || !is_string($page) || isset($seen[$page])) {
+                return $this->googleError($decoded, 'Google Drive could not list the files in the backup folder.', $response);
+            }
+            foreach ($decoded['files'] as $file) {
+                $size = is_array($file) ? $this->fileSizeBytes($file['size'] ?? null) : null;
+                if ($size !== null && is_string($file['id'] ?? null) && $file['id'] !== '' && $this->cleanId($file['id']) === $file['id']
+                    && is_string($file['name'] ?? null)) {
+                    $files[] = ['id' => $file['id'], 'name' => $file['name'], 'size' => $size,
+                        'md5Checksum' => is_string($file['md5Checksum'] ?? null) ? $file['md5Checksum'] : '',
+                        'sha256Checksum' => is_string($file['sha256Checksum'] ?? null) ? $file['sha256Checksum'] : ''];
+                }
+            }
+        } while ($page !== '');
+
+        return ['ok' => true, 'files' => $files];
+    }
+
+    /** The name that an upload gives to a file. */
+    public function storedName(string $name): string
+    {
+        return $this->cleanDriveName($name);
+    }
+
+    /**
      * Fetch a bounded, verifiable byte range for resumable restore downloads.
      *
      * @return array<string,mixed>
      */
-    public function downloadFileRange(string $fileId, int $offset, int $total): array
+    public function downloadFileRange(string $fileId, int $offset, int $total, int $length = 1048576): array
     {
         $fileId = $this->cleanId($fileId);
-        if ($fileId === '' || PHP_INT_SIZE < 8 || $offset < 0 || $total < 1 || $offset >= $total) {
+        if ($fileId === '' || PHP_INT_SIZE < 8 || $offset < 0 || $total < 1 || $offset >= $total || $length < 1) {
             return $this->error('The Google Drive download range is invalid.');
         }
         $token = $this->accessToken();
         if (empty($token['ok'])) {
             return $token;
         }
-        $end = min($total - 1, $offset + 1048575);
+        $end = min($total - 1, $offset + $length - 1);
         $response = $this->authorizedRequest(
             'GET',
             self::DRIVE_ENDPOINT . '/files/' . rawurlencode($fileId) . '?alt=media',
             (string) $token['access_token'],
-            ['headers' => ['Range' => 'bytes=' . $offset . '-' . $end], 'timeout' => 12],
+            ['headers' => ['Range' => 'bytes=' . $offset . '-' . $end], 'timeout' => $length > 1048576 ? 60 : 12],
             $end - $offset + 1
         );
         $range = $this->headerValue($response['headers'] ?? [], 'content-range');

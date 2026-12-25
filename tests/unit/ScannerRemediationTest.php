@@ -781,6 +781,33 @@ final class ScannerRemediationTest extends TestCase
         }
     }
 
+    /** The signature and the saved path of the file contain the private folder. */
+    public function testQuarantineIsRestoredAfterTheAccountMoved(): void
+    {
+        $base = str_replace('\\', '/', (string) realpath(sys_get_temp_dir())) . '/shieldx-quarantine-move-' . bin2hex(random_bytes(4));
+        mkdir($base . '/site/wp-content/uploads', 0777, true);
+        $content = "<?php eval(\$_GET['x']);\n";
+        file_put_contents($base . '/site/wp-content/uploads/shell.php', $content);
+        $repository = new ScannerRemediationFakeRepository();
+        $repository->issues['sx_moved'] = [
+            'threat_id' => 'sx_moved', 'rule_id' => 'SX-FILE-001', 'type' => 'malware_signature', 'severity' => 'high',
+            'description' => 'Suspicious file', 'affected_path' => 'wp-content/uploads/shell.php',
+        ];
+
+        try {
+            self::assertTrue((new ScannerRemediation($repository, new FileStorage($base . '/storage'), $base . '/site'))->quarantine('sx_moved', 21)['ok']);
+            rename($base, $base . '-new');
+            $base .= '-new';
+            $remediation = new ScannerRemediation($repository, new FileStorage($base . '/storage'), $base . '/site');
+            $restored = $remediation->restore('sx_moved', 22);
+            self::assertTrue($restored['ok'], $restored['message']);
+            self::assertSame($content, file_get_contents($base . '/site/wp-content/uploads/shell.php'));
+            self::assertSame([], glob($base . '/storage/quarantine/sx_moved/*.quarantine'));
+        } finally {
+            $this->removePath($base);
+        }
+    }
+
     public function testQuarantineRestoreRejectsTamperedMetadata(): void
     {
         $base = sys_get_temp_dir() . '/shieldx-quarantine-tamper-' . bin2hex(random_bytes(4));

@@ -2501,6 +2501,7 @@
     var labelElement = textarea.parentNode ? textarea.parentNode.querySelector('span') : null;
     var accessibleLabel = labelElement ? labelElement.textContent.trim() : '';
     var activeIndex = -1;
+    var tokensReady = false;
 
     if (textarea.dataset.shieldxTokenReady === 'true') {
       return;
@@ -2557,7 +2558,17 @@
     textarea.classList.add('shieldx-token-source--enhanced');
 
     function syncTextarea() {
-      textarea.value = tokens.join('\n');
+      var value = tokens.join('\n');
+
+      if (textarea.value === value) {
+        return;
+      }
+
+      textarea.value = value;
+      // A changed value sends no event by itself, and the save bar listens for one.
+      if (tokensReady) {
+        textarea.dispatchEvent(new window.Event('change', { bubbles: true }));
+      }
     }
 
     function displayLabel(value) {
@@ -2894,6 +2905,7 @@
     }
 
     render();
+    tokensReady = true;
   }
 
   function initTokenFields(scope) {
@@ -3986,6 +3998,61 @@
     });
   }
 
+  // On narrow screens the menu scrolls sideways, so bring the current page into view.
+  function showActiveTab() {
+    var active = root.querySelector('.shieldx-subnav a.is-active');
+    var menu = active ? active.closest('.shieldx-subnav') : null;
+
+    if (menu && menu.scrollWidth > menu.clientWidth) {
+      menu.scrollLeft += active.getBoundingClientRect().left - menu.getBoundingClientRect().left - ((menu.clientWidth - active.offsetWidth) / 2);
+    }
+  }
+
+  function initUnsavedBars(scope) {
+    (scope || root).querySelectorAll('form > .shieldx-layout > .shieldx-form-actions').forEach(function (bar) {
+      var form = bar.closest('form');
+      var label;
+      var saved;
+
+      if (bar.getAttribute('data-shieldx-unsaved-ready') === '1' || typeof window.FormData !== 'function') {
+        return;
+      }
+
+      function currentValues() {
+        return new window.URLSearchParams(new window.FormData(form)).toString();
+      }
+
+      function sync() {
+        var unsaved = currentValues() !== saved;
+
+        bar.classList.toggle('is-unsaved', unsaved);
+        // Set the text only when it changes. A screen reader would repeat it for every key.
+        if ((label.textContent !== '') !== unsaved) {
+          label.textContent = unsaved ? __('You have unsaved changes', 'xerotact-shield-x-security') : '';
+        }
+      }
+
+      bar.setAttribute('data-shieldx-unsaved-ready', '1');
+      label = document.createElement('span');
+      label.className = 'shieldx-unsaved-label';
+      label.setAttribute('role', 'status');
+      bar.insertBefore(label, bar.firstChild);
+      saved = currentValues();
+
+      // Controls outside the form, such as the firewall mode, belong to it through their form attribute.
+      ['input', 'change'].forEach(function (type) {
+        root.addEventListener(type, function (event) {
+          if (event.target.form === form) {
+            sync();
+          }
+        });
+      });
+      form.addEventListener('click', function () {
+        window.setTimeout(sync, 0);
+      });
+    });
+  }
+
   function initHardeningBrowserPreflight(scope) {
     (scope || root).querySelectorAll('[data-shieldx-hardening-form]').forEach(function (form) {
       var endpoint;
@@ -4434,6 +4501,8 @@
 
   initProgressForms(root);
   initHardeningBrowserPreflight(root);
+  initUnsavedBars(root);
+  showActiveTab();
   initScanModalControls();
   initCorePromptModalControls();
 
@@ -5087,6 +5156,8 @@
     initBulkScanAvailability(scope || root);
     initWafModeDisclosure(scope || root);
     initHardeningBrowserPreflight(scope || root);
+    initUnsavedBars(scope || root);
+    showActiveTab();
     initPluginPackageUploads(scope || root);
     initScanModalControls();
     initCorePromptModalControls();

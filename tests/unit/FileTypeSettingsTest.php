@@ -45,6 +45,34 @@ final class FileTypeSettingsTest extends TestCase
         ], FileTypeSettings::defaultTypes());
     }
 
+    /** Issue 1373: a full site backup must be able to repair a stylesheet, but a saved choice stays as it is. */
+    public function testOnlyTheBackupDefaultAddsTextFilesOfThemesAndPlugins(): void
+    {
+        $added = ['css', 'html', 'htm', 'txt', 'xml', 'md'];
+        self::assertSame(array_merge(FileTypeSettings::defaultTypes(), $added), FileTypeSettings::defaultTypes('backup'));
+        $settings = new FileTypeSettings();
+        self::assertEqualsCanonicalizing(FileTypeSettings::defaultTypes('backup'), $settings->selected('backup'));
+        self::assertEqualsCanonicalizing(FileTypeSettings::defaultTypes(), $settings->selected('malware'));
+        self::assertTrue($settings->allowsPath('wp-content/themes/demo/style.css', 'backup'));
+        self::assertFalse($settings->allowsPath('wp-content/themes/demo/style.css', 'malware'));
+        // 2.7.16 saved both lists when the owner changed one of them.
+        $saved = new FileTypeSettings(['backup' => FileTypeSettings::defaultTypes(), 'malware' => ['php', 'css']]);
+        self::assertEqualsCanonicalizing(FileTypeSettings::defaultTypes(), $saved->selected('backup'));
+    }
+
+    public function testNoticeNamesTheKindsOfFilesThatABackupLeavesOut(): void
+    {
+        $all = array_keys(FileTypeSettings::labels());
+        self::assertSame('', FileTypeSettings::leftOutNotice($all));
+        self::assertSame('These kinds of files are not included: fonts.', FileTypeSettings::leftOutNotice(array_diff($all, ['ttf', 'otf', 'woff', 'woff2'])));
+        $old = FileTypeSettings::leftOutNotice(FileTypeSettings::defaultTypes());
+        foreach (['pictures', 'videos', 'fonts', 'archives', 'CSS', 'HTML'] as $kind) {
+            self::assertStringContainsString($kind, $old);
+        }
+        self::assertStringContainsString('JPG', FileTypeSettings::leftOutNotice(array_diff($all, ['jpg'])));
+        self::assertStringContainsString('does not record', FileTypeSettings::leftOutNotice(null));
+    }
+
     public function testDefaultsKeepMediaAndArchivesOffForMalwareAndBackup(): void
     {
         $settings = new FileTypeSettings();

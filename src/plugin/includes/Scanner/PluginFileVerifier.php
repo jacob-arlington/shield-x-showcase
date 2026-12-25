@@ -2579,19 +2579,28 @@ final class PluginFileVerifier
             return false;
         }
 
-        return hash_equals($this->signPluginState($state), $value);
+        if (hash_equals($this->signPluginState($state), $value)) {
+            return true;
+        }
+        foreach ($this->storage->earlierFolders((string) ($state['updated_at'] ?? '')) as $folder) {
+            if (hash_equals($this->signPluginState($state, $folder), $value)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * @param array<string,mixed> $state
      */
-    private function signPluginState(array $state): string
+    private function signPluginState(array $state, ?string $folder = null): string
     {
         unset($state['signature']);
         $this->sortPluginState($state);
         $json = wp_json_encode($state, JSON_UNESCAPED_SLASHES);
         $salt = function_exists('wp_salt') ? (string) wp_salt('auth') : '';
-        $key = hash('sha256', $salt . '|shieldx-plugin-hash-manifest|' . $this->storage->baseDir(), true);
+        $key = hash('sha256', $salt . '|shieldx-plugin-hash-manifest|' . ($folder ?? $this->storage->baseDir()), true);
 
         return is_string($json) ? hash_hmac('sha256', $json, $key) : '';
     }

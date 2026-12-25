@@ -100,6 +100,7 @@ includes/Maintenance/DatabaseDownloadPin.php
 includes/Maintenance/DatabaseRestoreBackupUpload.php
 includes/Maintenance/DatabaseRestoreMaintenance.php
 includes/Maintenance/DatabaseTableReporter.php
+includes/Maintenance/DriveFileCleanup.php
 includes/Maintenance/ExperimentalAtomicCacheVersion.php
 includes/Maintenance/ExperimentalBackupCatalog.php
 includes/Maintenance/ExperimentalBackupCleanupFactory.php
@@ -144,8 +145,11 @@ includes/Maintenance/PackageCaptureRequired.php
 includes/Maintenance/PackageRestorePublication.php
 includes/Maintenance/PackageUpdateBackup.php
 includes/Maintenance/QuarantineBackup.php
+includes/Maintenance/RecoveryStatusMemory.php
+includes/Maintenance/RemoteFileProof.php
 includes/Maintenance/RemoteSettingsSave.php
 includes/Maintenance/RestorePointManager.php
+includes/Maintenance/RestorePointPack.php
 includes/Maintenance/RestorePointSettings.php
 includes/Maintenance/ReviewedFileBackup.php
 includes/Maintenance/ScannerTrustBackup.php
@@ -257,6 +261,7 @@ includes/Storage/FileStorage.php
 includes/Storage/FilesystemAdapter.php
 includes/Storage/ResumableJobStore.php
 includes/Storage/ScanResultStore.php
+includes/Storage/StorageOwner.php
 includes/Support/AdminFlashNotice.php
 includes/Support/BoundedHttp.php
 includes/Support/CryptoBox.php
@@ -268,6 +273,7 @@ includes/Support/PrivateStoragePath.php
 includes/Support/PublicFeedHttp.php
 includes/Support/RequestPath.php
 includes/Support/RuntimeCacheInvalidator.php
+includes/Support/SiteIdentity.php
 includes/Support/WordPressPaths.php
 includes/WPCLI/AdminGate.php
 includes/WPCLI/CommandOutput.php

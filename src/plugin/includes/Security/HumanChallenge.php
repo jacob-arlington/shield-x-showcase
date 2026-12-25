@@ -60,7 +60,9 @@ final class HumanChallenge
         add_action('wp_enqueue_scripts', [$this, 'enqueueFrontendWidgetScript']);
         add_action('wp_footer', [$this, 'renderFrontendFormWidgetTemplates'], 5);
         add_filter('authenticate', [$this, 'enforceLoginChallenge'], 1, 3);
+        add_filter('authenticate', [$this, 'holdLoginChallenge'], 999, 1);
         add_filter('authenticate', [$this, 'finishLoginChallenge'], PHP_INT_MAX, 1);
+        add_filter('lostpassword_errors', [$this, 'enforceUnknownAccountResetChallenge'], 1000, 2);
         add_filter('allow_password_reset', [$this, 'enforcePasswordResetChallenge'], 20, 2);
         add_action('user_register', [$this, 'rememberNewUser'], PHP_INT_MIN, 1);
     }
@@ -205,25 +207,46 @@ final class HumanChallenge
      */
     public function enforceLoginChallenge($user, $username, $password)
     {
-        unset($username, $password);
-
+        // WordPress also runs this filter when it only shows the login form. Nobody tried to sign in yet.
+        $firstVisit = $username === '' && $password === '' && strtoupper($this->serverText('REQUEST_METHOD', 'POST')) !== 'POST';
         $denied = null;
         if ($this->settings->enabledForLoginFullscreen() && $this->isNativeWordPressLoginRequest()) {
             $valid = $this->hasPassCookie($this->requestFromServer(), [self::LOGIN_PRELUDE_RULE]);
         } else {
-            $valid = !$this->settings->enabledForLogin() || $this->verifyPostedToken('login');
+            $valid = !$this->settings->enabledForLogin() || (!$firstVisit && $this->verifyPostedToken('login'));
         }
         if (!$valid) {
             $denied = $this->genericError(__('Please complete the security challenge and try again.', 'xerotact-shield-x-security'));
         }
-        $this->loginChallengeResults[] = $denied;
-        return $denied ?? $user;
+        $this->loginChallengeResults[] = [$denied, $firstVisit];
+        return $firstVisit ? $user : ($denied ?? $user);
+    }
+
+    /** Refuse a correct password before the 2FA step, so that a single-use code or token is not used up for nothing. */
+    public function holdLoginChallenge($user)
+    {
+        [$denied, $firstVisit] = end($this->loginChallengeResults) ?: [null, false];
+        if ($denied === null || !is_object($user) || $this->isWpError($user) || ($firstVisit && !$this->isNewSignIn($user))) {
+            return $user;
+        }
+
+        // finishLoginChallenge() shows the real message. This code is not counted as a failed login.
+        return new \WP_Error('shieldx_human_challenge_pending', $denied->get_error_message());
     }
 
     /** Core credential callbacks can replace an earlier WP_Error. */
     public function finishLoginChallenge($user)
     {
-        return array_pop($this->loginChallengeResults) ?? $user;
+        [$denied, $firstVisit] = array_pop($this->loginChallengeResults) ?? [null, false];
+
+        return $denied !== null && $firstVisit && !$this->isNewSignIn($user) ? $user : ($denied ?? $user);
+    }
+
+    /** False when the login page only recognizes the account that this browser is already signed in to. */
+    private function isNewSignIn($user): bool
+    {
+        return is_object($user) && !$this->isWpError($user)
+            && !(function_exists('get_current_user_id') && isset($user->ID) && get_current_user_id() === (int) $user->ID);
     }
 
     /**
@@ -247,6 +270,26 @@ final class HumanChallenge
         }
 
         return $this->genericError(__('Password reset could not be processed. Complete the security challenge and try again.', 'xerotact-shield-x-security'));
+    }
+
+    /**
+     * WordPress asks allow_password_reset only for an account that exists. Without this check, a request without the
+     * challenge would show which names and emails have an account.
+     *
+     * @param mixed $errors
+     * @param mixed $user
+     * @return mixed
+     */
+    public function enforceUnknownAccountResetChallenge($errors, $user = null)
+    {
+        if (is_object($user) || !$this->settings->enabledForPasswordReset() || !$this->isPasswordResetSubmission() || !$this->isWpError($errors)
+            || array_diff($errors->get_error_codes(), ['invalid_email', 'shieldx_generic_password_reset']) !== []) {
+            return $errors;
+        }
+
+        $result = $this->enforcePasswordResetChallenge(true, 0);
+
+        return $result === true ? $errors : $result;
     }
 
     /** @param mixed $userId */

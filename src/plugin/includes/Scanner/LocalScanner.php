@@ -116,6 +116,9 @@ final class LocalScanner
     /** @var bool A scan with a fixed time limit leaves missing copies to the scans that can continue later. */
     private $shadowCatchUpAllowed = true;
 
+    /** @var array<string,bool> */
+    private $networkStorage = [];
+
     /** @var array<string,array{file_count:int,count_truncated:bool}> */
     private static $scopeCountCache = [];
 
@@ -256,12 +259,13 @@ final class LocalScanner
                 $databaseResult['error'] = trim(($databaseResult['error'] ?? '') . ' Some directories could not be read.');
             }
             $databaseIssues = isset($databaseResult['issues']) && is_array($databaseResult['issues']) ? $databaseResult['issues'] : [];
+            $databaseIssuesFound = count($this->openIssues($databaseIssues));
             foreach ($databaseIssues as $issue) {
                 if (!is_array($issue)) {
                     continue;
                 }
 
-                $issues[] = $issue;
+                $issues = array_merge($issues, $this->openIssues([$issue]));
                 $activeThreatIds[] = (string) ($issue['threat_id'] ?? '');
                 $this->persistIssue($issue);
             }
@@ -310,7 +314,7 @@ final class LocalScanner
                 'database_engine_version' => (string) ($databaseResult['engine_version'] ?? DatabaseScanner::ENGINE_VERSION),
                 'database_items_scanned' => (int) ($databaseResult['items_scanned'] ?? 0),
                 'database_unread_rows' => (int) ($databaseResult['unread_rows'] ?? 0),
-                'database_issues_found' => (int) ($databaseResult['issues_found'] ?? 0),
+                'database_issues_found' => $databaseIssuesFound,
                 'issues_found' => count($issues),
                 'duration_ms' => (int) round((microtime(true) - $started) * 1000),
                 'issues' => $issues,
@@ -829,7 +833,8 @@ final class LocalScanner
         $wholeSite = $job['whole_site'] ?? $this->coversWholeSite($ids);
 
         return $this->repository->resolveAbsentFileIssues(function (string $path) use ($scopes, $wholeSite): bool {
-            return $this->pathInScopes($path, $scopes, $wholeSite) && ScanFile::isAbsent($path, $this->rootDir, $this->contentDir);
+            return $this->pathInScopes($path, $scopes, $wholeSite)
+                && ($this->inNetworkStorage($path) || ScanFile::isAbsent($path, $this->rootDir, $this->contentDir));
         }, $cursor, (string) ($job['scan_started_at'] ?? ''));
     }
 
@@ -1278,6 +1283,9 @@ final class LocalScanner
         if ($storagePrefix !== '') {
             $skipPrefixes[] = $storagePrefix;
         }
+        if ($this->inNetworkStorage($relative, !empty($scope['malware']))) {
+            return true;
+        }
 
         $corePath = $this->corePath($relative);
         foreach ($skipPrefixes as $prefix) {
@@ -1322,6 +1330,50 @@ final class LocalScanner
         }
 
         return ScanFile::encode(ltrim(substr($storage, strlen($root) + 1), '/'));
+    }
+
+    /**
+     * Each site of a network can keep its SHIELD-X folder in its own uploads folder. A backup leaves out that whole folder.
+     * A malware scan leaves out only the places where SHIELD-X keeps copies of website files, and its own data files, for
+     * example an audit log that quotes an attack. Everything else can be planted, so it is checked.
+     */
+    private function inNetworkStorage(string $relative, bool $malware = true): bool
+    {
+        if (!function_exists('is_multisite') || !is_multisite()
+            || preg_match('~^((?:.*?/)?(?:sites/([0-9]+)/)?\.shield-x(?:-[a-f0-9]{32})?)(?:/(.*))?$~sD', $relative, $match) !== 1
+            || !$this->isNetworkStorage($match[1], (int) ($match[2] ?? 0))) {
+            return false;
+        }
+        $inside = $match[3] ?? '';
+        $copies = '~^(?:restore-points/restore-[a-z0-9-]+/files|restore/[a-z0-9_-]+/[0-9]{8}-[0-9]{6}-[a-f0-9]{32}|addons/shieldx-scheduler/wp-config-backups)(?:/|$)'
+            . '|^shadow/files/[a-f0-9]{2}/[^/]+\.shadow$|^quarantine/[^/]+/[^/]+\.(?:quarantine|data)$~sD';
+        if (!$malware || preg_match($copies, $inside) === 1) {
+            return true;
+        }
+
+        return preg_match('~^(?:cache|logs|profiles|jobs|jobs-v2|restore-points|lockdown|quarantine|db-backups|shadow|remote-storage|addons|tmp|scan-results)/.*[^/]\.(?:jsonl?|enc|zip|gz|lock|log|log\.[0-9]+|part|job|receipt|tmp)$~sD', $inside) === 1
+            && preg_match('~(?:^|/)\.(?:htaccess|user\.ini)|\.(?:ph[a-z0-9]*|inc|cgi|pl|py|sh)(?:\.[^/]*)?$~iD', $inside) !== 1
+            && !is_dir(ScanFile::absolute($relative, $this->rootDir, $this->contentDir));
+    }
+
+    /** The options or the signature of that site must confirm the folder. Anybody can make a folder with this name. */
+    private function isNetworkStorage(string $folder, int $site): bool
+    {
+        if (!isset($this->networkStorage[$folder])) {
+            $site = $site ?: (int) get_main_site_id((int) get_main_network_id());
+            $path = ScanFile::absolute($folder, $this->rootDir, $this->contentDir);
+            $this->networkStorage[$folder] = false;
+            if ($path !== '' && is_dir($path) && !is_link($path) && get_site($site) !== null) {
+                switch_to_blog($site);
+                try {
+                    $this->networkStorage[$folder] = (new FileStorage($path))->isManagedStorageRoot();
+                } finally {
+                    restore_current_blog();
+                }
+            }
+        }
+
+        return $this->networkStorage[$folder];
     }
 
     private function relativePathHasPrefix(string $path, string $prefix): bool
@@ -2543,7 +2595,7 @@ final class LocalScanner
         return [
             'active_threat_ids' => array_values(array_unique(array_filter($activeThreatIds))),
             'inspected_paths' => array_values(array_unique($inspectedPaths)),
-            'issues' => $issues,
+            'issues' => $this->openIssues($issues),
             'files_scanned' => $filesScanned,
             'files_skipped' => $filesSkipped,
             'files_new' => $filesNew,
@@ -2780,6 +2832,19 @@ final class LocalScanner
         return $aggregate;
     }
 
+    /**
+     * The findings without those that the owner chose to ignore. Only these count in totals, reports and alerts.
+     *
+     * @param array<int,mixed> $issues
+     * @return array<int,array<string,mixed>>
+     */
+    private function openIssues(array $issues): array
+    {
+        return array_values(array_filter($issues, function ($issue): bool {
+            return is_array($issue) && !$this->repository->isIgnored($issue);
+        }));
+    }
+
     /** @param array<string,mixed> $issue */
     private function persistIssue(array $issue): bool
     {
@@ -2808,7 +2873,9 @@ final class LocalScanner
         if (!$this->scanResults) {
             return;
         }
-        $this->scanResults->put('issues', $this->progressiveIssueFingerprint($issue), $issue);
+        if (!$this->repository->isIgnored($issue)) {
+            $this->scanResults->put('issues', $this->progressiveIssueFingerprint($issue), $issue);
+        }
         $id = (string) ($issue['threat_id'] ?? '');
         if ($id !== '') {
             $this->scanResults->put('active', $id, ['id' => $id]);
@@ -2891,8 +2958,10 @@ final class LocalScanner
                 continue;
             }
 
-            $aggregate['issues'][] = $issue;
-            $aggregate['issues_found'] = (int) ($aggregate['issues_found'] ?? 0) + 1;
+            if (!$this->repository->isIgnored($issue)) {
+                $aggregate['issues'][] = $issue;
+                $aggregate['issues_found'] = (int) ($aggregate['issues_found'] ?? 0) + 1;
+            }
             $aggregate['active_threat_ids'][] = (string) ($issue['threat_id'] ?? '');
             $this->persistIssue($issue);
         }
@@ -2906,7 +2975,7 @@ final class LocalScanner
         }
         $aggregate['database_engine_version'] = (string) ($databaseBatch['engine_version'] ?? $aggregate['database_engine_version'] ?? '');
         $aggregate['database_items_scanned'] = (int) ($aggregate['database_items_scanned'] ?? 0) + (int) ($databaseBatch['items_scanned'] ?? 0);
-        $aggregate['database_issues_found'] = (int) ($aggregate['database_issues_found'] ?? 0) + (int) ($databaseBatch['issues_found'] ?? 0);
+        $aggregate['database_issues_found'] = (int) ($aggregate['database_issues_found'] ?? 0) + count($this->openIssues($databaseIssues));
 
         return $this->archiveProgressiveAggregate($aggregate);
     }

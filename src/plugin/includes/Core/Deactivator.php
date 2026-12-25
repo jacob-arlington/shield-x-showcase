@@ -73,6 +73,7 @@ final class Deactivator
             wp_clear_scheduled_hook(SetupModeJob::HOOK);
             wp_clear_scheduled_hook(\ShieldX\Maintenance\SetupScopeRestore::HOOK);
             wp_clear_scheduled_hook(\ShieldX\Maintenance\SetupScopeRestore::CLEANUP_HOOK);
+            wp_clear_scheduled_hook(\ShieldX\Maintenance\DriveFileCleanup::HOOK);
         }
     }
 

@@ -39,6 +39,7 @@ final class LoginSecurity
     private const SINGLE_USE_CLAIM_PREFIX = 'shieldx_login_once_';
     private const RECOVERY_CODE_CLAIM_TTL = 7776000;
     private const TRANSIENT_LOCK_SECONDS = 5;
+    private const PROFILE_CODES_ID = 'profile';
     private const SESSION_LAST_SEEN_KEY = 'shieldx_last_seen';
     private const SESSION_LAST_SEEN_WRITE_INTERVAL = 300;
     public const META_LAST_LOGIN_AT = 'shieldx_last_login_at';
@@ -147,12 +148,18 @@ final class LoginSecurity
         <h2 id="shieldx-profile-two-factor"><?php echo esc_html__('SHIELD-X Two-Factor Authentication', 'xerotact-shield-x-security'); ?></h2>
         <?php if ($enabled) : ?>
             <p><?php echo esc_html__('Authenticator 2FA is active for this account.', 'xerotact-shield-x-security'); ?></p>
+            <?php
+            $codes = $this->consumeCodesForDisplay($userId, self::PROFILE_CODES_ID);
+            if ($codes !== []) {
+                $this->renderNewRecoveryCodes($codes, $this->consumeCodesForDisplay($userId, self::PROFILE_CODES_ID . '_email') === ['sent']);
+            }
+            ?>
         <?php else : ?>
             <p><?php echo esc_html__('This account must enroll in authenticator 2FA. Add the manual key to your authenticator app, then enter a current code.', 'xerotact-shield-x-security'); ?></p>
             <p><code><?php echo esc_html($this->formattedSecret($secret)); ?></code></p>
             <label for="shieldx_profile_totp"><?php echo esc_html__('Authenticator code', 'xerotact-shield-x-security'); ?></label>
             <input id="shieldx_profile_totp" type="text" name="shieldx_totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
-            <p class="description"><?php echo esc_html__('Enter the code, then use Update Profile to enable 2FA. Recovery codes will be sent to your account email.', 'xerotact-shield-x-security'); ?></p>
+            <p class="description"><?php echo esc_html__('Enter the code, then use Update Profile to enable 2FA. Your recovery codes are then shown once on this page and sent to your account email.', 'xerotact-shield-x-security'); ?></p>
         <?php endif; ?>
         <?php
     }
@@ -176,8 +183,31 @@ final class LoginSecurity
         }
         $result = $this->enableForUser($userId, (string) $code);
         if (!empty($result['ok']) && !empty($result['codes']) && is_array($result['codes'])) {
-            $this->sendRecoveryCodesEmail($userId, array_map('strval', $result['codes']));
+            $codes = array_map('strval', $result['codes']);
+            // WordPress reloads the profile page after saving. The next page shows the codes once.
+            $this->storeCodesForDisplay($userId, $codes, self::PROFILE_CODES_ID);
+            $sent = !empty($this->sendRecoveryCodesEmail($userId, $codes)['sent']);
+            $this->storeCodesForDisplay($userId, [$sent ? 'sent' : 'failed'], self::PROFILE_CODES_ID . '_email');
         }
+    }
+
+    /**
+     * @param array<int,string> $codes
+     */
+    private function renderNewRecoveryCodes(array $codes, bool $emailSent): void
+    {
+        ?>
+        <h2><?php echo esc_html__('Save your recovery codes', 'xerotact-shield-x-security'); ?></h2>
+        <p><?php echo esc_html__('These codes are shown only once. Each code lets you sign in one time if you lose your authenticator. Save them in a safe place now.', 'xerotact-shield-x-security'); ?></p>
+        <p>
+            <?php foreach ($codes as $code) : ?>
+                <code><?php echo esc_html($code); ?></code><br>
+            <?php endforeach; ?>
+        </p>
+        <p><strong><?php echo esc_html($emailSent
+            ? __('The codes were also sent to your account email.', 'xerotact-shield-x-security')
+            : __('The email with these codes could not be sent. Save the codes before you leave this page.', 'xerotact-shield-x-security')); ?></strong></p>
+        <?php
     }
 
     /**
@@ -212,6 +242,33 @@ final class LoginSecurity
     }
 
     /**
+     * Users of other roles who have 2FA, so that an administrator can reset it after a lost phone.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function otherTwoFactorUsers(int $limit = 500): array
+    {
+        if (!function_exists('get_users') || !function_exists('current_user_can')) {
+            return [];
+        }
+
+        $rows = $this->userRows(get_users([
+            'role__not_in' => ['administrator'],
+            // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Only the Login Security admin page runs this bounded query.
+            'meta_key' => self::META_ENABLED,
+            // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- Same bounded admin query.
+            'meta_value' => '1',
+            'orderby' => 'user_login',
+            'order' => 'ASC',
+            'number' => max(1, min(500, $limit)),
+        ]));
+
+        return array_values(array_filter($rows, static function (array $row): bool {
+            return !empty($row['enabled']) && current_user_can('edit_user', (int) $row['user_id']);
+        }));
+    }
+
+    /**
      * @return array<string,mixed>
      */
     public function userState(int $userId): array
@@ -238,12 +295,20 @@ final class LoginSecurity
             return [];
         }
 
-        $users = get_users([
+        return $this->userRows(get_users([
             'role' => 'administrator',
             'orderby' => 'user_login',
             'order' => 'ASC',
             'number' => max(1, min(500, $limit)),
-        ]);
+        ]));
+    }
+
+    /**
+     * @param array<int,mixed> $users
+     * @return array<int,array<string,mixed>>
+     */
+    private function userRows(array $users): array
+    {
         $currentUserId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
         $rows = [];
 
@@ -407,14 +472,15 @@ final class LoginSecurity
         $sent = false;
 
         $user = function_exists('get_userdata') ? get_userdata($userId) : null;
-        if (!$this->isSubjectUserObject($user)) {
-            $error = __('Administrator account was not found for the 2FA recovery codes email.', 'xerotact-shield-x-security');
+        // Every role that can use 2FA gets its own codes, not only administrators.
+        if (!$this->isUserObject($user)) {
+            $error = __('The account was not found for the 2FA recovery codes email.', 'xerotact-shield-x-security');
         } else {
             $email = $this->sanitizeSetupEmail($this->userObjectValue($user, 'user_email', ''));
         }
 
         if ($error === '' && $email === '') {
-            $error = __('Administrator email is not available for the 2FA recovery codes email.', 'xerotact-shield-x-security');
+            $error = __('The account has no valid email address for the 2FA recovery codes email.', 'xerotact-shield-x-security');
         } elseif ($error === '' && empty($codes)) {
             $error = __('No 2FA recovery codes were generated to email.', 'xerotact-shield-x-security');
         } elseif ($error === '' && !function_exists('wp_mail')) {
@@ -461,7 +527,10 @@ final class LoginSecurity
         delete_user_meta($userId, self::META_RECOVERY_HASHES);
         delete_user_meta($userId, self::META_ENABLED_AT);
         delete_user_meta($userId, self::META_RECOVERY_USED_AT);
-        $this->log('login_security.2fa_disabled', ['user_id' => $userId]);
+        $this->log('login_security.2fa_disabled', [
+            'user_id' => $userId,
+            'changed_by' => function_exists('get_current_user_id') ? (int) get_current_user_id() : 0,
+        ]);
     }
 
     /**
@@ -601,10 +670,10 @@ final class LoginSecurity
     /**
      * @param array<int,string> $codes
      */
-    public function storeCodesForDisplay(int $userId, array $codes): string
+    public function storeCodesForDisplay(int $userId, array $codes, string $id = ''): string
     {
         try {
-            $id = bin2hex(random_bytes(6));
+            $id = $id !== '' ? $id : bin2hex(random_bytes(6));
         } catch (\Throwable $error) {
             return '';
         }
@@ -966,7 +1035,8 @@ final class LoginSecurity
         set_transient($tokenKey, $payload, self::MAGIC_LOGIN_TTL);
         set_transient($userKey, $payload, self::MAGIC_LOGIN_TTL);
 
-        $link = $this->magicLoginUrl(['shieldx_magic_confirm' => '1']) . '#shieldx_magic_token=' . $token;
+        // The server never sees the part after "#". The pass proves to the Login Entry Gate that this page belongs to a sent link.
+        $link = $this->magicLoginUrl(['shieldx_magic_pass' => substr($tokenKey, -32), 'shieldx_magic_confirm' => '1']) . '#shieldx_magic_token=' . $token;
         $mailError = '';
         $sent = $this->safeWpMail(
             $email,
@@ -995,6 +1065,48 @@ final class LoginSecurity
             'message' => $sent ? $genericMessage : '',
             'expires_in' => self::MAGIC_LOGIN_TTL,
         ];
+    }
+
+    /**
+     * True when wp-login.php will handle this request as an emailed Magic Login link that is still valid. The Login Entry
+     * Gate then lets it through. The checks are in the same order as in handleMagicLoginRequest(). Nothing is used up here.
+     */
+    public function isValidMagicLinkRequest(): bool
+    {
+        if (!$this->settings->enabled() || !$this->settings->magicLoginEnabled()
+            || !function_exists('get_transient') || has_action('login_form_shieldx_magic_login') === false) {
+            return false;
+        }
+
+        $method = $this->serverRequestMethod();
+        if ($method === 'GET') {
+            $pass = $this->requestText('shieldx_magic_pass');
+            if ($this->requestText('shieldx_magic_confirm') !== '1' || $this->requestText('shieldx_magic_token') !== ''
+                || preg_match('/^[a-f0-9]{32}$/D', $pass) !== 1) {
+                return false;
+            }
+            $payload = get_transient('shieldx_magic_token_' . $pass);
+
+            return $this->isValidMagicLoginPayload($payload) && !empty($payload['fragment_link'])
+                && hash_equals(substr((string) $payload['token_hash'], 0, 32), $pass);
+        }
+        if ($method !== 'POST') {
+            return false;
+        }
+
+        $session = $this->requestPostText('shieldx_magic_session');
+        if ($session !== '') {
+            $session = $this->normalizeMagicToken($session);
+            $payload = $session !== '' ? get_transient($this->magicSessionTransientKey($session)) : null;
+
+            return is_array($payload) && (int) ($payload['expires_at'] ?? 0) >= time() && (int) ($payload['user_id'] ?? 0) > 0;
+        }
+
+        $token = $this->normalizeMagicToken($this->requestPostText('shieldx_magic_token'));
+        $payload = $token !== '' ? get_transient($this->magicTokenTransientKey($token)) : null;
+
+        return $this->isValidMagicLoginPayload($payload) && !empty($payload['fragment_link'])
+            && hash_equals((string) $payload['token_hash'], $this->hashMagicLoginToken($token));
     }
 
     private function recordMagicLoginMailStatus(bool $sent, string $error = ''): void
@@ -1352,9 +1464,14 @@ final class LoginSecurity
             check_admin_referer('shieldx_enrol_authenticator');
             $result = $this->enableForUser($userId, $this->requestPostText('shieldx_totp'));
             if (!empty($result['ok'])) {
-                $this->sendRecoveryCodesEmail($userId, $result['codes']);
-                wp_safe_redirect(admin_url('profile.php'));
-                exit;
+                header('Cache-Control: no-store, private', true);
+                $emailSent = !empty($this->sendRecoveryCodesEmail($userId, $result['codes'])['sent']);
+                ?>
+                <h1><?php esc_html_e('Your authenticator is set up', 'xerotact-shield-x-security'); ?></h1>
+                <?php $this->renderNewRecoveryCodes($result['codes'], $emailSent); ?>
+                <p><a href="<?php echo esc_url(admin_url('profile.php')); ?>"><?php esc_html_e('I saved the codes. Continue', 'xerotact-shield-x-security'); ?></a></p>
+                <?php
+                return;
             }
             $message = (string) $result['error'];
         }
@@ -2234,9 +2351,12 @@ final class LoginSecurity
         $siteUrl = function_exists('home_url') ? (string) home_url('/') : '';
         $loginSecurityUrl = function_exists('admin_url') ? (string) admin_url('admin.php?page=shield-x-login-security#shieldx-authenticator-2fa') : '';
         $title = __('Your SHIELD-X 2FA backup codes', 'xerotact-shield-x-security');
+        $isAdministrator = $this->isSubjectUserObject(function_exists('get_userdata') ? get_userdata($userId) : null);
 
         $content = EmailTemplate::paragraphs([
-            __('Authenticator 2FA was enabled for this administrator account.', 'xerotact-shield-x-security'),
+            $isAdministrator
+                ? __('Authenticator 2FA was enabled for this administrator account.', 'xerotact-shield-x-security')
+                : __('Authenticator 2FA was enabled for this account.', 'xerotact-shield-x-security'),
             __('Save these backup codes somewhere private. Each code can be used once if the authenticator app is unavailable.', 'xerotact-shield-x-security'),
         ]);
         $content .= EmailTemplate::details([
@@ -2246,9 +2366,11 @@ final class LoginSecurity
         $content .= '<p style="margin:16px 0 8px;color:#101935;font-size:15px;font-weight:700;">' . EmailTemplate::escape(__('Backup codes', 'xerotact-shield-x-security')) . '</p>';
         $content .= EmailTemplate::codeList($codes);
         $content .= EmailTemplate::paragraphs([
-            __('If you did not enable SHIELD-X 2FA, change the administrator password immediately and review SHIELD-X Activity.', 'xerotact-shield-x-security'),
+            $isAdministrator
+                ? __('If you did not enable SHIELD-X 2FA, change the administrator password immediately and review SHIELD-X Activity.', 'xerotact-shield-x-security')
+                : __('If you did not enable SHIELD-X 2FA, change your password immediately and tell the site administrator.', 'xerotact-shield-x-security'),
         ]);
-        if ($loginSecurityUrl !== '') {
+        if ($isAdministrator && $loginSecurityUrl !== '') {
             $content .= EmailTemplate::button(__('Open Login Security', 'xerotact-shield-x-security'), $loginSecurityUrl);
         }
 
@@ -2901,6 +3023,7 @@ final class LoginSecurity
             <?php if ($error !== '') : ?>
                 <div id="login_error"><p><?php echo esc_html($error); ?></p></div>
             <?php endif; ?>
+            <?php if (!Hardening::openedByMagicLink()) : ?>
             <form method="post" action="<?php echo esc_url($action); ?>">
                 <?php $this->renderMagicLoginNonceField(); ?>
                 <p>
@@ -2930,6 +3053,7 @@ final class LoginSecurity
                 </p>
             </form>
             <p id="backtoblog"><a href="<?php echo esc_url(function_exists('wp_login_url') ? wp_login_url() : 'wp-login.php'); ?>"><?php echo esc_html__('Use password login', 'xerotact-shield-x-security'); ?></a></p>
+            <?php endif; ?>
         </div>
         <?php
         if (function_exists('login_footer')) {
@@ -2976,8 +3100,10 @@ final class LoginSecurity
                     <input type="hidden" name="shieldx_magic_token" value="">
                     <button type="submit"><?php echo esc_html__('Continue Magic Login', 'xerotact-shield-x-security'); ?></button>
                 </form>
+                <?php if (!Hardening::openedByMagicLink()) : ?>
                 <p><a href="<?php echo esc_url($this->magicLoginUrl()); ?>"><?php echo esc_html__('Use your email code or request a new link', 'xerotact-shield-x-security'); ?></a></p>
                 <p><a href="<?php echo esc_url(wp_login_url()); ?>"><?php echo esc_html__('Use password login', 'xerotact-shield-x-security'); ?></a></p>
+                <?php endif; ?>
             </main>
         </body>
         </html>

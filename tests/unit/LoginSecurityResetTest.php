@@ -7,6 +7,13 @@ namespace {
         define('SHIELDX_PLUGIN_URL', 'https://example.test/wp-content/plugins/xerotact-shield-x-security/');
     }
 
+    if (!function_exists('esc_html')) {
+        function esc_html($text): string
+        {
+            return htmlspecialchars((string) $text, ENT_QUOTES);
+        }
+    }
+
     if (!function_exists('get_user_meta')) {
         function get_user_meta($userId, $key = '', $single = false)
         {
@@ -1056,6 +1063,151 @@ namespace ShieldX\Tests {
                     return $this->codes;
                 }
             };
+        }
+
+        /**
+         * Run the authenticate filters of SHIELD-X in the order in which WordPress runs them.
+         *
+         * @param array<int,object> $objects
+         * @return mixed
+         */
+        private function authenticate(array $objects, object $user, string $name)
+        {
+            $filters = [];
+            foreach ($objects as $object) {
+                $file = (string) (new \ReflectionClass($object))->getFileName();
+                preg_match_all('/add_filter\(\'authenticate\', \[\$this, \'(\w+)\'\], (\w+), (\d)\)/', (string) file_get_contents($file), $found, PREG_SET_ORDER);
+                self::assertNotSame([], $found);
+                foreach ($found as [, $method, $priority, $count]) {
+                    $filters[] = [$priority === 'PHP_INT_MAX' ? PHP_INT_MAX : (int) $priority, count($filters), [$object, $method], (int) $count];
+                }
+            }
+            // WordPress checks the password at priority 20.
+            $filters[] = [20, count($filters), static function () use ($user) { return $user; }, 1];
+            sort($filters);
+            $result = null;
+            foreach ($filters as [, , $callback, $count]) {
+                $result = $callback(...array_slice([$result, $name, 'password'], 0, $count));
+            }
+
+            return $result;
+        }
+
+        /** Issue 1381: a login that is refused anyway must not use up a recovery code or an owner recovery token. */
+        public function testIssue1381RefusedLoginKeepsSingleUseCodes(): void
+        {
+            $code = 'ABCD-EFGH-IJKL-MNOP';
+            $token = 'owner-recovery-token-123';
+            update_user_meta(7, 'shieldx_2fa_recovery_hashes', [TwoFactor::hashRecoveryCode($code)]);
+            $settings = new LoginSecuritySettings([
+                'recovery_email' => 'owner@example.test',
+                'owner_recovery_token_hash' => LoginSecuritySettings::hashOwnerRecoveryToken($token),
+                'owner_recovery_token_created_at' => gmdate('c'),
+                'owner_recovery_token_expires_at' => gmdate('c', time() + 3600),
+                'owner_recovery_token_ip_hash' => LoginSecuritySettings::hashOwnerRecoveryIp('203.0.113.9'),
+            ]);
+            $rates = new \ShieldX\Security\RateLimitSettings(['login_protection_enabled' => true]);
+            $storage = new \ShieldX\Storage\FileStorage(sys_get_temp_dir() . '/shieldx-1381-' . bin2hex(random_bytes(6)));
+            $limiter = new \ShieldX\Security\RateLimiter($storage, $rates);
+            $plugin = (new \ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor();
+            $challenge = static function (bool $on): \ShieldX\Security\HumanChallenge {
+                return new \ShieldX\Security\HumanChallenge(new \ShieldX\Security\HumanChallengeSettings([
+                    'endpoint_url' => 'https://cap.example.org', 'login_enabled' => $on, 'site_key' => 'sx-test', 'secret_key' => 'test-secret',
+                ]));
+            };
+            foreach (['rateLimitSettings' => $rates, 'rateLimiter' => $limiter, 'logger' => new \ShieldX\Security\AuditLogger($storage), 'humanChallenge' => $challenge(false)] as $name => $value) {
+                $property = new \ReflectionProperty($plugin, $name);
+                if (PHP_VERSION_ID < 80100) {
+                    $property->setAccessible(true);
+                }
+                $property->setValue($plugin, $value);
+            }
+            $user = (object) ['ID' => 7, 'user_login' => 'admin', 'allcaps' => ['manage_options' => true]];
+            $server = $_SERVER;
+            $_SERVER['REQUEST_METHOD'] = 'POST';
+            $try = function (bool $challengeOn, array $post) use ($challenge, $settings, $plugin, $user) {
+                $_POST = $post;
+
+                return $this->authenticate([$challenge($challengeOn), new LoginSecurity($settings), $plugin], $user, 'admin');
+            };
+            try {
+                foreach ([['shieldx_totp_code' => $code], ['shieldx_recovery_token' => $token]] as $post) {
+                    $refused = $try(true, $post);
+                    self::assertInstanceOf(\WP_Error::class, $refused);
+                    self::assertSame('shieldx_human_challenge_required', $refused->get_error_code());
+                }
+                for ($i = 0; $i < 50 && empty($limiter->loginLockoutStatus('203.0.113.9', 'admin')['locked']); $i++) {
+                    $limiter->recordLoginFailure('203.0.113.9', 'admin');
+                }
+                foreach ([['shieldx_totp_code' => $code], ['shieldx_recovery_token' => $token]] as $post) {
+                    self::assertSame('shieldx_login_locked', $try(false, $post)->get_error_code());
+                }
+                self::assertCount(1, (array) get_user_meta(7, 'shieldx_2fa_recovery_hashes', true));
+                self::assertNotSame('', $settings->ownerRecoveryTokenHash());
+
+                $limiter->clearLoginFailures('203.0.113.9', 'admin');
+                $limiter->clearIp('203.0.113.9');
+                self::assertSame($user, $try(false, ['shieldx_totp_code' => $code]));
+                self::assertSame('shieldx_2fa_required', $try(false, ['shieldx_totp_code' => $code])->get_error_code());
+                self::assertSame($user, $try(false, ['shieldx_recovery_token' => $token]));
+            } finally {
+                $_SERVER = $server;
+            }
+        }
+
+        /** Issue 1382: codes are shown once on the profile page, with an honest mail result, and every role can get the mail. */
+        public function testIssue1382ProfileShowsNewRecoveryCodesOnce(): void
+        {
+            $settings = new LoginSecuritySettings(['enabled' => true, 'two_factor_required_roles' => ['editor'], 'recovery_email' => 'owner@example.test']);
+            $GLOBALS['shieldx_test_current_user_id'] = 8;
+            $GLOBALS['shieldx_test_current_user_can'] = true;
+            foreach (['The codes were also sent to your account email.' => true, 'could not be sent' => false] as $text => $mail) {
+                $GLOBALS['shieldx_test_mail_send_ok'] = $mail;
+                $GLOBALS['shieldx_test_mail'] = [];
+                $security = new LoginSecurity($settings);
+                $security->disableForUser(8);
+                $_POST = ['shieldx_totp' => TwoFactor::totp($security->pendingSecret(8)), 'shieldx_profile_2fa_nonce' => 'ok', '_wpnonce' => 'ok'];
+                $GLOBALS['shieldx_test_valid_nonces'] = ['shieldx_profile_2fa_8' => 'ok', 'shieldx_profile_2fa' => 'ok', 'update-user_8' => 'ok'];
+                $security->handleProfileTwoFactorSetup(8);
+                self::assertTrue($security->isTwoFactorEnabled(8));
+                self::assertSame('editor@example.test', $GLOBALS['shieldx_test_mail'][0]['to']);
+                self::assertStringNotContainsString('administrator account', $GLOBALS['shieldx_test_mail'][0]['message']);
+                $pages = [];
+                for ($i = 0; $i < 2; $i++) {
+                    ob_start();
+                    $security->renderProfileTwoFactor($GLOBALS['shieldx_test_users'][8]);
+                    $pages[] = (string) ob_get_clean();
+                }
+                self::assertSame(10, preg_match_all('~<code>[A-Z0-9]{4}(?:-[A-Z0-9]{4}){3}</code>~', $pages[0]));
+                self::assertStringContainsString($text, $pages[0]);
+                self::assertStringNotContainsString('<code>', $pages[1]);
+            }
+        }
+
+        /** Issue 1382: administrators see the other roles with 2FA that they may edit. */
+        public function testIssue1382OtherRolesWithTwoFactorAreListed(): void
+        {
+            $security = new LoginSecurity(new LoginSecuritySettings(['recovery_email' => 'owner@example.test']));
+            $GLOBALS['shieldx_test_users'] = [8 => $GLOBALS['shieldx_test_users'][8]];
+            $GLOBALS['shieldx_test_current_user_can'] = ['edit_user' => true, 'manage_options' => true];
+            self::assertSame([], $security->otherTwoFactorUsers());
+            update_user_meta(8, 'shieldx_2fa_enabled', '1');
+            update_user_meta(8, 'shieldx_2fa_secret', $this->encryptedTotpSecret('JBSWY3DPEHPK3PXP'));
+            self::assertSame([8], array_column($security->otherTwoFactorUsers(), 'user_id'));
+            $GLOBALS['shieldx_test_current_user_can'] = [];
+            self::assertSame([], $security->otherTwoFactorUsers());
+        }
+
+        /** Issue 1387: the emailed link carries a pass for the Login Entry Gate. It is not the token. */
+        public function testIssue1387MagicLinkCarriesAPassThatIsNotTheToken(): void
+        {
+            $security = new LoginSecurity(new LoginSecuritySettings(['magic_login_enabled' => true, 'recovery_email' => 'owner@example.test']));
+            $security->requestMagicLogin('magic');
+            $message = (string) $GLOBALS['shieldx_test_mail'][0]['message'];
+            self::assertSame(1, preg_match('/shieldx_magic_pass=([a-f0-9]{32})/', $message, $match));
+            self::assertStringNotContainsString($match[1], $this->magicTokenFromMail($message));
+            self::assertNotFalse(get_transient('shieldx_magic_token_' . $match[1]));
+            self::assertFalse($security->verifyMagicLoginToken($match[1])['ok']);
         }
 
         /** Issue 1305: only the first step, with no code or token, has its own result. */

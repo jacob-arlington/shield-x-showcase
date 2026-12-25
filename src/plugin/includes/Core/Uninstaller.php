@@ -94,6 +94,7 @@ final class Uninstaller
         'shieldx_scanner_ignored_paths',
         'shieldx_scanner_ignored_path_hashes',
         'shieldx_scanner_ignored_rules',
+        'shieldx_scanner_ignored_findings',
         'shieldx_scheduled_scan_progress_file',
         'shieldx_scheduled_scan_progress_database',
         'shieldx_scheduled_scan_progress_vulnerability',
@@ -119,6 +120,7 @@ final class Uninstaller
         'shieldx_cloudflare_settings',
         'shieldx_pulse_settings',
         'shieldx_recovery_settings',
+        \ShieldX\Maintenance\RecoveryStatusMemory::OPTION,
         WafSettings::OPTION_NAME,
         HumanChallengeSettings::OPTION_NAME,
         HardeningSettings::OPTION_NAME,
@@ -148,6 +150,7 @@ final class Uninstaller
         'shieldx_job_checksum_migrated',
         Activator::CORE_SCAN_SCHEDULES,
         Activator::SETUP_PENDING,
+        Activator::SITE_DEFAULTS,
         SetupModeManager::OPTION_NAME,
         SetupModeJob::OPTION,
         SetupModeJob::LOCK,
@@ -523,6 +526,10 @@ final class Uninstaller
         if ($storage === rtrim($parent, '/\\') . DIRECTORY_SEPARATOR . 'shield-x-storage') {
             return self::hasOtherWordPress($parent, $root);
         }
+        if (preg_match('~^shield-x-storage-[a-f0-9]{16}$~D', basename($storage)) === 1 && (new FileStorage($path))->isOwnSeparateFolder()) {
+            // A site gets this folder for itself, just because there are other sites nearby.
+            return false;
+        }
         $site = self::siteIdentity();
         $record = $storage . '/' . self::RECOVERY_SITE_PREFIX . $site;
 
@@ -606,6 +613,7 @@ final class Uninstaller
             wp_clear_scheduled_hook(SetupModeJob::HOOK);
             wp_clear_scheduled_hook(\ShieldX\Maintenance\SetupScopeRestore::HOOK);
             wp_clear_scheduled_hook(\ShieldX\Maintenance\SetupScopeRestore::CLEANUP_HOOK);
+            wp_clear_scheduled_hook(\ShieldX\Maintenance\DriveFileCleanup::HOOK);
         }
 
         self::removeAdministratorCapability();

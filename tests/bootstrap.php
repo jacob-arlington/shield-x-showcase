@@ -746,6 +746,9 @@ if (!class_exists('WP_Error')) {
         /** @var string */
         private $message;
 
+        /** @var array<string,string> */
+        private $more = [];
+
         public function __construct($code = '', $message = '', $data = '')
         {
             unset($data);
@@ -761,6 +764,31 @@ if (!class_exists('WP_Error')) {
         public function get_error_message(): string
         {
             return $this->message;
+        }
+
+        /** @return array<int,string> */
+        public function get_error_codes(): array
+        {
+            return array_merge($this->code !== '' ? [$this->code] : [], array_keys($this->more));
+        }
+
+        /** @return array<int,string> */
+        public function get_error_messages($code = ''): array
+        {
+            return $code === '' || $code === $this->code ? [$this->message] : [$this->more[$code]];
+        }
+
+        public function get_error_data($code = '')
+        {
+            unset($code);
+
+            return null;
+        }
+
+        public function add($code, $message, $data = ''): void
+        {
+            unset($data);
+            $this->more[(string) $code] = (string) $message;
         }
     }
 }

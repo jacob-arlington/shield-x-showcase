@@ -72,6 +72,7 @@ use ShieldX\Scanner\PluginFileVerifier;
 use ShieldX\Security\LoginSecurity;
 use ShieldX\Security\LoginSecuritySettings;
 use ShieldX\Storage\FileStorage;
+use ShieldX\Storage\StorageOwner;
 
 final class SecurityPostureTest extends TestCase
 {
@@ -94,11 +95,21 @@ final class SecurityPostureTest extends TestCase
         ];
         $GLOBALS['shieldx_test_user_meta'] = [8 => []];
         $GLOBALS['table_prefix'] = 'wp_';
+        // The storage folder lies beside this project. Other tests leave records of sites there that are gone.
+        FileStorage::fromWordPress();
+        $GLOBALS['shieldx_test_options'] = [];
+        FileStorage::fromWordPress()->locationWarning();
+        $owners = new \ReflectionProperty(StorageOwner::class, 'known');
+        if (PHP_VERSION_ID < 80100) {
+            $owners->setAccessible(true);
+        }
+        $owners->setValue(null, array_fill_keys(array_keys($owners->getValue()), StorageOwner::OWN));
     }
 
     protected function tearDown(): void
     {
         (new FileStorage($this->baseDir))->remove();
+        FileStorage::clearRuntimeCache();
         unset(
             $GLOBALS['shieldx_test_options'],
             $GLOBALS['shieldx_test_sessions'],

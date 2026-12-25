@@ -960,6 +960,9 @@ final class NotificationManager
     private function digestContext(array $context): array
     {
         $important = [];
+        // Events can start with internal values. Who and what must come first.
+        $first = ['action', 'reason', 'ip', 'method', 'uri', 'path', 'user_agent', 'rule_id', 'rules', 'score', 'username', 'file'];
+        $context = array_intersect_key(array_replace(array_fill_keys($first, null), $context), $context);
         foreach ($context as $key => $value) {
             $important[(string) $key] = $this->compactString($value);
             if (count($important) >= 12) {

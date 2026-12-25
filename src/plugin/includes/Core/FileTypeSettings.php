@@ -17,6 +17,8 @@ final class FileTypeSettings
         'htaccess', 'env', 'sql', 'json',
         'other',
     ];
+    /** A backup also needs the text files that a theme or plugin cannot work without. */
+    private const BACKUP_TYPES = ['css', 'html', 'htm', 'txt', 'xml', 'md'];
 
     /** @var array<string,mixed> */
     private $settings;
@@ -81,7 +83,7 @@ final class FileTypeSettings
     {
         $context = self::sanitizeContext($context);
 
-        return (array) ($this->settings[$context] ?? self::defaultTypes());
+        return (array) ($this->settings[$context] ?? self::defaultTypes($context));
     }
 
     public function allowsPath(string $path, string $context): bool
@@ -210,9 +212,45 @@ final class FileTypeSettings
     /**
      * @return array<int,string>
      */
-    public static function defaultTypes(): array
+    public static function defaultTypes(string $context = self::CONTEXT_MALWARE): array
     {
-        return self::DEFAULT_TYPES;
+        return $context === self::CONTEXT_BACKUP ? array_merge(self::DEFAULT_TYPES, self::BACKUP_TYPES) : self::DEFAULT_TYPES;
+    }
+
+    /**
+     * Say which kinds of files a backup leaves out. Empty when it leaves out nothing.
+     *
+     * @param mixed $selected File types saved with the backup. Older Google Drive copies do not have this list.
+     */
+    public static function leftOutNotice($selected): string
+    {
+        $selected = is_array($selected) ? self::selectedTypes($selected) : [];
+        if ($selected === []) {
+            return __('This older backup does not record its kinds of files. Pictures, videos, fonts, archives, CSS and HTML files are probably not included.', 'xerotact-shield-x-security');
+        }
+        $missing = array_diff_key(self::labels(), array_flip($selected));
+        $kinds = [
+            [__('pictures', 'xerotact-shield-x-security'), ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'ico']],
+            [__('videos', 'xerotact-shield-x-security'), ['mp4', 'mov', 'avi', 'webm']],
+            [__('audio', 'xerotact-shield-x-security'), ['mp3', 'wav', 'ogg']],
+            [__('fonts', 'xerotact-shield-x-security'), ['ttf', 'otf', 'woff', 'woff2']],
+            [__('PDF files', 'xerotact-shield-x-security'), ['pdf']],
+            [__('archives', 'xerotact-shield-x-security'), ['zip', 'tar', 'gz']],
+            [__('old file copies', 'xerotact-shield-x-security'), ['bak', 'old', 'orig', 'save', 'swp']],
+            [__('log files', 'xerotact-shield-x-security'), ['log']],
+            [__('files of an unknown type', 'xerotact-shield-x-security'), ['other']],
+        ];
+        $names = [];
+        foreach ($kinds as [$name, $types]) {
+            if (array_diff($types, array_keys($missing)) === []) {
+                $names[] = $name;
+                $missing = array_diff_key($missing, array_flip($types));
+            }
+        }
+        $names = array_merge($names, array_values($missing));
+
+        /* translators: %s: list of kinds of files, for example: pictures, videos, fonts. */
+        return $names === [] ? '' : sprintf(__('These kinds of files are not included: %s.', 'xerotact-shield-x-security'), implode(', ', $names));
     }
 
     /**
@@ -242,7 +280,7 @@ final class FileTypeSettings
     {
         return [
             self::CONTEXT_MALWARE => self::sanitizeTypes((array) ($settings[self::CONTEXT_MALWARE] ?? self::defaultTypes())),
-            self::CONTEXT_BACKUP => self::sanitizeTypes((array) ($settings[self::CONTEXT_BACKUP] ?? self::defaultTypes())),
+            self::CONTEXT_BACKUP => self::sanitizeTypes((array) ($settings[self::CONTEXT_BACKUP] ?? []), self::CONTEXT_BACKUP),
         ];
     }
 
@@ -250,9 +288,9 @@ final class FileTypeSettings
      * @param array<int,mixed> $types
      * @return array<int,string>
      */
-    public static function sanitizeTypes(array $types): array
+    public static function sanitizeTypes(array $types, string $context = self::CONTEXT_MALWARE): array
     {
-        return self::selectedTypes($types) ?: self::defaultTypes();
+        return self::selectedTypes($types) ?: self::defaultTypes($context);
     }
 
     public static function validSelections(array $settings): bool

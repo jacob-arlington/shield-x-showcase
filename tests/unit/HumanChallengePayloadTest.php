@@ -176,6 +176,74 @@ final class HumanChallengePayloadTest extends TestCase
         }
     }
 
+    private function loginChallenge(): HumanChallenge
+    {
+        return new HumanChallenge(new HumanChallengeSettings([
+            'endpoint_url' => 'https://cap.example.org', 'login_enabled' => true, 'password_reset_enabled' => true, 'site_key' => 'sx-test', 'secret_key' => 'test-secret',
+        ]));
+    }
+
+    /** Issue 1404: opening the login page is not a failed login. A real attempt without the challenge still is. */
+    public function testIssue1404FirstVisitShowsNoErrorAndAttemptsStayRefused(): void
+    {
+        $server = $_SERVER;
+        try {
+            foreach (['GET', 'HEAD'] as $method) {
+                $_SERVER['REQUEST_METHOD'] = $method;
+                $challenge = $this->loginChallenge();
+                self::assertNull($challenge->enforceLoginChallenge(null, '', ''), $method);
+                $core = new \WP_Error('empty_username', 'core');
+                self::assertSame($core, $challenge->finishLoginChallenge($core));
+            }
+            foreach ([['POST', '', ''], ['GET', 'admin', ''], ['GET', '', 'secret'], ['POST', 'admin', 'secret']] as [$method, $name, $password]) {
+                $_SERVER['REQUEST_METHOD'] = $method;
+                $challenge = $this->loginChallenge();
+                self::assertSame('shieldx_human_challenge_required', $challenge->enforceLoginChallenge(null, $name, $password)->get_error_code());
+                self::assertSame('shieldx_human_challenge_required', $challenge->finishLoginChallenge((object) ['ID' => 7])->get_error_code());
+            }
+
+            // Another plugin that signs somebody in on this page still needs the challenge.
+            $_SERVER['REQUEST_METHOD'] = 'GET';
+            $challenge = $this->loginChallenge();
+            $challenge->enforceLoginChallenge(null, '', '');
+            self::assertSame('shieldx_human_challenge_required', $challenge->finishLoginChallenge((object) ['ID' => 7])->get_error_code());
+            $GLOBALS['shieldx_test_current_user_id'] = 7;
+            $user = (object) ['ID' => 7];
+            $challenge->enforceLoginChallenge(null, '', '');
+            self::assertSame($user, $challenge->finishLoginChallenge($challenge->holdLoginChallenge($user)));
+        } finally {
+            unset($GLOBALS['shieldx_test_current_user_id']);
+            $_SERVER = $server;
+        }
+    }
+
+    /** Issue 1398: without the challenge, an unknown name gets the same answer as a known one. */
+    public function testIssue1398ResetChallengeAnswersAlikeForUnknownAccounts(): void
+    {
+        $saved = [$_SERVER, $_POST, $_REQUEST];
+        try {
+            $_SERVER['REQUEST_METHOD'] = 'POST';
+            $_SERVER['REQUEST_URI'] = '/wp-login.php?action=lostpassword';
+            $_SERVER['SCRIPT_NAME'] = '/wp-login.php';
+            $_POST = ['user_login' => 'someone'];
+            $_REQUEST = $_POST + ['action' => 'lostpassword'];
+            $challenge = $this->loginChallenge();
+            $known = $challenge->enforcePasswordResetChallenge(true, 7);
+            self::assertInstanceOf(\WP_Error::class, $known);
+            foreach ([new \WP_Error('invalid_email'), new \WP_Error('shieldx_generic_password_reset'), new \WP_Error()] as $errors) {
+                $unknown = $challenge->enforceUnknownAccountResetChallenge($errors, false);
+                self::assertSame([$known->get_error_code(), $known->get_error_message()], [$unknown->get_error_code(), $unknown->get_error_message()]);
+            }
+            // A known account is checked once, by allow_password_reset. Other errors stay as they are.
+            $errors = new \WP_Error();
+            self::assertSame($errors, $challenge->enforceUnknownAccountResetChallenge($errors, (object) ['ID' => 7]));
+            $empty = new \WP_Error('empty_username');
+            self::assertSame($empty, $challenge->enforceUnknownAccountResetChallenge($empty, false));
+        } finally {
+            [$_SERVER, $_POST, $_REQUEST] = $saved;
+        }
+    }
+
     /**
      * @param array<int,mixed> $args
      * @return mixed

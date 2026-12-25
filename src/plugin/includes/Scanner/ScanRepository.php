@@ -21,6 +21,8 @@ class ScanRepository
     private const IGNORED_PATHS_OPTION = 'shieldx_scanner_ignored_paths';
     private const IGNORED_PATH_HASHES_OPTION = 'shieldx_scanner_ignored_path_hashes';
     private const IGNORED_RULES_OPTION = 'shieldx_scanner_ignored_rules';
+    /** Ignored findings of plugins, themes, WordPress and server software, by finding ID. */
+    private const IGNORED_FINDINGS_OPTION = 'shieldx_scanner_ignored_findings';
     private const TABLES = ['files', 'scans', 'threats'];
     /** Path prefixes of findings that are not files, by scanner section. Every other path is a file. */
     private const SECTION_PREFIXES = [
@@ -77,6 +79,33 @@ class ScanRepository
         if ($inserted === false || $inserted === 0) {
             throw new \RuntimeException('Could not create the scan history record.');
         }
+        $this->endOneTimeIgnores();
+    }
+
+    /**
+     * 'Ignore once' lasts until the next scan starts. The finding is open again, and its file is read again so the scan
+     * can close it if the problem is gone. Other scans check every item, so they reopen their own findings.
+     */
+    private function endOneTimeIgnores(): void
+    {
+        $cursor = 0;
+        do {
+            $rows = $this->rows($this->wpdb->prepare(
+                'SELECT id, threat_id, rule_id, affected_path, content_hash FROM ' . $this->table('threats') . " WHERE source = 'scanner' AND status = 'ignored' AND rule_id LIKE %s AND id > %d ORDER BY id ASC LIMIT 500",
+                'SX-SCAN-%',
+                $cursor
+            ));
+            foreach ($rows as $row) {
+                $cursor = max($cursor, (int) ($row['id'] ?? 0));
+                if ($this->isIgnored($row)) {
+                    continue;
+                }
+                $this->requireRescan((string) ($row['affected_path'] ?? ''));
+                if (empty($this->wpdb->last_error)) {
+                    $this->wpdb->update($this->table('threats'), ['status' => 'active', 'resolved_at' => null, 'resolved_by' => null], ['id' => (int) ($row['id'] ?? 0), 'status' => 'ignored']);
+                }
+            }
+        } while (count($rows) === 500);
     }
 
     /**
@@ -390,6 +419,20 @@ class ScanRepository
         }
     }
 
+    /**
+     * Earlier versions saved nothing for a file that matched only ignored rules, so the files to read again are not
+     * known. The next scan reads every file once, as it does after an update of the scanner.
+     */
+    private function requireRescanForRule(string $ruleId): void
+    {
+        // Database and vulnerability scans do not skip unchanged items.
+        if (!$this->available() || strpos($ruleId, 'SX-DB-') === 0 || strpos($ruleId, 'SX-VULN-') === 0
+            || get_option('shieldx_schema_version') !== SchemaInstaller::SCHEMA_VERSION) {
+            return;
+        }
+        $this->wpdb->query('UPDATE ' . $this->table('files') . " SET engine_version = '' WHERE engine_version <> ''");
+    }
+
     /** @param array<string,mixed> $file */
     public function recordFileBaseline(array $file): void
     {
@@ -460,9 +503,10 @@ class ScanRepository
             return;
         }
 
-        if ($this->isIssuePersistentlyIgnored($issue)) {
-            $this->markIssueStatus($threatId, 'ignored', 0);
-            return;
+        // An ignored finding is saved too, so it can be shown again when the ignore is removed.
+        $ignored = $this->isIgnored($issue);
+        if (!$ignored) {
+            $this->forgetIgnoredFinding($threatId);
         }
 
         $now = current_time('mysql', true);
@@ -481,14 +525,14 @@ class ScanRepository
             'rule_id' => (string) ($issue['rule_id'] ?? ''),
             'type' => (string) ($issue['type'] ?? 'scanner'),
             'severity' => (string) ($issue['severity'] ?? 'medium'),
-            'status' => 'active',
+            'status' => $ignored ? 'ignored' : 'active',
             'source' => 'scanner',
             'description' => ScanFile::text($description),
             'affected_path' => (string) ($issue['affected_path'] ?? ''),
             'content_hash' => $this->issueContentHash($issue) ?: null,
             'last_detected' => $now,
-            'resolved_at' => null,
-            'resolved_by' => null,
+            'resolved_at' => $ignored ? $now : null,
+            'resolved_by' => $ignored ? 0 : null,
         ];
 
         if ($existingId) {
@@ -567,6 +611,9 @@ class ScanRepository
             if ($path === '' || strpos($path, 'db:') === 0) {
                 return false;
             }
+            if (self::isComponentPath($path)) {
+                return $this->addIgnoredFinding($issue) && $this->markIssueStatus($threatId, 'ignored', $userId);
+            }
 
             $hash = $this->currentIssueFileHash($issue);
             if ($hash === '') {
@@ -591,6 +638,11 @@ class ScanRepository
             }
             $this->markScannerIssuesForRule($ruleId, 'ignored', $userId);
             return true;
+        }
+
+        // The next scan must show the finding again, also when Cleanup deleted its row before that scan.
+        if (strpos((string) ($issue['rule_id'] ?? ''), 'SX-SCAN-') === 0) {
+            $this->requireRescan((string) ($issue['affected_path'] ?? ''));
         }
 
         return $this->markIssueStatus($threatId, 'ignored', $userId);
@@ -725,27 +777,38 @@ class ScanRepository
     }
 
     /**
-     * @return array{paths:array<int,string>,rules:array<int,string>}
+     * @return array{paths:array<int,string>,rules:array<int,string>,findings:array<string,array{hash:string,path:string,rule:string,title:string}>}
      */
     public function ignoredCatalog(): array
     {
         return [
             'paths' => $this->ignoredPaths(),
             'rules' => $this->ignoredRules(),
+            'findings' => $this->ignoredFindings(),
         ];
     }
 
     public function removeIgnoredItem(string $type, string $value, int $userId = 0): bool
     {
-        $type = $type === 'rule' ? 'rule' : 'path';
+        $type = in_array($type, ['rule', 'finding'], true) ? $type : 'path';
         $value = trim($value);
         if ($value === '') {
             return false;
         }
 
+        if ($type === 'finding') {
+            $removed = $this->forgetIgnoredFinding($value);
+            if ($removed) {
+                $this->reactivateIgnoredScannerIssues('threat_id', $value);
+            }
+
+            return $removed;
+        }
+
         if ($type === 'rule') {
             $removed = $this->removeOptionListValue(self::IGNORED_RULES_OPTION, $value);
             if ($removed) {
+                $this->requireRescanForRule($value);
                 $this->reactivateIgnoredScannerIssues('rule_id', $value);
             }
 
@@ -757,6 +820,7 @@ class ScanRepository
             if (!$this->removeIgnoredPathHashes($value)) {
                 return false;
             }
+            $this->requireRescan($value);
             $this->reactivateIgnoredScannerIssues('affected_path', $value);
         }
 
@@ -1205,7 +1269,7 @@ class ScanRepository
             'issues' => [],
             'scan_runs' => [],
             'quarantined_issues' => [],
-            'ignored' => ['paths' => [], 'rules' => []],
+            'ignored' => ['paths' => [], 'rules' => [], 'findings' => []],
         ];
     }
 
@@ -1465,9 +1529,11 @@ class ScanRepository
     }
 
     /**
+     * True when the owner chose to ignore this finding, its file or its rule until the choice is removed.
+     *
      * @param array<string,mixed> $issue
      */
-    private function isIssuePersistentlyIgnored(array $issue): bool
+    public function isIgnored(array $issue): bool
     {
         $path = (string) ($issue['affected_path'] ?? '');
         $ruleId = (string) ($issue['rule_id'] ?? '');
@@ -1477,6 +1543,12 @@ class ScanRepository
             if (in_array($this->ignoredPathHashKey((string) $name, $hash), $this->ignoredPathHashes(), true) && ScanFile::currentPath((string) $name, $hash) === $path) {
                 return true;
             }
+        }
+
+        $finding = $this->ignoredFindings()[(string) ($issue['threat_id'] ?? '')] ?? null;
+        // The hash also covers the advisory and the installed version, so a changed one is shown again.
+        if ($finding !== null && $hash !== '' && hash_equals($finding['hash'], $hash)) {
+            return true;
         }
 
         return ($path !== '' && $hash !== '' && in_array($this->ignoredPathHashKey($path, $hash), $this->ignoredPathHashes(), true))
@@ -1505,6 +1577,73 @@ class ScanRepository
     private function ignoredRules(): array
     {
         return $this->optionList(self::IGNORED_RULES_OPTION);
+    }
+
+    private static function isComponentPath(string $path): bool
+    {
+        foreach (self::SECTION_PREFIXES['vulnerability'] as $prefix) {
+            if (strpos($path, $prefix) === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @return array<string,array{hash:string,path:string,rule:string,title:string}>
+     */
+    private function ignoredFindings(): array
+    {
+        if (!function_exists('get_option')) {
+            return [];
+        }
+        $findings = [];
+        foreach ((array) get_option(self::IGNORED_FINDINGS_OPTION, []) as $id => $finding) {
+            if ($this->validThreatId((string) $id) && is_array($finding) && is_string($finding['hash'] ?? null)) {
+                $findings[(string) $id] = [
+                    'hash' => $finding['hash'],
+                    'path' => (string) ($finding['path'] ?? ''),
+                    'rule' => (string) ($finding['rule'] ?? ''),
+                    'title' => (string) ($finding['title'] ?? ''),
+                ];
+            }
+        }
+
+        return $findings;
+    }
+
+    /** @param array<string,mixed> $issue */
+    private function addIgnoredFinding(array $issue): bool
+    {
+        $id = (string) $issue['threat_id'];
+        $hash = $this->issueContentHash($issue);
+        // Findings of 2.7.16 and older have no hash until the next vulnerability scan.
+        if ($hash === '') {
+            return false;
+        }
+        $findings = $this->ignoredFindings();
+        $findings[$id] = [
+            'hash' => $hash,
+            'path' => (string) $issue['affected_path'],
+            'rule' => (string) $issue['rule_id'],
+            'title' => explode("\n", (string) $issue['description'])[0],
+        ];
+        update_option(self::IGNORED_FINDINGS_OPTION, $findings, false);
+
+        return ($this->ignoredFindings()[$id]['hash'] ?? '') === $hash;
+    }
+
+    private function forgetIgnoredFinding(string $threatId): bool
+    {
+        $findings = $this->ignoredFindings();
+        if (!isset($findings[$threatId])) {
+            return false;
+        }
+        unset($findings[$threatId]);
+        update_option(self::IGNORED_FINDINGS_OPTION, $findings, false);
+
+        return !isset($this->ignoredFindings()[$threatId]);
     }
 
     private function addIgnoredPath(string $path, string $hash): bool
@@ -1697,7 +1836,7 @@ class ScanRepository
 
     private function reactivateIgnoredScannerIssues(string $column, string $value): void
     {
-        if (!$this->available() || !in_array($column, ['affected_path', 'rule_id'], true)) {
+        if (!$this->available() || !in_array($column, ['affected_path', 'rule_id', 'threat_id'], true)) {
             return;
         }
 
@@ -1710,5 +1849,18 @@ class ScanRepository
             $column => $value,
             'status' => 'ignored',
         ]);
+        // Another ignore can still cover some of them.
+        $ids = array_keys($this->ignoredFindings());
+        if ($column === 'threat_id') {
+            $ids[] = $value;
+        } elseif ($column === 'affected_path') {
+            $ids = array_merge($ids, array_column($this->issuesForPath($value, 50), 'threat_id'));
+        }
+        foreach ($ids as $id) {
+            $issue = $this->issueByThreatId((string) $id);
+            if ($issue !== null && $issue['status'] === 'active' && $this->isIgnored($issue)) {
+                $this->markIssueStatus((string) $id, 'ignored');
+            }
+        }
     }
 }

@@ -478,6 +478,111 @@ final class FileShadowCopyManagerTest extends TestCase
         self::assertStringNotContainsString("\n    ", $raw);
     }
 
+    public function testPendingFilesAreReadWithoutCheckingEveryOtherEntry(): void
+    {
+        $storage = new FileStorage($this->storageDir);
+        $manager = new FileShadowCopyManager($storage, $this->rootDir);
+        $folder = 'wp-content/plugins/example/';
+        $scan = str_repeat('a', 32);
+        $trusted = hash('sha256', 'trusted');
+        foreach (['kept', 'first', 'second'] as $name) {
+            $file = $this->rootDir . '/' . $folder . $name . '.php';
+            file_put_contents($file, 'trusted');
+            $manager->ensureTrusted($folder . $name . '.php', $file, $trusted);
+        }
+        self::assertSame([], (new FileShadowCopyManager($storage, $this->rootDir))->allPending());
+        $kept = $folder . 'kept.php';
+        foreach (['first' => $scan, 'second' => str_repeat('b', 32)] as $name => $id) {
+            file_put_contents($this->rootDir . '/' . $folder . $name . '.php', 'changed');
+            $manager->markChanged($folder . $name . '.php', $this->rootDir . '/' . $folder . $name . '.php', $trusted, hash('sha256', 'changed'), ['scan_id' => $id]);
+        }
+
+        // The other entries are not even decoded: an error in one of them would stop a read of the complete list.
+        $indexPath = (string) $manager->summary()['index_path'];
+        $written = (string) file_get_contents($indexPath);
+        $error = str_replace('"path":' . json_encode($kept), '"path":"\\q"', $written, $replaced);
+        self::assertSame(1, $replaced);
+        file_put_contents($indexPath, $error);
+        self::assertSame(0, (new FileShadowCopyManager($storage, $this->rootDir))->summary()['pending']);
+        self::assertCount(2, (new FileShadowCopyManager($storage, $this->rootDir))->allPending());
+        file_put_contents($indexPath, $written);
+
+        // An entry that waits must still get its checks: a stored path of an old copy, and a copy that is gone.
+        $index = json_decode((string) file_get_contents($indexPath), true);
+        $old = [];
+        foreach (['kept', 'first'] as $name) {
+            $current = $index['items'][$folder . $name . '.php']['shadow_path'];
+            $digest = hash('sha256', 'older ' . $name);
+            $old[$name] = $this->storageDir . '/shadow/files/' . substr($digest, 0, 2) . '/' . $digest . '.shadow';
+            @mkdir(dirname($old[$name]), 0777, true);
+            self::assertTrue(rename($current, $old[$name]));
+            $index['items'][$folder . $name . '.php']['shadow_path'] = $old[$name];
+        }
+        unlink($index['items'][$folder . 'second.php']['shadow_path']);
+        $index['items']['wp-config.php'] = ['path' => 'wp-config.php'] + $index['items'][$folder . 'first.php'];
+        file_put_contents($indexPath, (string) json_encode($index));
+
+        $page = new FileShadowCopyManager($storage, $this->rootDir);
+        $pending = array_column($page->allPending(), null, 'path');
+        ksort($pending);
+        self::assertSame([$folder . 'first.php', $folder . 'second.php'], array_keys($pending));
+        self::assertTrue($pending[$folder . 'first.php']['shadow_available']);
+        self::assertFileExists($pending[$folder . 'first.php']['shadow_path']);
+        self::assertFileDoesNotExist($old['first']);
+        self::assertFalse($pending[$folder . 'second.php']['shadow_available']);
+        self::assertFileExists($old['kept'], 'A trusted entry is left for the next scan.');
+        self::assertSame([$folder . 'first.php'], array_column($page->allChangedForScan($scan), 'path'));
+        self::assertSame([], (new FileShadowCopyManager($storage, $this->rootDir))->allChangedForScan(str_repeat('c', 32)));
+
+        // The complete list agrees, and the same object sees its own later approval.
+        $full = new FileShadowCopyManager($storage, $this->rootDir);
+        self::assertSame(2, $full->summary()['pending']);
+        self::assertEquals($page->allPending(), $full->allPending());
+        self::assertTrue($page->confirmCurrent($folder . 'first.php', 1, hash('sha256', 'changed'))['ok']);
+        self::assertSame([$folder . 'second.php'], array_column($page->allPending(), 'path'));
+        self::assertSame([], $page->allChangedForScan($scan));
+    }
+
+    public function testPendingFilesAreFoundInEveryFormOfTheIndex(): void
+    {
+        $storage = new FileStorage($this->storageDir);
+        $indexPath = (string) (new FileShadowCopyManager($storage, $this->rootDir))->summary()['index_path'];
+        mkdir(dirname($indexPath), 0777, true);
+        $folder = 'wp-content/plugins/example/';
+        $items = [];
+        foreach (['a{b}.php', 'quote"},"x":{".php', "line\nbreak.php", 'caf' . "\xc3\xa9" . '.php', '[1].php', 'end\\\\', '"pending"', '7'] as $number => $name) {
+            foreach (['pending', 'trusted'] as $status) {
+                $path = $folder . $status . $number . '/' . $name;
+                $items[$path] = ['path' => $path, 'status' => $status, 'trusted_hash' => str_repeat('a', 64), 'current_hash' => str_repeat('b', 64),
+                    'last_scan_id' => str_repeat('c', 32), 'last_seen_at' => '2026-12-25T10:00:0' . $number . '+00:00', 'trusted_reason' => '"status":"pending"'];
+            }
+        }
+        $payload = ['format' => 'shieldx-shadow-index-v1', 'updated_at' => '2026-12-25T10:00:00+00:00', 'items' => $items];
+        $nested = $payload;
+        $nested['items'][$folder . 'trusted0/a{b}.php']['extra'] = ['list' => [1, 2]];
+        $names = static function (array $list): array {
+            return array_column($list, 'path');
+        };
+        $wanted = null;
+        foreach ([[$payload, 0], [$payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE], [$payload, JSON_PRETTY_PRINT], [$nested, 0], [array_reverse($payload, true), 0]] as [$data, $flags]) {
+            file_put_contents($indexPath, json_encode($data, $flags) . "\n");
+            $full = new FileShadowCopyManager($storage, $this->rootDir);
+            self::assertSame(8, $full->summary()['pending']);
+            $wanted = $wanted ?? $full->allPending();
+            self::assertCount(8, $wanted);
+            self::assertEquals($wanted, (new FileShadowCopyManager($storage, $this->rootDir))->allPending());
+            self::assertSame($names($wanted), $names((new FileShadowCopyManager($storage, $this->rootDir))->allChangedForScan(str_repeat('c', 32))));
+        }
+
+        $valid = json_encode($payload);
+        foreach (['', '{}', substr($valid, 0, -1), substr($valid, 0, 900), $valid . '}', str_replace('index-v1', 'index-v9', $valid)] as $broken) {
+            file_put_contents($indexPath, $broken);
+            self::assertSame([], (new FileShadowCopyManager($storage, $this->rootDir))->allPending());
+        }
+        file_put_contents($indexPath, json_encode(['items' => []] + $payload));
+        self::assertSame([], (new FileShadowCopyManager($storage, $this->rootDir))->allPending());
+    }
+
     private function removePath(string $path): void
     {
         if (!file_exists($path)) {
