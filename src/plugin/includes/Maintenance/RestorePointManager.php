@@ -6021,6 +6021,19 @@ final class RestorePointManager
         });
     }
 
+    /** A site that was deleted, or that has its own backup folder, must not hold the cleanup of this one. */
+    private static function siteUsesTheseBackups(string $vault): bool
+    {
+        $file = $vault . '/config.json';
+        $config = @is_file($file) && !is_link($file) && @is_readable($file) ? \ShieldX\Support\Json::decodeArray((string) @file_get_contents($file)) : null;
+        $payload = is_array($config) && is_array($config['payload'] ?? null) ? $config['payload'] : [];
+        $points = is_string($payload['restore_points_dir'] ?? null) ? str_replace('\\', '/', $payload['restore_points_dir']) : '';
+        $site = is_string($payload['site_root'] ?? null) && strpos($payload['site_root'], "\0") === false ? $payload['site_root'] : '';
+
+        return $points !== '' && $site !== '' && @is_file($site . '/wp-includes/version.php')
+            && $points === str_replace('\\', '/', FileStorage::fromWordPress()->baseDir()) . '/restore-points';
+    }
+
     /** A restore can outlive WordPress, change its options or disable the Recovery add-on. */
     public static function isolatedRestoreActive(): bool
     {
@@ -6029,6 +6042,21 @@ final class RestorePointManager
         if (class_exists('\ShieldXRecovery\RecoveryRepository')) {
             $vaults[] = \ShieldXRecovery\RecoveryRepository::fromWordPress()->vaultDir();
         }
+        // Sites beside each other have a Recovery folder each. A copied site can still share its backup folder with the original.
+        foreach ($vaults as $vault) {
+            if (!is_string($vault) || strpos($vault, "\0") !== false || strpos($vault, '://') !== false
+                || preg_match('~^shieldx-recovery(-[a-f0-9]{16})?$~D', basename($vault)) !== 1) {
+                continue;
+            }
+            foreach ((array) @scandir(dirname($vault)) as $entry) {
+                $sibling = dirname($vault) . '/' . $entry;
+                if (preg_match('~^shieldx-recovery(-[a-f0-9]{16})?$~D', (string) $entry) === 1 && is_dir($sibling) && !is_link($sibling)
+                    && self::siteUsesTheseBackups($sibling)) {
+                    $vaults[] = $sibling;
+                }
+            }
+        }
+        $vaults = array_unique(array_filter($vaults, 'is_string'));
         clearstatcache();
         foreach ($vaults as $vault) {
             if (!is_string($vault) || $vault === '' || strpos($vault, "\0") !== false || strpos($vault, '://') !== false) {
@@ -8175,6 +8203,7 @@ final class RestorePointManager
 
         return in_array($relative, [
             'wp-content/shieldx-recovery-gateway.php',
+            'wp-content/shieldx-recovery-gateway-own.php',
             'wp-content/mu-plugins/shieldx-restore-health.php',
         ], true);
     }

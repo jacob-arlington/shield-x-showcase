@@ -2,14 +2,14 @@
 # This file is distributed under the GPLv3.
 msgid ""
 msgstr ""
-"Project-Id-Version: Xerotact SHIELD-X Security 2.7.15\n"
+"Project-Id-Version: Xerotact SHIELD-X Security 2.7.16\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/xerotact-shield-x-security\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-12-24T14:15:18+00:00\n"
+"POT-Creation-Date: 2026-12-24T16:46:58+00:00\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "X-Generator: WP-CLI 2.12.0\n"
 "X-Domain: xerotact-shield-x-security\n"
@@ -15373,7 +15373,7 @@ msgid "%1$s: %2$s to %3$s."
 msgstr ""
 
 #: includes/Core/Uninstaller.php:207
-#: includes/Core/Uninstaller.php:575
+#: includes/Core/Uninstaller.php:579
 msgid "Finish or roll back the active Recovery job before uninstalling SHIELD-X."
 msgstr ""
 
@@ -15381,15 +15381,15 @@ msgstr ""
 msgid "SHIELD-X cannot safely uninstall while experimental targeted recovery is enabled. No settings, backups, or recovery layers were removed."
 msgstr ""
 
-#: includes/Core/Uninstaller.php:581
+#: includes/Core/Uninstaller.php:585
 msgid "SHIELD-X could not safely stop an active setup backup. Review its progress before uninstalling."
 msgstr ""
 
-#: includes/Core/Uninstaller.php:586
+#: includes/Core/Uninstaller.php:590
 msgid "SHIELD-X could not remove its managed hardening rules. Check file permissions and retry uninstall."
 msgstr ""
 
-#: includes/Core/Uninstaller.php:818
+#: includes/Core/Uninstaller.php:822
 msgid "Restore storage is in use. Finish or roll back the active Recovery job before retrying uninstall."
 msgstr ""
 
@@ -15850,7 +15850,7 @@ msgid "Scheduled database backup progress could not be verified."
 msgstr ""
 
 #: includes/Maintenance/DatabaseBackupManager.php:1903
-#: includes/Maintenance/RestorePointManager.php:6361
+#: includes/Maintenance/RestorePointManager.php:6389
 msgid "Cleanup paused because the upload queue needs repair."
 msgstr ""
 
@@ -16295,59 +16295,59 @@ msgstr ""
 msgid "Finish or roll back the active Recovery job first."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6259
+#: includes/Maintenance/RestorePointManager.php:6287
 msgid "Cleanup paused because the restore point directory could not be listed. Check storage access and retry."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6268
+#: includes/Maintenance/RestorePointManager.php:6296
 msgid "Its local entry is not a regular directory. Check the backup storage."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6271
+#: includes/Maintenance/RestorePointManager.php:6299
 msgid "Its manifest is missing and no verified unfinished capture is available. Recover the manifest and retry."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6274
+#: includes/Maintenance/RestorePointManager.php:6302
 msgid "Its manifest could not be read. Check storage access and retry."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6277
+#: includes/Maintenance/RestorePointManager.php:6305
 msgid "Its manifest contains invalid data. Recover a verified copy and retry."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6280
+#: includes/Maintenance/RestorePointManager.php:6308
 msgid "Its manifest signature could not be verified. Check the signing key and recover a verified copy if needed."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6283
+#: includes/Maintenance/RestorePointManager.php:6311
 msgid "Its manifest has an unexpected ID, format, or dependency. Inspect the original backup metadata."
 msgstr ""
 
 #. translators: %s: validated ID of a missing local baseline.
-#: includes/Maintenance/RestorePointManager.php:6291
+#: includes/Maintenance/RestorePointManager.php:6319
 #, php-format
 msgid "Its required local baseline %s is missing. Recover the baseline and retry."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6294
+#: includes/Maintenance/RestorePointManager.php:6322
 msgid "Its dependency chain contains a cycle. Inspect the original backup metadata."
 msgstr ""
 
 #. translators: 1: validated restore point ID, 2: reason cleanup paused and suggested action.
-#: includes/Maintenance/RestorePointManager.php:6300
+#: includes/Maintenance/RestorePointManager.php:6328
 #, php-format
 msgid "Cleanup paused for %1$s. %2$s"
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6354
+#: includes/Maintenance/RestorePointManager.php:6382
 msgid "Restore point cleanup is on hold. Finish or roll back the active Recovery job first."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:6358
+#: includes/Maintenance/RestorePointManager.php:6386
 msgid "Cleanup paused because scheduled backup progress could not be verified."
 msgstr ""
 
-#: includes/Maintenance/RestorePointManager.php:7863
+#: includes/Maintenance/RestorePointManager.php:7891
 msgid "This restore point saved its files relative to a different WordPress folder, so restoring them would overwrite the wrong files. No files or database tables were changed. You can restore its database tables separately, or create a new restore point."
 msgstr ""
 

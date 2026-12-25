@@ -1037,9 +1037,23 @@ final class ScanRuleEngine
         // Command-line runs cannot confirm the document root, so use the default location beside it.
         if ($vault === '' && PHP_SAPI === 'cli' && !defined('SHIELDX_RECOVERY_PRIVATE_VAULT')) {
             $vault = dirname($root) . '/shieldx-recovery';
+            $settings = function_exists('get_option') ? get_option('shieldx_recovery_settings', []) : [];
+            $registered = is_array($settings) && is_string($settings['vault_dir'] ?? null) ? $settings['vault_dir'] : '';
+            if (preg_replace('~-[a-f0-9]{16}$~D', '', $registered) === $vault) {
+                $vault = $registered;
+            }
+        }
+        if ($vault === '') {
+            return false;
+        }
+        // A site that moved out of a shared folder can still load the early firewall there.
+        foreach ([$vault, (string) preg_replace('~(/shieldx-recovery)-[a-f0-9]{16}$~D', '$1', $vault)] as $folder) {
+            if (self::comparisonPath($value) === self::comparisonPath($folder . '/early-waf.php')) {
+                return true;
+            }
         }
 
-        return $vault !== '' && self::comparisonPath($value) === self::comparisonPath($vault . '/early-waf.php');
+        return false;
     }
 
     private static function comparisonPath(string $path): string

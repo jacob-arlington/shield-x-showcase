@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.7.15
+Stable tag: 2.7.16
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,15 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.7.16 =
+
+* Sites beside each other on one hosting account no longer share a Recovery folder. The second site moves to its own folder on the next admin page, and existing backups stay in place.
+* An action on one site can no longer change or remove the Recovery files of another site.
+* A full restore that brings back an older SHIELD-X version can still be finished or rolled back.
+* An unfinished restore of a deleted site, or of a site with its own backups, no longer stops the backup cleanup of another site.
+* Deleting SHIELD-X also removes the Recovery program files and secrets from a folder that only this site uses.
+* Fix an error when SHIELD-X changes the early firewall line and WordPress uses FTP without saved login details.
+
 = 2.7.15 =
 
 * Fix the refresh of the Recovery files after an update on sites that use system cron. It failed and tried again every hour.
@@ -283,19 +292,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 * Reduce HTTP 429 errors for WooCommerce shoppers sharing an IP address by counting cart and checkout refreshes separately during traffic bursts.
 
-= 2.7.3 =
-
-* Reduce intermittent firewall blocks on WooCommerce and YayCurrency requests when the server pauses a PHP worker during inspection.
-* Preserve scan schedules, backup retention and notification preferences when imported settings are incomplete.
-* Improve setup previews and handling of incomplete virtual patch records.
-
-= 2.7.2 =
-
-* Prevent a duplicate page request and browser warning when Human Challenge uses its built-in JavaScript solver.
-* Preserve newer schedule settings when saving older forms and improve backup retries and retention checks.
-* Improve scan and firewall counts, notification handling, setup previews and log exclusions.
-
 == Upgrade Notice ==
+
+= 2.7.16 =
+
+Gives each site on the same hosting account its own Recovery folder. Update every site on the account.
 
 = 2.7.15 =
 

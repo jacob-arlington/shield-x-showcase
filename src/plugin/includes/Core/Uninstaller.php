@@ -367,6 +367,10 @@ final class Uninstaller
                 return true;
             }
         }
+        if (is_array($files) && preg_match('~^shieldx-recovery-[a-f0-9]{16}$~D', basename($vault)) === 1) {
+            // A site gets this folder for itself, just because there are other sites nearby.
+            return false;
+        }
         $root = realpath($root);
         $home = realpath(dirname($vault));
         if (!is_string($root) || !is_string($home)) {
