@@ -74,8 +74,12 @@ final class ScanResultStore
         }
     }
 
-    /** Delete only this scan's private records. Never follow a link outside storage. */
-    public function purge(float $deadline, callable $removeEmptyDirectory): bool
+    /**
+     * Delete only this scan's private records. Never follow a link outside storage.
+     *
+     * @param array{files:int,bytes:int}|null $freed Totals of the deleted files, also after a partial purge.
+     */
+    public function purge(float $deadline, callable $removeEmptyDirectory, ?array &$freed = null): bool
     {
         // A partial purge can remove records even when it returns false.
         if (is_link(dirname($this->directory)) || is_link($this->directory)) {
@@ -92,10 +96,12 @@ final class ScanResultStore
                 }
                 foreach (new \FilesystemIterator($collection->getPathname()) as $entry) {
                     $name = FileStorage::logicalFilename($entry->getFilename());
+                    // An interrupted write leaves its staging file behind. A retired scan never needs it.
                     if (microtime(true) >= $deadline || $entry->isLink() || !$entry->isFile()
-                        || !preg_match('/^[a-f0-9]{64}\.json$/D', $name)) {
+                        || !preg_match('/^(?:[a-f0-9]{64}\.json|\.record-\.tmp)$/D', $name)) {
                         return false;
                     }
+                    $bytes = (int) $entry->getSize();
                     if (function_exists('wp_delete_file')) {
                         wp_delete_file($entry->getPathname());
                     } else {
@@ -104,7 +110,8 @@ final class ScanResultStore
                     if (is_file($entry->getPathname())) {
                         return false;
                     }
-                    if ($name !== $entry->getFilename()) {
+                    $freed = ['files' => (int) ($freed['files'] ?? 0) + 1, 'bytes' => (int) ($freed['bytes'] ?? 0) + $bytes];
+                    if ($name !== $entry->getFilename() && $name !== '.record-.tmp') {
                         delete_option('shieldx_private_name_' . hash('sha256', $collection->getPathname() . '/' . $name));
                     }
                 }

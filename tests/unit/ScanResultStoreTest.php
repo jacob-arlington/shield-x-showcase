@@ -93,6 +93,27 @@ final class ScanResultStoreTest extends TestCase
         }
     }
 
+    public function testPurgeRemovesStagingFilesOfInterruptedWrites(): void
+    {
+        $storage = new FileStorage(sys_get_temp_dir() . '/shieldx-records-' . bin2hex(random_bytes(6)));
+        $store = new ScanResultStore($storage, str_repeat('a', 32));
+        try {
+            $store->put('issues', 'demo', ['id' => 1]);
+            $folder = $storage->baseDir() . '/scan-results/' . str_repeat('a', 32);
+            touch($folder . '/issues/notes.tmp');
+            self::assertFalse($store->purge(microtime(true) + 3, 'rmdir'), 'Other files still stop the purge.');
+            unlink($folder . '/issues/notes.tmp');
+            $store->put('issues', 'demo', ['id' => 1]);
+            FileStorage::temporaryFile($folder . '/issues', '.record-');
+            $freed = null;
+            self::assertTrue($store->purge(microtime(true) + 3, 'rmdir', $freed));
+            self::assertSame(2, $freed['files']);
+            self::assertDirectoryDoesNotExist($folder);
+        } finally {
+            $storage->remove();
+        }
+    }
+
     public function testRecordsAreIdempotentPagedAndAuthenticated(): void
     {
         $storage = new FileStorage(sys_get_temp_dir() . '/shieldx-records-' . bin2hex(random_bytes(6)));

@@ -34,6 +34,9 @@ final class LogRotator
     private const TEMP_CLEANUP_CONTENT_DIRECTORIES = ['cache', 'upgrade', 'tmp'];
     private const DATABASE_DELETE_BATCH_ROWS = 1000;
     private const DATABASE_DELETE_MAX_BATCHES = 200;
+    private const SCAN_LEFTOVER_OPTION = 'shieldx_scan_leftover_pending';
+    private const SCAN_LEFTOVER_CRON_SECONDS = 10;
+    private const SCAN_LEFTOVER_CLI_SECONDS = 600;
 
     /** @var FileStorage */
     private $storage;
@@ -55,6 +58,12 @@ final class LogRotator
 
     /** @var AuditLogger|null */
     private $logger;
+
+    /** @var array{files:int,bytes:int}|null Scan result files deleted by the current database target. */
+    private $freedScanResults;
+
+    /** @var bool Another process was cleaning the scan results. */
+    private $scanCleanupBusy = false;
 
     /**
      * @param LogRotationSettings|null $settings
@@ -582,9 +591,10 @@ final class LogRotator
             'scan_truncation_reason' => $scanTruncationReason,
             'scan_truncation_limit' => $scanTruncationLimit,
             'message' => $limitedTargets
-                ? 'Log rotation reached its batch limit. Remaining rows will be retried on the next rotation.'
+                ? 'Log rotation reached its batch limit. Remaining records will be retried on the next rotation.'
                 : ($hasWarnings ? 'Log rotation completed with warnings.' : 'Log rotation completed.'),
         ];
+        $result += array_intersect_key($targetResults['db_scan_history'] ?? [], ['leftover_kept' => 0, 'leftover_shared' => false, 'leftover_more' => false]);
         $this->record($result);
         $this->logRotationResult($result);
 
@@ -980,10 +990,17 @@ final class LogRotator
         $target = (string) $targets[$index];
         $result = $this->rotateDatabaseTarget($target, (int) ($state['retention_days'] ?? 90), true, 1);
         if (($result['status'] ?? '') !== 'completed') {
-            $message = __('Database log rotation failed. The job can be resumed after the database error is fixed.', 'xerotact-shield-x-security');
-            $state['deleted_rows'] = (int) ($state['deleted_rows'] ?? 0) + max(0, (int) ($result['deleted_rows'] ?? 0));
+            $message = !empty($result['busy'])
+                ? __('Another log rotation is still removing old scan results. Resume this job in a few minutes.', 'xerotact-shield-x-security')
+                : __('Database log rotation failed. The job can be resumed after the database error is fixed.', 'xerotact-shield-x-security');
+            foreach (['deleted_rows', 'deleted_files', 'deleted_bytes'] as $total) {
+                $state[$total] = (int) ($state[$total] ?? 0) + max(0, (int) ($result[$total] ?? 0));
+            }
             if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, [
                 'deleted_rows' => $state['deleted_rows'],
+                'deleted_files' => $state['deleted_files'],
+                'deleted_bytes' => $state['deleted_bytes'],
+                'leftover_kept' => max((int) ($state['leftover_kept'] ?? 0), (int) ($result['leftover_kept'] ?? 0)),
                 'status' => 'paused',
                 'paused_reason' => $message,
                 'last_error' => $message,
@@ -999,10 +1016,17 @@ final class LogRotator
 
         $deletedRows = (int) ($state['deleted_rows'] ?? 0) + max(0, (int) ($result['deleted_rows'] ?? 0));
         $remainingRows = isset($result['remaining']) && is_array($result['remaining']) ? max(0, (int) ($result['remaining']['count'] ?? 0)) : 0;
-        $nextIndex = $remainingRows > 0 ? $index : $index + 1;
+        // Continue only while files disappear. Folders that cannot be deleted would keep the job running forever.
+        $leftoverContinues = !empty($result['leftover_more']) && (int) ($result['deleted_files'] ?? 0) + (int) ($result['leftover_folders'] ?? 0) > 0;
+        $nextIndex = $remainingRows > 0 || $leftoverContinues ? $index : $index + 1;
         if (!$this->resumableJobs->checkpoint('log_rotation', $jobId, [
             'db_index' => $nextIndex,
+            'deleted_files' => (int) ($state['deleted_files'] ?? 0) + (int) ($result['deleted_files'] ?? 0),
+            'deleted_bytes' => (int) ($state['deleted_bytes'] ?? 0) + (int) ($result['deleted_bytes'] ?? 0),
             'deleted_rows' => $deletedRows,
+            'leftover_kept' => max((int) ($state['leftover_kept'] ?? 0), (int) ($result['leftover_kept'] ?? 0)),
+            'leftover_shared' => !empty($state['leftover_shared']) || !empty($result['leftover_shared']),
+            'leftover_more' => !empty($result['leftover_more']) && !$leftoverContinues,
         ])) {
             return $this->rotationWriteFailure($state);
         }
@@ -1287,6 +1311,12 @@ final class LogRotator
                 $result['message'] = ($result['failed_files'] > 0 ? $result['message'] . ' ' : '')
                     . __('Some logs changed during rotation and were skipped. Scan again to review them.', 'xerotact-shield-x-security');
             }
+            $result += array_intersect_key($state, ['leftover_kept' => 0, 'leftover_shared' => false, 'leftover_more' => false]);
+            if (!empty($state['leftover_kept']) || !empty($state['leftover_more'])) {
+                $result['message'] = $result['status'] === 'completed_with_warnings' ? $result['message'] : '';
+                $result['status'] = 'completed_with_warnings';
+            }
+            $result['message'] = trim($result['message'] . ' ' . implode(' ', self::leftoverNotes($state)));
             if ($result['excluded_file_logs']) {
                 $result['message'] .= ' ' . __('Excluded logs were kept.', 'xerotact-shield-x-security');
             }
@@ -1298,6 +1328,21 @@ final class LogRotator
         }
 
         return $result;
+    }
+
+    /**
+     * Why old scan folders are still there after a rotation.
+     *
+     * @param array<string,mixed> $result
+     * @return array<int,string>
+     */
+    public static function leftoverNotes(array $result): array
+    {
+        return array_values(array_filter([
+            !empty($result['leftover_kept']) ? __('Some old scan folders were kept, because they contain unknown or locked files.', 'xerotact-shield-x-security') : '',
+            !empty($result['leftover_more']) ? __('Some old scan folders are left. The next rotation continues with them.', 'xerotact-shield-x-security') : '',
+            !empty($result['leftover_shared']) ? __('Leftover scan folders were not checked, because another site can use the same SHIELD-X storage folder.', 'xerotact-shield-x-security') : '',
+        ]));
     }
 
     private function newLogRotationJobId(): string
@@ -1778,6 +1823,8 @@ final class LogRotator
         $deletedRows = 0;
         $failed = false;
         $limited = false;
+        $this->freedScanResults = null;
+        $this->scanCleanupBusy = false;
         $sqls = $all ? $this->databaseDeleteAllSqls($definition) : $this->databaseDeleteSqls($definition);
         foreach ($sqls as $sql) {
             $cutoff = !$all && strpos($sql, '%s') !== false
@@ -1799,14 +1846,28 @@ final class LogRotator
             }
         }
 
+        $leftover = ['folders' => 0, 'kept' => 0, 'more' => false, 'shared' => false];
+        if ($target === 'db_scan_history' && !$failed) {
+            // A complete rotation ignores the retention period, but a very new folder can belong to a scan that just ended.
+            $leftover = $this->removeLeftoverScanResults($all ? 86400 : max(1, $retentionDays) * 86400);
+            $failed = $leftover === null;
+            $limited = $limited || (!$all && !empty($leftover['more']));
+        }
+
         $remaining = $this->databaseTargetInventory($target);
         $failed = $failed || !empty($remaining['error']);
+        $warning = $limited || (!$all && !empty($leftover['kept']));
         return [
-            'status' => $failed ? 'failed' : ($limited ? 'completed_with_warnings' : 'completed'),
+            'status' => $failed ? 'failed' : ($warning ? 'completed_with_warnings' : 'completed'),
             'batch_limit_reached' => $limited,
             'type' => 'database',
-            'deleted_files' => 0,
-            'deleted_bytes' => 0,
+            'deleted_files' => (int) ($this->freedScanResults['files'] ?? 0),
+            'deleted_bytes' => (int) ($this->freedScanResults['bytes'] ?? 0),
+            'leftover_folders' => (int) ($leftover['folders'] ?? 0),
+            'leftover_kept' => (int) ($leftover['kept'] ?? 0),
+            'leftover_more' => !empty($leftover['more']),
+            'leftover_shared' => !empty($leftover['shared']),
+            'busy' => $failed && $this->scanCleanupBusy,
             'trimmed_files' => 0,
             'trimmed_bytes' => 0,
             'failed_files' => 0,
@@ -2799,6 +2860,7 @@ final class LogRotator
         }
         try {
             if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                $this->scanCleanupBusy = true;
                 return [0, false];
             }
             // Persist IDs before the DELETE so a timeout between SQL and file cleanup is recoverable.
@@ -2852,11 +2914,156 @@ final class LogRotator
         };
         foreach (array_diff($ids, $retained) as $id) {
             if (is_string($id) && preg_match('/^[a-f0-9]{32}$/D', $id)
-                && !(new ScanResultStore($this->storage, $id))->purge($deadline, $removeEmptyDirectory)) {
+                && !(new ScanResultStore($this->storage, $id))->purge($deadline, $removeEmptyDirectory, $this->freedScanResults)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Remove result folders whose history record is gone. Versions before 2.7.0 deleted only the record.
+     *
+     * @return array{folders:int,kept:int,more:bool,shared:bool}|null Null when the folders could not be checked safely.
+     */
+    private function removeLeftoverScanResults(int $minimumAge): ?array
+    {
+        $result = ['folders' => 0, 'kept' => 0, 'more' => false, 'shared' => false];
+        $directory = $this->storage->baseDir() . '/scan-results';
+        // The sites of a network share this folder, but each site has its own history. No site can tell what is left over.
+        if (!is_dir($directory)) {
+            return $result;
+        }
+        // The same is true for a copied site that still uses the folder of the original.
+        if (BackupScope::multisite() || !$this->storage->isProvenOwn()) {
+            $result['shared'] = true;
+            return $result;
+        }
+        $path = $directory . '/retention.lock';
+        if (is_link($directory) || is_link($path)) {
+            return null;
+        }
+        $lock = fopen($path, 'c+b');
+        if (!$lock) {
+            return null;
+        }
+        try {
+            if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                // Another cleanup is working on the same folders.
+                return $result;
+            }
+            $names = scandir($directory);
+            $unfinished = $this->unfinishedScanIds();
+            if (!is_array($names) || $unfinished === null) {
+                return null;
+            }
+            // A partial purge makes a folder look new, so its removal continues whatever its age.
+            $started = (string) get_option(self::SCAN_LEFTOVER_OPTION, '');
+            $cutoff = time() - $minimumAge;
+            $ids = [];
+            foreach ($names as $id) {
+                if (preg_match('/^[a-f0-9]{32}$/D', $id) && !isset($unfinished[$id]) && !is_link($directory . '/' . $id)
+                    && is_dir($directory . '/' . $id) && ($id === $started || $this->scanResultsOlderThan($directory . '/' . $id, $cutoff))) {
+                    $ids[] = $id;
+                }
+            }
+            $ids = $this->beginAt($started, $ids);
+            $deadline = microtime(true) + $this->leftoverSeconds();
+            $removeEmptyDirectory = function (string $path): bool {
+                return !is_link($path) && $this->removeCleanupDirectory($path);
+            };
+            foreach (array_chunk($ids, 500) as $chunk) {
+                $lookup = 'SELECT scan_id FROM %i WHERE scan_id IN (' . implode(',', array_fill(0, count($chunk), '%s')) . ')';
+                $recorded = $this->wpdb->get_col($this->wpdb->prepare($lookup, array_merge([$this->wpdb->prefix . 'shieldx_scans'], $chunk)));
+                if (!is_array($recorded) || !empty($this->wpdb->last_error)) {
+                    return null;
+                }
+                foreach (array_diff($chunk, $recorded) as $id) {
+                    // Older versions kept unfinished scans in the database only.
+                    if ($this->durableJobs->read('scan', $id) !== null) {
+                        continue;
+                    }
+                    if (microtime(true) >= $deadline) {
+                        $result['more'] = true;
+                        return $result;
+                    }
+                    update_option(self::SCAN_LEFTOVER_OPTION, $id, false);
+                    if ((new ScanResultStore($this->storage, $id))->purge($deadline, $removeEmptyDirectory, $this->freedScanResults)) {
+                        $result['folders']++;
+                    } elseif (microtime(true) >= $deadline) {
+                        $result['more'] = true;
+                        return $result;
+                    } else {
+                        // An unknown or locked file. Leave it and continue with the other folders.
+                        $result['kept']++;
+                    }
+                }
+            }
+            delete_option(self::SCAN_LEFTOVER_OPTION);
+            return $result;
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    /**
+     * Begin where the last run stopped, so folders that cannot be deleted do not block the ones after them.
+     *
+     * @param array<int,string> $ids
+     * @return array<int,string>
+     */
+    private function beginAt(string $started, array $ids): array
+    {
+        $position = array_search($started, $ids, true);
+
+        return is_int($position) ? array_merge(array_slice($ids, $position), array_slice($ids, 0, $position)) : $ids;
+    }
+
+    /** Running, paused, blocked and retired scans still need their results. @return array<string,bool>|null */
+    private function unfinishedScanIds(): ?array
+    {
+        $ids = [];
+        $jobs = $this->storage->baseDir() . '/jobs/scans';
+        foreach ([$jobs, $jobs . '/retired'] as $directory) {
+            if (!file_exists($directory)) {
+                continue;
+            }
+            $names = is_dir($directory) ? scandir($directory) : false;
+            if (!is_array($names)) {
+                return null;
+            }
+            foreach ($names as $name) {
+                // Lock files stay after a scan ends.
+                if (substr($name, -5) !== '.lock' && preg_match('/^(?:[a-f0-9]{32}-)?([a-f0-9]{32})(?:[.-]|$)/D', $name, $match)) {
+                    $ids[$match[1]] = true;
+                }
+            }
+        }
+
+        return $ids;
+    }
+
+    private function scanResultsOlderThan(string $directory, int $cutoff): bool
+    {
+        // New records change the time of their collection, not of the scan folder.
+        foreach (array_merge([$directory], glob($directory . '/*', GLOB_ONLYDIR) ?: []) as $path) {
+            $modified = filemtime($path);
+            if (!is_int($modified) || $modified > $cutoff) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function leftoverSeconds(): int
+    {
+        // A server job can run WP-Cron through WP-CLI. Other scheduled tasks wait behind this one.
+        if (function_exists('wp_doing_cron') && wp_doing_cron()) {
+            return self::SCAN_LEFTOVER_CRON_SECONDS;
+        }
+
+        return defined('WP_CLI') && WP_CLI ? self::SCAN_LEFTOVER_CLI_SECONDS : self::LOG_ROTATION_BATCH_SECONDS;
     }
 
     private function databaseDeleteBatchSql(string $sql): string

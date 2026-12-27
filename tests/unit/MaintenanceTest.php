@@ -616,6 +616,341 @@ final class MaintenanceTest extends TestCase
         self::assertTrue((new \ShieldX\Storage\ScanResultStore($storage, $active))->contains('issues', 'one'));
     }
 
+    /** @return array{0:LogRotator,1:object,2:string,3:FileStorage} */
+    private function leftoverRotator(array $recorded = []): array
+    {
+        delete_option('shieldx_scan_leftover_pending');
+        $storage = new FileStorage($this->baseDir . '/leftover');
+        $db = new class($recorded) {
+            public $prefix = 'wp_';
+            public $recorded;
+            public $delay = 0;
+            public $last_error = '';
+            public $args = [];
+            public function __construct(array $recorded) { $this->recorded = $recorded; }
+            // Recorded scans are recent, so the retention query finds none of them.
+            public function get_col($sql) { usleep(strpos($sql, '%i') !== false ? $this->delay : 0); return strpos($sql, '%i') !== false ? $this->recorded : []; }
+            public function get_row($sql) { return ['record_count' => 0]; }
+            public function prepare($sql, ...$args) { $this->args = strpos($sql, '%i') !== false ? $args[0] : $this->args; return $sql; }
+            public function query($sql) { return 0; }
+        };
+
+        return [new LogRotator($storage, null, $db, $this->baseDir), $db, $storage->baseDir() . '/scan-results/', $storage];
+    }
+
+    private function scanFolder(FileStorage $storage, string $id, int $days): string
+    {
+        (new \ShieldX\Storage\ScanResultStore($storage, $id))->put('paths', 'one', ['path' => 'sample']);
+        $folder = $storage->baseDir() . '/scan-results/' . $id;
+        touch($folder . '/paths', time() - $days * 86400);
+        touch($folder, time() - $days * 86400);
+
+        return $folder;
+    }
+
+    private function rotateScans(LogRotator $rotator, bool $all = false): array
+    {
+        $method = new ReflectionMethod($rotator, 'rotateDatabaseTarget');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        return $method->invoke($rotator, 'db_scan_history', 7, $all);
+    }
+
+    public function testRotationRemovesOnlyOldScanFoldersWithoutRecordOrJob(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator([str_repeat('b', 32)]);
+        $left = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $kept = [
+            'recorded' => $this->scanFolder($storage, str_repeat('b', 32), 8),
+            'recent' => $this->scanFolder($storage, str_repeat('c', 32), 6),
+            'blocked' => $this->scanFolder($storage, str_repeat('d', 32), 8),
+            'protected job name' => $this->scanFolder($storage, str_repeat('e', 32), 8),
+            'retired' => $this->scanFolder($storage, str_repeat('f', 32), 8),
+            'new record in an old folder' => $this->scanFolder($storage, str_repeat('1', 32), 8),
+        ];
+        touch($kept['new record in an old folder'] . '/paths');
+        $jobs = $storage->baseDir() . '/jobs/scans';
+        mkdir($jobs . '/retired/' . str_repeat('f', 32) . '-0123456789abcdef', 0700, true);
+        touch($jobs . '/' . str_repeat('a', 32) . '.json.lock');
+        touch($jobs . '/' . str_repeat('d', 32) . '.json.blocked');
+        touch($jobs . '/' . str_repeat('9', 32) . '-' . str_repeat('e', 32) . '.json');
+
+        $result = $this->rotateScans($rotator);
+
+        self::assertSame('completed', $result['status']);
+        self::assertSame([1, 0, 1], [$result['leftover_folders'], $result['leftover_kept'], $result['deleted_files']]);
+        self::assertGreaterThan(0, $result['deleted_bytes']);
+        self::assertDirectoryDoesNotExist($left);
+        foreach ($kept as $reason => $folder) {
+            self::assertDirectoryExists($folder . '/paths', $reason);
+        }
+        self::assertFalse(get_option('shieldx_scan_leftover_pending', false));
+    }
+
+    public function testCompleteRotationKeepsTheScanFoldersOfTheLastDay(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $old = $this->scanFolder($storage, str_repeat('a', 32), 2);
+        $new = $this->scanFolder($storage, str_repeat('b', 32), 0);
+        self::assertSame(1, $this->rotateScans($rotator, true)['leftover_folders']);
+        self::assertDirectoryDoesNotExist($old);
+        self::assertDirectoryExists($new);
+    }
+
+    public function testDatabaseErrorKeepsEveryScanFolder(): void
+    {
+        [$rotator, $db, , $storage] = $this->leftoverRotator();
+        $folder = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $method = new ReflectionMethod($rotator, 'removeLeftoverScanResults');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $db->last_error = 'Table is missing';
+        self::assertNull($method->invoke($rotator, 86400));
+        self::assertDirectoryExists($folder . '/paths');
+    }
+
+    public function testUnknownFileKeepsItsScanFolderButNotTheOthers(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $strange = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $left = $this->scanFolder($storage, str_repeat('b', 32), 8);
+        touch($strange . '/unrelated.txt');
+        touch($strange, time() - 8 * 86400);
+        $result = $this->rotateScans($rotator);
+        self::assertSame('completed_with_warnings', $result['status']);
+        self::assertSame([1, 1], [$result['leftover_folders'], $result['leftover_kept']]);
+        self::assertFileExists($strange . '/unrelated.txt');
+        self::assertDirectoryDoesNotExist($left);
+    }
+
+    public function testScanFolderRemovalStopsAtTheTimeLimitAndContinuesLater(): void
+    {
+        [$rotator, $db, , $storage] = $this->leftoverRotator();
+        $folder = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $db->delay = 3100000;
+        $result = $this->rotateScans($rotator);
+        self::assertSame('completed_with_warnings', $result['status']);
+        self::assertTrue($result['batch_limit_reached']);
+        self::assertTrue($result['leftover_more']);
+        self::assertDirectoryExists($folder . '/paths');
+        $db->delay = 0;
+        self::assertSame('completed', $this->rotateScans($rotator)['status']);
+        self::assertDirectoryDoesNotExist($folder);
+    }
+
+    /** @return array<string,mixed> */
+    private function rotateScansInJob(LogRotator $rotator, FileStorage $storage): array
+    {
+        $jobs = new \ShieldX\Storage\ResumableJobStore($storage);
+        $id = str_repeat('9', 32);
+        self::assertNotEmpty($jobs->start('log_rotation', $id, ['phase' => 'database', 'db_targets' => ['db_scan_history'], 'db_index' => 0, 'retention_days' => 7]));
+        $method = new ReflectionMethod($rotator, 'runProgressiveLogRotationDatabase');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $method->invoke($rotator, $id, (array) $jobs->read('log_rotation', $id));
+
+        return (array) $jobs->read('log_rotation', $id);
+    }
+
+    /** @param array<string,mixed> $state @return array<string,mixed> */
+    private function finishedJob(LogRotator $rotator, array $state): array
+    {
+        $method = new ReflectionMethod($rotator, 'progressiveLogRotationResult');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        return $method->invoke($rotator, ['status' => 'completed'] + $state);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testJobContinuesWhileScanFilesDisappearAndKeepsItsTotals(): void
+    {
+        // The first deleted file uses up the time of the batch.
+        eval('function wp_delete_file($file) { unlink($file); usleep($GLOBALS["shieldx_slow_delete"] ?? 0); }');
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        foreach (['a', 'b', 'c'] as $letter) {
+            $this->scanFolder($storage, str_repeat($letter, 32), 8);
+        }
+        (new \ShieldX\Storage\ScanResultStore($storage, str_repeat('a', 32)))->put('paths', 'two', ['path' => 'sample']);
+        $GLOBALS['shieldx_slow_delete'] = 3100000;
+        update_option('shieldx_scan_retention_pending', [str_repeat('a', 32)], false);
+        $paused = $this->rotateScansInJob($rotator, $storage);
+        self::assertSame(['paused', 1], [$paused['status'], $paused['deleted_files']]);
+        self::assertGreaterThan(0, $paused['deleted_bytes']);
+
+        delete_option('shieldx_scan_retention_pending');
+        $jobs = new \ShieldX\Storage\ResumableJobStore($storage);
+        $jobs->resume('log_rotation', str_repeat('9', 32));
+        $method = new ReflectionMethod($rotator, 'runProgressiveLogRotationDatabase');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $run = static function () use ($method, $rotator, $jobs): array {
+            $method->invoke($rotator, str_repeat('9', 32), (array) $jobs->read('log_rotation', str_repeat('9', 32)));
+            return (array) $jobs->read('log_rotation', str_repeat('9', 32));
+        };
+        $first = $run();
+        self::assertSame([0, 2], [$first['db_index'], $first['deleted_files']], 'Files were deleted, so the job continues with the same target.');
+        $GLOBALS['shieldx_slow_delete'] = 0;
+        $second = $run();
+        self::assertSame([1, 3, false], [$second['db_index'], $second['deleted_files'], $second['leftover_more']]);
+    }
+
+    public function testBusyScanCleanupPausesTheJobWithTheRealReason(): void
+    {
+        [$rotator, , $folders, $storage] = $this->leftoverRotator();
+        $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $lock = fopen($folders . 'retention.lock', 'c+b');
+        self::assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+        $state = $this->rotateScansInJob($rotator, $storage);
+        fclose($lock);
+        self::assertSame('paused', $state['status']);
+        self::assertSame('Another log rotation is still removing old scan results. Resume this job in a few minutes.', $state['paused_reason']);
+    }
+
+    public function testUnfinishedScanOfAnOlderVersionKeepsItsFolder(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $id = str_repeat('a', 32);
+        $folder = $this->scanFolder($storage, $id, 8);
+        $jobs = new \ShieldX\Storage\DurableJobStore();
+        self::assertTrue($jobs->save('scan', $id, ['status' => 'paused'], 3600));
+        self::assertSame(0, $this->rotateScans($rotator)['leftover_folders']);
+        self::assertDirectoryExists($folder . '/paths');
+        $jobs->delete('scan', $id);
+        self::assertSame(1, $this->rotateScans($rotator)['leftover_folders']);
+    }
+
+    public function testJobDoesNotRepeatWhenNoScanFolderCanBeRemoved(): void
+    {
+        [$rotator, $db, , $storage] = $this->leftoverRotator();
+        $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $db->delay = 3100000;
+        $state = $this->rotateScansInJob($rotator, $storage);
+        self::assertSame(1, $state['db_index'], 'A batch without progress ends this target.');
+        $result = $this->finishedJob($rotator, $state);
+        self::assertSame('completed_with_warnings', $result['status']);
+        self::assertSame('Some old scan folders are left. The next rotation continues with them.', $result['message']);
+    }
+
+    public function testJobNamesKeptScanFolders(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $strange = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        touch($strange . '/unrelated.txt');
+        touch($strange, time() - 8 * 86400);
+        $state = $this->rotateScansInJob($rotator, $storage);
+        self::assertSame([1, 1], [$state['db_index'], $state['leftover_kept']]);
+        $result = $this->finishedJob($rotator, $state);
+        self::assertSame(1, $result['leftover_kept']);
+        self::assertSame('completed_with_warnings', $result['status']);
+        self::assertSame('Some old scan folders were kept, because they contain unknown or locked files.', $result['message']);
+    }
+
+    public function testBusyScanFolderCleanupIsNoDatabaseError(): void
+    {
+        [$rotator, , $folders, $storage] = $this->leftoverRotator();
+        $folder = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $method = new ReflectionMethod($rotator, 'removeLeftoverScanResults');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $lock = fopen($folders . 'retention.lock', 'c+b');
+        self::assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+        self::assertSame(0, $method->invoke($rotator, 86400)['folders'] ?? null);
+        self::assertDirectoryExists($folder . '/paths');
+        fclose($lock);
+        self::assertSame(1, $method->invoke($rotator, 86400)['folders'] ?? null);
+    }
+
+    public function testScanFolderRemovalBeginsWhereItStopped(): void
+    {
+        [$rotator, $db, , $storage] = $this->leftoverRotator();
+        $ids = [str_repeat('a', 32), str_repeat('b', 32), str_repeat('c', 32)];
+        foreach ($ids as $id) {
+            $this->scanFolder($storage, $id, 8);
+        }
+        update_option('shieldx_scan_leftover_pending', $ids[1], false);
+        self::assertSame(3, $this->rotateScans($rotator)['leftover_folders']);
+        self::assertSame(['wp_shieldx_scans', $ids[1], $ids[2], $ids[0]], $db->args);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testScheduledCleanupKeepsItsShortLimitUnderWpCli(): void
+    {
+        define('WP_CLI', true);
+        [$rotator] = $this->leftoverRotator();
+        $method = new ReflectionMethod($rotator, 'leftoverSeconds');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        self::assertFalse(function_exists('wp_doing_cron'));
+        self::assertSame(600, $method->invoke($rotator));
+        eval('function wp_doing_cron() { return true; }');
+        self::assertSame(10, $method->invoke($rotator));
+    }
+
+    public function testStartedScanFolderRemovalContinuesAtAnyAge(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $folder = $this->scanFolder($storage, str_repeat('a', 32), 0);
+        update_option('shieldx_scan_leftover_pending', str_repeat('a', 32), false);
+        self::assertSame(1, $this->rotateScans($rotator)['leftover_folders']);
+        self::assertDirectoryDoesNotExist($folder);
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testNetworkSitesKeepTheSharedScanFolders(): void
+    {
+        if (!function_exists('is_multisite')) {
+            eval('function is_multisite() { return true; }');
+        }
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $folder = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $result = $this->rotateScans($rotator);
+        self::assertSame(0, $result['leftover_folders']);
+        self::assertTrue($result['leftover_shared']);
+        self::assertDirectoryExists($folder);
+    }
+
+    public function testStorageThatIsNotProvenOwnKeepsItsScanFolders(): void
+    {
+        [$rotator, , , $storage] = $this->leftoverRotator();
+        $folder = $this->scanFolder($storage, str_repeat('a', 32), 8);
+        $known = new \ReflectionProperty(\ShieldX\Storage\StorageOwner::class, 'known');
+        if (PHP_VERSION_ID < 80100) {
+            $known->setAccessible(true);
+        }
+        self::assertTrue($storage->isProvenOwn());
+        self::assertNotSame([], $known->getValue());
+        // The storage tests cover how a copied site gets this answer.
+        $known->setValue(null, array_fill_keys(array_keys($known->getValue()), \ShieldX\Storage\StorageOwner::UNSURE));
+        try {
+            $result = $this->rotateScans($rotator);
+            self::assertSame('completed', $result['status']);
+            self::assertSame(0, $result['leftover_folders']);
+            self::assertTrue($result['leftover_shared']);
+            self::assertDirectoryExists($folder . '/paths');
+        } finally {
+            \ShieldX\Storage\StorageOwner::forget();
+        }
+        self::assertSame(1, $this->rotateScans($rotator)['leftover_folders']);
+    }
+
     public function testRefusedRotationWritesAndQueueRecovery(): void
     {
         $storage = new FileStorage($this->baseDir . '/store');

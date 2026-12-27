@@ -73,6 +73,8 @@ final class Uninstaller
         'shieldx_updates_state',
         'shieldx_updates_recovery_refreshed_version',
         'shieldx_log_rotation_settings',
+        'shieldx_scan_retention_pending',
+        'shieldx_scan_leftover_pending',
         'shieldx_log_rotation_last_result',
         'shieldx_log_rotation_last_file_scan',
         'shieldx_temp_cleanup_last_result',

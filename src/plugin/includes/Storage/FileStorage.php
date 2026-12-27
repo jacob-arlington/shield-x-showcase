@@ -951,6 +951,12 @@ final class FileStorage
         return preg_match('~^shield-x-storage-[a-f0-9]{16}$~D', basename($this->baseDir)) === 1 && $this->owner() === StorageOwner::OWN;
     }
 
+    /** False when the folder is known to belong to another site, or when nothing proves whose it is. */
+    public function isProvenOwn(): bool
+    {
+        return $this->owner() === StorageOwner::OWN;
+    }
+
     /** Whose folder this is, or an empty string when no valid marker is in it. */
     private function owner(): string
     {

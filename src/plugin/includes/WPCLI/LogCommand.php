@@ -94,6 +94,14 @@ final class LogCommand
         \WP_CLI::line('Trimmed files: ' . (string) ($result['trimmed_files'] ?? 0));
         \WP_CLI::line('Trimmed bytes: ' . (string) ($result['trimmed_bytes'] ?? 0));
         \WP_CLI::line('Deleted DB rows: ' . (string) ($result['deleted_rows'] ?? 0));
+        $scans = $result['target_results']['db_scan_history'] ?? [];
+        \WP_CLI::line('Removed leftover scan folders: ' . (string) ($scans['leftover_folders'] ?? 0));
+        if (!empty($scans['leftover_shared'])) {
+            \WP_CLI::warning('Leftover scan folders were not checked, because another site can use the same SHIELD-X storage folder.');
+        }
+        if (!empty($scans['leftover_kept'])) {
+            \WP_CLI::warning('Scan folders that could not be removed: ' . (string) $scans['leftover_kept'] . '. They contain unknown or locked files.');
+        }
         if ($failed) {
             \WP_CLI::error('One or more rotation targets failed or could not run.');
             return;

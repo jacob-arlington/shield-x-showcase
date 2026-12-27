@@ -14581,6 +14581,9 @@ final class AdminPage
                             <?php /* translators: %d: number of log files that could not be processed. */ ?>
                             <p><?php echo esc_html(sprintf(_n('%d log file could not be processed. Check filesystem ownership and permissions.', '%d log files could not be processed. Check filesystem ownership and permissions.', $logRotationFailedFiles, 'xerotact-shield-x-security'), $logRotationFailedFiles)); ?></p>
                         <?php endif; ?>
+                        <?php foreach ($logRotationHasWarnings ? LogRotator::leftoverNotes((new LogRotationSettings())->lastResult()) : [] as $logRotationNote) : ?>
+                            <p><?php echo esc_html($logRotationNote); ?></p>
+                        <?php endforeach; ?>
                         <?php if (!$logRotationHasWarnings && $logRotationDeletedFiles === 0 && $logRotationDeletedRows === 0) : ?>
                             <p><?php echo esc_html__('All eligible logs were already cleared, so nothing needed removal.', 'xerotact-shield-x-security'); ?></p>
                         <?php endif; ?>
@@ -18799,6 +18802,10 @@ final class AdminPage
                     <?php $this->renderDetail(__('Last run', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? $this->formatUtcTime((string) $lastResult['ran_at']) : __('Never', 'xerotact-shield-x-security')); ?>
                     <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
                     <?php $this->renderDetail(__('Last result', 'xerotact-shield-x-security'), !empty($lastResult['status']) ? $this->formatLabel((string) $lastResult['status']) . ' / ' . sprintf(__('%1$d files rotated, %2$s cleared, %3$d DB rows removed', 'xerotact-shield-x-security'), $rotatedFileCount, $this->formatBytes($clearedByteCount), (int) ($lastResult['deleted_rows'] ?? 0)) : __('No rotation recorded', 'xerotact-shield-x-security')); ?>
+                    <?php $leftoverNotes = LogRotator::leftoverNotes($lastResult); ?>
+                    <?php if ($leftoverNotes) : ?>
+                        <?php $this->renderDetail(__('Old scan folders', 'xerotact-shield-x-security'), implode(' ', $leftoverNotes)); ?>
+                    <?php endif; ?>
                 </dl>
 
                 <?php if ($logRows) : ?>
