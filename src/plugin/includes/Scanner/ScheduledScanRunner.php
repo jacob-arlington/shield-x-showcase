@@ -23,6 +23,8 @@ final class ScheduledScanRunner
     private const PROGRESS_CONTINUATION_DELAY = 60;
     private const PROGRESS_MAX_BATCHES_PER_RUN = 3;
     private const PROGRESS_MAX_SECONDS_PER_RUN = 24;
+    /** The time when the Google Drive copy of an update backup is due in the same request. */
+    private const PROGRESS_SHARED_SECONDS_PER_RUN = 16;
 
     /** @var LocalScanner */
     private $scanner;
@@ -673,6 +675,9 @@ final class ScheduledScanRunner
     private function runProgressiveBatches(string $scanId): array
     {
         $started = microtime(true);
+        $seconds = \ShieldX\Support\BackgroundTime::slice(
+            \ShieldX\Support\BackgroundTime::isDue(\ShieldX\Maintenance\NativeUpdateRemoteBackup::HOOK) ? self::PROGRESS_SHARED_SECONDS_PER_RUN : self::PROGRESS_MAX_SECONDS_PER_RUN
+        );
         $result = [
             'scan_id' => $scanId,
             'status' => 'failed',
@@ -682,7 +687,7 @@ final class ScheduledScanRunner
 
         while ($batches < self::PROGRESS_MAX_BATCHES_PER_RUN) {
             // The last batch gets only the time that is left. Below two seconds it could not do useful work.
-            $left = (int) floor(self::PROGRESS_MAX_SECONDS_PER_RUN - (microtime(true) - $started));
+            $left = (int) floor($seconds - (microtime(true) - $started));
             if ($left < 2) {
                 break;
             }

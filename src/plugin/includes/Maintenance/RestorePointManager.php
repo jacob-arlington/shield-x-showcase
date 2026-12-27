@@ -293,13 +293,21 @@ final class RestorePointManager
         return $this->createScopedRestorePoint($mode, $userId, $beforeComponents, $eventPolicy);
     }
 
+    /** @return array<int,string> */
+    private static function hardeningFileComponents(): array
+    {
+        return array_map(static function (string $name): string {
+            return 'file.' . $name;
+        }, array_merge(['config', 'root'], \ShieldX\Security\Hardening::dataDirectoryNames()));
+    }
+
     /** @param array<string,array<mixed>> $beforeComponents @return array<string,mixed> */
     public function createRuntimeScopedRestorePoint(string $mode, int $userId, array $beforeComponents, array $rateScope = [], array $activationScope = [], string $reservedId = ''): array
     {
         $optionComponent = 'option.' . ScopedChangeBackup::optionName($mode);
         $allowed = [$optionComponent];
         if (self::optionSetScopeKey($mode) !== '') {
-            $allowed = ['file.config', 'file.root', 'file.uploads', 'file.cache', 'file.upgrade'];
+            $allowed = self::hardeningFileComponents();
             if ($mode === self::SETUP_PROFILE) {
                 $allowed[] = LockdownChangeBackup::COMPONENT;
             }
@@ -307,7 +315,7 @@ final class RestorePointManager
                 $allowed[] = 'option.' . $name;
             }
         } elseif ($mode === self::HARDENING_FILES) {
-            $allowed = array_merge($allowed, [ScopedChangeBackup::RATE_COMPONENT, 'file.config', 'file.root', 'file.uploads', 'file.cache', 'file.upgrade']);
+            $allowed = array_merge($allowed, [ScopedChangeBackup::RATE_COMPONENT], self::hardeningFileComponents());
         } elseif ($mode === self::LOCKDOWN_ACTIVATION) {
             $allowed[] = 'lockdown';
         } elseif ($mode === self::WORDPRESS_REWRITE) {

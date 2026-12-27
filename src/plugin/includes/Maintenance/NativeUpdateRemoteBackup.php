@@ -6,6 +6,9 @@ namespace ShieldX\Maintenance;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Scanner\ScheduledScanRunner;
+use ShieldX\Support\BackgroundTime;
+
 /**
  * Sends the finished local backup of an update to Google Drive, in small steps after the update.
  * An update needs only its complete local backup. It never waits for Drive.
@@ -16,6 +19,8 @@ final class NativeUpdateRemoteBackup
     private const OPTION_PREFIX = 'shieldx_native_update_upload_';
     /** All uploads of one request share this time. A server that starts WP-Cron every few minutes would otherwise need hours. */
     private const RUN_SECONDS = 20;
+    /** The time when a file scan is due in the same request. */
+    private const SHARED_RUN_SECONDS = 8;
     /** @var float */
     private static $stopAt = 0.0;
 
@@ -67,11 +72,17 @@ final class NativeUpdateRemoteBackup
             // Publish the next tick first so process termination can resume the upload.
             // It is due after this run, or a second cron runner would meet the lock of this one.
             self::retryIn($args, 60);
-            self::$stopAt = self::$stopAt > 0 ? self::$stopAt : microtime(true) + self::RUN_SECONDS;
+            self::$stopAt = self::$stopAt > 0 ? self::$stopAt : microtime(true) + BackgroundTime::slice(
+                BackgroundTime::isDue(ScheduledScanRunner::HOOK) ? self::SHARED_RUN_SECONDS : self::RUN_SECONDS
+            );
+            $longest = 0.0;
             do {
+                $started = microtime(true);
                 // Every step saves its checkpoint and releases its locks.
                 $status = SetupRestorePointUpload::fromWordPress($mode)->stepNativeUpdate($id)['status'] ?? '';
-            } while ($status === 'running' && microtime(true) < self::$stopAt);
+                $longest = max($longest, microtime(true) - $started);
+                // A step that would probably end too late belongs to the next run.
+            } while ($status === 'running' && microtime(true) + $longest < self::$stopAt);
             if (in_array($status, ['completed', 'failed'], true)) {
                 self::forget($args);
                 if ($status === 'failed') {

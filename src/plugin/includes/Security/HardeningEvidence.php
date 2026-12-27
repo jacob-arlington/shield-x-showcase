@@ -36,6 +36,7 @@ final class HardeningEvidence
             'potential_sensitive' => $settings->sensitiveFileProtection(),
             'htaccess_htpasswd' => $settings->sensitiveFileProtection(),
             'direct_access' => $settings->directCoreAccessProtection() && $settings->sensitiveFileProtection(),
+            'web_root' => $settings->webRootProtection(),
         ];
         $result = ['time' => time()];
         if (array_filter($checks)) {
@@ -93,6 +94,14 @@ final class HardeningEvidence
                         wp_delete_file($cache . '/' . $token . '.txt');
                     }
                 }
+            }
+            if ($checks['web_root']) {
+                $base = WebRootRules::rootUrl();
+                $hidden = $base . '/.shieldx-' . $token;
+                $missing = $base . '/.well-known/shieldx-' . $token;
+                $answers = WebRootRules::request([$hidden, $missing]);
+                $result['web_root'] = $answers[$hidden][0] === 403
+                    && (is_multisite() || WebRootRules::answeredByServer($answers[$missing]));
             }
             $result['direct_access'] = !empty($result['wp_includes_php']) && !empty($result['sensitive_files']);
         }

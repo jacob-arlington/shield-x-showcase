@@ -4790,7 +4790,7 @@ final class Plugin
 
         if (!empty($selected['disable_hardening_rules'])) {
             // A site administrator of a network turns off only the settings of the own site.
-            $serverSwitches = ['direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection'];
+            $serverSwitches = ['direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection', 'web_root_protection', 'blocked_backup_folders'];
             $serverRules = $sharedError !== ''
                 ? array_intersect_key($hardening->all(), array_flip($serverSwitches))
                 : array_fill_keys($serverSwitches, false);
@@ -4831,6 +4831,8 @@ final class Plugin
                     'disable_admin_scripts_concatenation' => false,
                     'block_author_scans' => false,
                     'bot_protection_enabled' => false,
+                    // Only a list. It has no effect while the protection is off.
+                    'well_known_paths' => $hardening->wellKnownPaths(),
                 ] + $serverRules
             );
             $actions[] = $sharedError !== '' ? [

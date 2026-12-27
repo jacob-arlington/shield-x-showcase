@@ -211,6 +211,101 @@ final class SetupHardeningSnapshotTest extends TestCase
         self::assertTrue($result['ok']);
     }
 
+    /** @return array{0:array<string,mixed>,1:array<string,mixed>,2:string} */
+    private function changeRootRules(): array
+    {
+        $states = [];
+        foreach ([['block_xmlrpc' => true], ['block_xmlrpc' => true, 'sensitive_file_protection' => true]] as $settings) {
+            $result = Hardening::syncWebServerRules(new HardeningSettings($settings), $this->root, $this->content, static function (string $url, string $token): array {
+                return ['code' => 200, 'body' => 'shield-x htaccess preflight ' . $token];
+            }, 'shieldx_test_hardening_write', 'valid-hardening-nonce');
+            self::assertTrue($result['ok']);
+            $states[] = Hardening::captureSetupFileState($this->root, $this->content);
+        }
+        self::assertNotSame($states[0]['root'], $states[1]['root']);
+        return [$states[0], $states[1], $states[0]['root']['state']['fragment']];
+    }
+
+    private function restoreRoot(array $before, array $after, callable $requester, bool $preflightOnly, string $checked = ''): array
+    {
+        return Hardening::restoreSetupFileState($before, $after, 'shieldx_test_hardening_write', 'valid-hardening-nonce', $this->root, $this->content,
+            $requester, static function (): void {}, $preflightOnly, [], $checked);
+    }
+
+    public static function failedServerTests(): array
+    {
+        return ['refused' => [403, true], 'unreachable' => [0, true], 'server error' => [500, false]];
+    }
+
+    /** @dataProvider failedServerTests */
+    public function testOnlyABlockedServerTestOffersTheBrowserTest(int $code, bool $browser): void
+    {
+        [$before, $after] = $this->changeRootRules();
+        $contents = file_get_contents($this->root . '/.htaccess');
+        try {
+            $this->restoreRoot($before, $after, static function () use ($code): array {
+                return ['code' => $code, 'body' => ''];
+            }, true);
+            self::fail('Expected the failed test to stop the restore.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('safety preflight', $error->getMessage());
+            self::assertSame($browser ? Hardening::RESTORE_CHECK_BLOCKED : 0, $error->getCode());
+        }
+        self::assertSame($contents, file_get_contents($this->root . '/.htaccess'));
+        self::assertSame([], glob($this->root . '/shieldx-config-check-*') ?: []);
+    }
+
+    public function testBrowserCheckedRulesRestoreWithoutTheServerTest(): void
+    {
+        [$before, $after, $rules] = $this->changeRootRules();
+        $calls = 0;
+        $blocked = static function () use (&$calls): array {
+            ++$calls;
+            return ['code' => 403, 'body' => ''];
+        };
+        $result = $this->restoreRoot($before, $after, $blocked, false, hash('sha256', $rules));
+        self::assertTrue($result['ok']);
+        self::assertSame(0, $calls);
+        self::assertSame($before['root'], Hardening::captureSetupFileState($this->root, $this->content)['root']);
+        self::assertStringContainsString('original-rule', (string) file_get_contents($this->root . '/.htaccess'));
+    }
+
+    public function testBrowserApprovalOfOtherRulesIsNotAccepted(): void
+    {
+        [$before, $after] = $this->changeRootRules();
+        $this->expectExceptionCode(Hardening::RESTORE_CHECK_BLOCKED);
+        $this->restoreRoot($before, $after, static function (): array {
+            return ['code' => 403, 'body' => ''];
+        }, true, hash('sha256', $after['root']['state']['fragment']));
+    }
+
+    public function testBrowserRestoreJobIsSeparateFromASettingsJobAndUsedOnce(): void
+    {
+        [, , $rules] = $this->changeRootRules();
+        $settings = new HardeningSettings(['block_xmlrpc' => true]);
+        $action = 'shieldx_test_hardening_write';
+        $nonce = 'valid-hardening-nonce';
+        $GLOBALS['shieldx_test_transients'] = [];
+        try {
+            self::assertSame('unauthorized', Hardening::prepareBrowserRestorePreflight($rules, $this->root, $action, 'wrong')['status']);
+            $save = Hardening::prepareBrowserHtaccessPreflight($settings, $this->root, $action, $nonce);
+            self::assertFalse(Hardening::consumeBrowserRestorePreflight($save['job_id'], $rules, $action, $nonce)['ok']);
+            $restore = Hardening::prepareBrowserRestorePreflight($rules, $this->root, $action, $nonce);
+            self::assertFalse(Hardening::consumeBrowserHtaccessPreflight($restore['job_id'], $settings, $action, $nonce)['ok']);
+
+            $restore = Hardening::prepareBrowserRestorePreflight($rules, $this->root, $action, $nonce);
+            self::assertSame(['root'], array_column($restore['probes'], 'label'));
+            $sandboxes = glob($this->root . '/shieldx-config-check-*') ?: [];
+            self::assertCount(1, $sandboxes);
+            self::assertStringContainsString($rules, (string) file_get_contents($sandboxes[0] . '/.htaccess'));
+            self::assertTrue(Hardening::consumeBrowserRestorePreflight($restore['job_id'], $rules, $action, $nonce)['ok']);
+            self::assertSame('browser_job_missing', Hardening::consumeBrowserRestorePreflight($restore['job_id'], $rules, $action, $nonce)['status']);
+            self::assertSame([], glob($this->root . '/shieldx-config-check-*') ?: []);
+        } finally {
+            unset($GLOBALS['shieldx_test_transients']);
+        }
+    }
+
     public function testPreflightPlansAllChangesWithoutWriting(): void
     {
         $before = Hardening::captureSetupFileState($this->root, $this->content);

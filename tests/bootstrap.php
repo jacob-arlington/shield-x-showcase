@@ -257,6 +257,15 @@ if (!function_exists('add_option')) {
     }
 }
 
+if (!function_exists('wp_raise_memory_limit')) {
+    function wp_raise_memory_limit($context = 'admin')
+    {
+        $GLOBALS['shieldx_test_raised_memory'] = (string) $context;
+
+        return false;
+    }
+}
+
 if (!function_exists('get_transient')) {
     function get_transient($key)
     {

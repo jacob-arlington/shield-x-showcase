@@ -115,7 +115,9 @@ final class ShadowIndexCoordinationTest extends TestCase
                 return [];
             });
             self::assertNull($kept->getValue($manager));
-            $items = array_column($index->invoke($manager), 'shadow_path', 'path');
+            $items = array_map(static function (string $entry): string {
+                return json_decode($entry, true)['shadow_path'];
+            }, $index->invoke($manager));
             self::assertStringStartsWith($base, $items['a.php']);
         } finally {
             $storage->remove();

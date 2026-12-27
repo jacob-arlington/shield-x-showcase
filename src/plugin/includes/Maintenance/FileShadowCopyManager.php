@@ -22,6 +22,8 @@ final class FileShadowCopyManager
     private const EXCERPT_HEAD_LINES = 500;
     private const EXCERPT_CONTEXT_LINES = 20;
     private const EXCERPT_LINE_BYTES = 4096;
+    private const INDEX_CHUNK_BYTES = 1048576;
+    private const INDEX_STRING = '"(?:[^"\\\\]++|\\\\.)*+"';
 
     /** @var FileStorage */
     private $storage;
@@ -29,7 +31,7 @@ final class FileShadowCopyManager
     /** @var string */
     private $rootDir;
 
-    /** @var array<string,array<string,mixed>>|null */
+    /** @var array<string,string>|null Each entry stays packed as JSON. Decoded, the index of a large site needs about eight times the memory. */
     private $indexCache;
 
     /** @var int */
@@ -40,7 +42,7 @@ final class FileShadowCopyManager
     /** @var resource|null */
     private $indexMutationLock;
 
-    /** @var array{hash:string,items:array<string,array<string,mixed>>}|null The last committed index and its content hash. */
+    /** @var array{hash:string,items:array<string,string>}|null The last committed index and its content hash. */
     private $committedIndex;
 
     /** @var array<string,array<string,mixed>>|null Files that wait for a review, read without the lock. */
@@ -137,7 +139,7 @@ final class FileShadowCopyManager
         }
 
         $index = $this->withoutOlderName($this->index(), $path);
-        $item = isset($index[$path]) && is_array($index[$path]) ? $index[$path] : $this->emptyItem($path);
+        $item = self::unpack($index[$path] ?? '') ?? $this->emptyItem($path);
         $shadowAvailable = !empty($item['shadow_available']) && is_file($this->shadowPath($path));
         if ((string) ($item['trusted_hash'] ?? '') === '') {
             $item['trusted_hash'] = $previousHash;
@@ -163,7 +165,7 @@ final class FileShadowCopyManager
         $item['shadow_available'] = $shadowAvailable;
         $item['shadow_path'] = $this->shadowPath($path);
 
-        $index[$path] = $item;
+        $index[$path] = self::pack($item);
         $this->writeIndex($index);
 
         return $this->result(true, $shadowAvailable ? 'Previous trusted copy is available.' : 'File change tracked, but no earlier shadow copy exists yet.', $path, ['item' => $item]);
@@ -208,7 +210,7 @@ final class FileShadowCopyManager
         }
         $path = $this->normalizeRelativePath($relativePath);
         $index = $this->index();
-        $item = $index[$path] ?? null;
+        $item = self::unpack($index[$path] ?? '');
         if (!is_array($item) || ($item['status'] ?? '') !== 'pending' || $this->currentFileState($path) !== 'missing') {
             return $this->result(false, 'The file is no longer missing or its absence could not be verified. Refresh and review it again.', $path);
         }
@@ -219,7 +221,7 @@ final class FileShadowCopyManager
         $item['status'] = 'missing_acknowledged';
         $item['reviewed_at'] = gmdate('c');
         $item['reviewed_by'] = $userId;
-        $index[$path] = $item;
+        $index[$path] = self::pack($item);
         $this->writeIndex($index);
 
         return $this->result(true, 'Missing file acknowledged. Previous hashes and shadow copy were retained.', $path, ['item' => $item]);
@@ -270,17 +272,17 @@ final class FileShadowCopyManager
                 // These entries are not normalized, so a later step must not reuse them.
                 $this->committedIndex = null;
             }
-            $items = $this->indexCache ?? $this->readIndexItems(true);
+            $items = $this->indexCache ?? $this->packedIndex(true, false);
             $this->indexCache = $items;
-            $item = $items[$path] ?? null;
-            if ($item !== null && (!is_array($item) || ($item['path'] ?? '') !== $path)) {
+            $item = self::unpack($items[$path] ?? '');
+            if (isset($items[$path]) && (!is_array($item) || ($item['path'] ?? '') !== $path)) {
                 throw new \RuntimeException('The selected shadow index entry is invalid.');
             }
             $store = function (?array $updated) use ($items, $path): void {
                 if ($updated === null) {
                     unset($items[$path]);
                 } else {
-                    $items[$path] = $updated;
+                    $items[$path] = self::pack($updated);
                 }
                 $this->writeIndex($items);
             };
@@ -465,7 +467,7 @@ final class FileShadowCopyManager
                     break;
                 }
                 $path = $target['path'];
-                $item = $items[$path] ?? [];
+                $item = self::unpack($items[$path] ?? '') ?? [];
                 if ($scanId === '' || ($item['status'] ?? '') !== 'pending' || ($item['last_scan_id'] ?? '') !== $scanId
                     || ($item['current_hash'] ?? '') !== $target['sha256']) {
                     $results[$path] = 'superseded';
@@ -507,7 +509,7 @@ final class FileShadowCopyManager
                         $results[$path] = 'wordpress_package';
                     }
                 }
-                $items[$path] = $item;
+                $items[$path] = self::pack($item);
                 $dirty = true;
             }
             if ($dirty) {
@@ -726,10 +728,10 @@ final class FileShadowCopyManager
         }
 
         $index = $this->withoutOlderName($this->index(), $path, false);
-        $previous = isset($index[$path]) && is_array($index[$path]) ? $index[$path] : null;
+        $previous = self::unpack($index[$path] ?? '');
         $item = $this->trustedItem($path, $previous, $hash, $this->fileSize($source),
             (string) ($metadata['modified_at'] ?? $this->fileModifiedAt($source)), $userId, $reason);
-        $index[$path] = $item;
+        $index[$path] = self::pack($item);
         $this->writeIndex($index);
 
         return $this->result(true, 'Trusted shadow copy updated.', $path, ['item' => $item]);
@@ -738,13 +740,13 @@ final class FileShadowCopyManager
     /**
      * Older scans outside the admin area could save this file relative to the WordPress folder. Continue that entry.
      *
-     * @param array<string,array<string,mixed>> $index
-     * @return array<string,array<string,mixed>>
+     * @param array<string,string> $index
+     * @return array<string,string>
      */
     private function withoutOlderName(array $index, string $path, bool $keepCopy = true): array
     {
         $older = $this->rootPath() === WordPressPaths::root() ? ScanFile::olderName($path) : '';
-        $item = $older !== '' && $older !== $path ? ($index[$older] ?? null) : null;
+        $item = $older !== '' && $older !== $path ? self::unpack($index[$older] ?? '') : null;
         if (!is_array($item) || ScanFile::currentPath($older, (string) ($item['current_hash'] ?? '')) !== $path) {
             return $index;
         }
@@ -760,7 +762,7 @@ final class FileShadowCopyManager
             }
             $item['path'] = $path;
             $item['shadow_path'] = $this->shadowPath($path);
-            $index[$path] = $item;
+            $index[$path] = self::pack($item);
         }
         unset($index[$older]);
 
@@ -861,12 +863,7 @@ final class FileShadowCopyManager
      */
     private function items(int $limit, string $status): array
     {
-        $items = array_values($this->index());
-        $items = array_values(array_filter($items, static function ($item) use ($status): bool {
-            return is_array($item) && ($status === '' || (string) ($item['status'] ?? '') === $status);
-        }));
-
-        $items = $this->newestFirst($items);
+        $items = $this->newestFirst(array_values($this->indexedWith($status)));
 
         return $limit === -1 ? $items : array_slice($items, 0, max(1, min(200, $limit)));
     }
@@ -899,7 +896,7 @@ final class FileShadowCopyManager
             return is_array($item) && (string) ($item['status'] ?? '') === 'pending';
         };
         if (is_array($this->indexCache) || is_resource($this->indexMutationLock)) {
-            return array_filter($this->index(), $pending);
+            return $this->indexedWith('pending');
         }
         if ($this->pendingCache !== null) {
             return $this->pendingCache;
@@ -918,7 +915,50 @@ final class FileShadowCopyManager
     }
 
     /**
+     * Decoded entries with this status. An empty status means all of them.
+     *
      * @return array<string,array<string,mixed>>
+     */
+    private function indexedWith(string $status): array
+    {
+        $found = [];
+        // The complete decoded list of a large site does not fit in 128 MB.
+        if ($status === '' && function_exists('wp_raise_memory_limit')) {
+            wp_raise_memory_limit('admin');
+        }
+        foreach ($this->index() as $path => $packed) {
+            if ($status !== '' && strpos($packed, '"' . $status . '"') === false) {
+                continue;
+            }
+            $item = self::unpack($packed);
+            if (is_array($item) && ($status === '' || (string) ($item['status'] ?? '') === $status)) {
+                $found[$path] = $item;
+            }
+        }
+
+        return $found;
+    }
+
+    /** @param array<string,mixed> $item */
+    private static function pack(array $item): string
+    {
+        $json = wp_json_encode($item);
+        if (!is_string($json)) {
+            throw new \RuntimeException('A coordinated shadow index write is unavailable.');
+        }
+
+        // Older PHP versions reserve up to 4 KB for each encoded text. A copy has the real length.
+        return substr($json . ' ', 0, -1);
+    }
+
+    /** @return array<string,mixed>|null */
+    private static function unpack(string $packed): ?array
+    {
+        return $packed === '' ? null : \ShieldX\Support\Json::decodeArrayRaw($packed, 0);
+    }
+
+    /**
+     * @return array<string,string>
      */
     private function index(): array
     {
@@ -937,18 +977,7 @@ final class FileShadowCopyManager
             $this->committedIndex = null;
         }
         $hash = '';
-        $items = $this->readIndexItems($experimental || $locked, $hash);
-        $normalized = [];
-        foreach ($items as $path => $item) {
-            if (!is_array($item)) {
-                continue;
-            }
-
-            $item = $this->checkedItem((string) $path, $item);
-            if ($item !== null) {
-                $normalized[$item['path']] = $item;
-            }
-        }
+        $normalized = $this->packedIndex($experimental || $locked, true, $hash);
 
         // Scans can ask about thousands of files; keep this decoded index hot for the request.
         $this->indexCache = $normalized;
@@ -1017,6 +1046,102 @@ final class FileShadowCopyManager
         return rtrim(substr($contents, $offset)) === '}' ? $found : null;
     }
 
+    /**
+     * The index with packed entries. The file is read in pieces, so it is never in memory twice.
+     *
+     * @param bool $check Bring every entry to its current path and copy. Otherwise entries stay as stored.
+     * @return array<string,string>
+     */
+    private function packedIndex(bool $strict, bool $check, string &$hash = ''): array
+    {
+        $packed = [];
+        $add = function (string $path, $item, string $stored = '') use (&$packed, $check): void {
+            if ($check) {
+                $item = is_array($item) ? $this->checkedItem($path, $item) : null;
+                if ($item !== null) {
+                    $packed[$item['path']] = self::pack($item);
+                }
+            } else {
+                // An entry that is not a list is kept, so that the caller can refuse it.
+                $packed[$path] = $stored !== '' ? $stored : (string) wp_json_encode($item);
+            }
+        };
+        if ($this->eachStoredEntry($add, $hash)) {
+            return $packed;
+        }
+        // Another form of the file: decode all of it.
+        $packed = [];
+        $hash = '';
+        $items = $this->readIndexItems($strict, $hash);
+        foreach (array_keys($items) as $path) {
+            $item = $items[$path];
+            unset($items[$path]);
+            $add((string) $path, $item);
+        }
+
+        return $packed;
+    }
+
+    /** Pass every entry of the plain form that persistIndex() writes to a callback. False when the file has another form. */
+    private function eachStoredEntry(callable $add, string &$hash): bool
+    {
+        $path = $this->indexPath();
+        clearstatcache(true, $path);
+        $handle = !is_link($path) && is_file($path) ? @fopen($path, 'rb') : false;
+        if (!is_resource($handle)) {
+            return false;
+        }
+        try {
+            $digest = hash_init('sha256');
+            $buffer = '';
+            $offset = 0;
+            $read = static function () use ($handle, $digest, &$buffer, &$offset): bool {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Stream the private index in bounded pieces.
+                $piece = feof($handle) ? '' : (string) fread($handle, self::INDEX_CHUNK_BYTES);
+                hash_update($digest, $piece);
+                $buffer = substr($buffer, $offset) . $piece;
+                $offset = 0;
+
+                return $piece !== '';
+            };
+            $read();
+            if (preg_match('/\A\{"format":"shieldx-shadow-index-v1","updated_at":"[^"\\\\]*","items":\{/', $buffer, $match) !== 1) {
+                return false;
+            }
+            $offset = strlen($match[0]);
+            $entry = '/\G(' . self::INDEX_STRING . '):(\{(?:[^{}\[\]"]++|' . self::INDEX_STRING . ')*+\})([,}])/s';
+            do {
+                while (preg_match($entry, $buffer, $match, 0, $offset) !== 1) {
+                    // The entry can continue in the next piece. One entry is never this large.
+                    if (strlen($buffer) - $offset > 2 * self::INDEX_CHUNK_BYTES || !$read()) {
+                        return false;
+                    }
+                }
+                $offset += strlen($match[0]);
+                $decoded = \ShieldX\Support\Json::decodeArrayRaw('{' . $match[1] . ':' . $match[2] . '}', 0);
+                if ($decoded === null || count($decoded) !== 1) {
+                    return false;
+                }
+                $add((string) key($decoded), current($decoded), $match[2]);
+            } while ($match[3] === ',');
+            while ($read()) {
+                if (strlen($buffer) > self::INDEX_CHUNK_BYTES * 2) {
+                    return false;
+                }
+            }
+            if (rtrim(substr($buffer, $offset)) !== '}') {
+                return false;
+            }
+            if (is_resource($this->indexMutationLock)) {
+                $hash = hash_final($digest);
+            }
+
+            return true;
+        } finally {
+            fclose($handle);
+        }
+    }
+
     /** @param string $needed Only entries that contain this text are needed. Others can be left out. */
     private function readIndexItems(bool $strict, string &$hash = '', string $needed = ''): array
     {
@@ -1055,7 +1180,7 @@ final class FileShadowCopyManager
     }
 
     /**
-     * @param array<string,array<string,mixed>> $items
+     * @param array<string,string> $items
      */
     private function writeIndex(array $items): void
     {
@@ -1070,7 +1195,7 @@ final class FileShadowCopyManager
     }
 
     /**
-     * @param array<string,array<string,mixed>> $items
+     * @param array<string,string> $items
      */
     private function persistIndex(array $items): void
     {
@@ -1078,13 +1203,7 @@ final class FileShadowCopyManager
         $this->ensureDirectory($this->shadowDirectory());
         ksort($items);
 
-        $payload = [
-            'format' => 'shieldx-shadow-index-v1',
-            'updated_at' => gmdate('c'),
-            'items' => $items,
-        ];
-        $json = wp_json_encode($payload);
-        if (!is_resource($this->indexMutationLock) || !is_string($json)) {
+        if (!is_resource($this->indexMutationLock)) {
             throw new \RuntimeException('A coordinated shadow index write is unavailable.');
         }
         $directory = $this->shadowDirectory();
@@ -1093,10 +1212,31 @@ final class FileShadowCopyManager
         if (!is_resource($handle)) {
             throw new \RuntimeException('The shadow index temporary file is unavailable.');
         }
-        $data = $json . "\n";
-        try {
+        $digest = hash_init('sha256');
+        $write = static function (string $data) use ($handle, $digest): bool {
+            hash_update($digest, $data);
+
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Publish the private shadow index atomically and remove its temporary file on failure.
-            if (!@chmod($temporary, 0600) || fwrite($handle, $data) !== strlen($data) || !fflush($handle)
+            return fwrite($handle, $data) === strlen($data);
+        };
+        try {
+            $written = @chmod($temporary, 0600);
+            $data = '{"format":"shieldx-shadow-index-v1","updated_at":' . wp_json_encode(gmdate('c')) . ',"items":' . ($items === [] ? '[' : '{');
+            $separator = '';
+            foreach ($items as $path => $packed) {
+                $key = wp_json_encode((string) $path);
+                if (!is_string($key)) {
+                    throw new \RuntimeException('A coordinated shadow index write is unavailable.');
+                }
+                $data .= $separator . $key . ':' . $packed;
+                $separator = ',';
+                if (strlen($data) >= self::INDEX_CHUNK_BYTES) {
+                    $written = $write($data) && $written;
+                    $data = '';
+                }
+            }
+            $written = $write($data . ($items === [] ? ']' : '}') . "}\n") && $written;
+            if (!$written || !fflush($handle)
                 || (function_exists('fsync') && !fsync($handle))) {
                 throw new \RuntimeException('The shadow index could not be synchronized.');
             }
@@ -1115,7 +1255,7 @@ final class FileShadowCopyManager
         }
         $this->finishShadowWrites(true);
         if ($this->committedIndex !== null) {
-            $this->committedIndex = ['hash' => hash('sha256', $data), 'items' => $items];
+            $this->committedIndex = ['hash' => hash_final($digest), 'items' => $items];
         }
         if (function_exists('fsync') && DIRECTORY_SEPARATOR === '/') {
             $dir = @fopen($directory, 'r');
@@ -1138,9 +1278,7 @@ final class FileShadowCopyManager
      */
     private function item(string $relativePath): ?array
     {
-        $items = $this->index();
-
-        return isset($items[$relativePath]) && is_array($items[$relativePath]) ? $items[$relativePath] : null;
+        return self::unpack($this->index()[$relativePath] ?? '');
     }
 
     /**

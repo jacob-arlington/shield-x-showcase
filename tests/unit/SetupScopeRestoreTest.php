@@ -224,6 +224,74 @@ namespace ShieldX\Tests {
             self::assertSame('options', $result['phase']);
         }
 
+        /** @runInSeparateProcess */
+        public function testBrowserCheckContinuesOnlyTheRestoreThatAskedForIt(): void
+        {
+            define('SHIELDX_STORAGE_DIR', sys_get_temp_dir() . '/shield-x-browser-check-' . bin2hex(random_bytes(8)));
+            FileStorage::clearRuntimeCache();
+            $_SERVER['SERVER_SOFTWARE'] = 'Apache/2.4';
+            $GLOBALS['shieldx_test_current_user_can'] = true;
+            $GLOBALS['shieldx_test_valid_nonces'] = ['restore-check' => 'valid'];
+            $GLOBALS['shieldx_test_transients'] = [];
+            $storage = FileStorage::fromWordPress();
+            $storage->ensure();
+            $id = 'restore-20261212-000000-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+            $rules = "# BEGIN SHIELD-X HARDENING ROOT RULES\nOptions -Indexes\n# END SHIELD-X HARDENING ROOT RULES";
+            $job = new SetupScopeRestore();
+            try {
+                mkdir($storage->baseDir() . '/restore-points/' . $id, 0700, true);
+                $journal = new SetupScopeJournal($storage, wp_salt('auth'));
+                $file = ['kind' => 'root', 'state' => ['fragment' => $rules]];
+                $journal->create($id, ['file.root' => $file]);
+                $journal->begin($id, 'file.root', $file, ['kind' => 'root', 'state' => ['fragment' => '']]);
+                $journal->complete($id, 'file.root', ['kind' => 'root', 'state' => ['fragment' => '']]);
+                $journal->seal($id);
+
+                $failed = ['restore_id' => $id, 'source' => 'local', 'user_id' => 1, 'status' => 'failed', 'phase' => 'preflight', 'message' => ''];
+                foreach ([$failed, ['phase' => 'options_applying', 'browser_check' => true] + $failed, ['status' => 'completed', 'browser_check' => true] + $failed] as $state) {
+                    update_option(SetupScopeRestore::OPTION, $state);
+                    try {
+                        $job->prepareBrowserCheck('restore-check', 'valid');
+                        self::fail('Expected no browser check for this state.');
+                    } catch (\RuntimeException $error) {
+                        self::assertStringContainsString('No restore is waiting', $error->getMessage());
+                    }
+                }
+
+                update_option(SetupScopeRestore::OPTION, $failed + ['browser_check' => true]);
+                self::assertFalse($job->prepareBrowserCheck('restore-check', 'wrong')['ok']);
+                $prepared = $job->prepareBrowserCheck('restore-check', 'valid');
+                self::assertTrue($prepared['ok']);
+                try {
+                    $job->confirmBrowserCheck('hp-' . str_repeat('0', 32), 'restore-check', 'valid');
+                    self::fail('Expected an unknown browser job to be refused.');
+                } catch (\RuntimeException $error) {
+                    self::assertSame('failed', $job->status()['status']);
+                }
+
+                update_option(SetupModeJob::OPTION, ['status' => 'running']);
+                try {
+                    $job->confirmBrowserCheck($prepared['job_id'], 'restore-check', 'valid');
+                    self::fail('Expected a pending setup to block the restore.');
+                } catch (\RuntimeException $error) {
+                    self::assertStringContainsString('pending setup', $error->getMessage());
+                }
+                delete_option(SetupModeJob::OPTION);
+
+                $state = $job->confirmBrowserCheck($prepared['job_id'], 'restore-check', 'valid');
+                self::assertSame(['running', 'preflight', hash('sha256', $rules)], [$state['status'], $state['phase'], $state['browser_checked_rules']]);
+                self::assertArrayNotHasKey('browser_check', $state);
+                self::assertNotFalse(wp_next_scheduled(SetupScopeRestore::HOOK));
+                self::assertSame([], glob(ABSPATH . 'shieldx-config-check-*') ?: []);
+            } finally {
+                foreach (glob(ABSPATH . 'shieldx-config-check-*') ?: [] as $left) {
+                    array_map('unlink', [$left . '/.htaccess', $left . '/index.php']);
+                    rmdir($left);
+                }
+                $storage->remove();
+            }
+        }
+
         public function testRestoreCannotStartWhileAnotherSetupIsActive(): void
         {
             $GLOBALS['shieldx_test_options'][SetupModeJob::OPTION] = ['status' => 'running'];

@@ -256,12 +256,14 @@ includes/Security/VirtualPatchVersionMatcher.php
 includes/Security/WafSettings.php
 includes/Security/WafStats.php
 includes/Security/WafTrendClassifier.php
+includes/Security/WebRootRules.php
 includes/Storage/DurableJobStore.php
 includes/Storage/FileStorage.php
 includes/Storage/FilesystemAdapter.php
 includes/Storage/ResumableJobStore.php
 includes/Storage/ScanResultStore.php
 includes/Storage/StorageOwner.php
+includes/Support/BackgroundTime.php
 includes/Support/AdminFlashNotice.php
 includes/Support/BoundedHttp.php
 includes/Support/CryptoBox.php

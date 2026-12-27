@@ -5718,6 +5718,42 @@ final class AdminPage
                                 <small><?php echo esc_html__('Writes deny stubs for uploads, cache, and upgrade directories when present.', 'xerotact-shield-x-security'); ?></small>
                             </span>
                         </label>
+                        <label class="shieldx-hardening-option">
+                            <input type="checkbox" name="web_root_protection" value="1"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(!empty($hardening['web_root_protection'])); ?>>
+                            <span>
+                                <strong><?php echo esc_html__('Protect paths outside WordPress', 'xerotact-shield-x-security'); ?></strong>
+                                <small><?php echo esc_html__('The web server refuses hidden files, error logs, keys and leftover installers. It also answers missing .well-known paths, images, fonts and media itself, so these requests no longer start WordPress. Scripts inside uploaded SVG and HTML files are blocked.', 'xerotact-shield-x-security'); ?></small>
+                                <small><?php echo is_multisite()
+                                    ? esc_html__('On a network, missing files are still answered by WordPress.', 'xerotact-shield-x-security')
+                                    : esc_html__('Leave this off if a plugin redirects missing images or creates them on request.', 'xerotact-shield-x-security'); ?></small>
+                            </span>
+                        </label>
+                        <?php if (!is_multisite()) : ?>
+                        <label class="shieldx-hardening-option">
+                            <span class="dashicons dashicons-admin-links" aria-hidden="true"></span>
+                            <span>
+                                <strong><?php echo esc_html__('Allowed .well-known paths', 'xerotact-shield-x-security'); ?></strong>
+                                <textarea name="well_known_paths" rows="4" class="large-text code" spellcheck="false"><?php echo esc_textarea((string) ($hardening['well_known_paths'] ?? '')); ?></textarea>
+                                <small><?php echo esc_html__('One path per line, for example security.txt. When you turn the protection on, SHIELD-X adds the common paths that this site already answers. Add other paths here yourself. Certificate, Apple Pay, sign-in and federation paths are always allowed.', 'xerotact-shield-x-security'); ?></small>
+                            </span>
+                        </label>
+                        <?php endif; ?>
+                        <?php foreach (\ShieldX\Security\WebRootRules::BACKUP_FOLDERS as $backupFolder) : ?>
+                            <?php
+                            if (!is_dir(WP_CONTENT_DIR . '/' . $backupFolder)) {
+                                continue;
+                            }
+                            ?>
+                        <label class="shieldx-hardening-option">
+                            <input type="checkbox" name="blocked_backup_folders[]" value="<?php echo esc_attr($backupFolder); ?>"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(in_array($backupFolder, explode(',', (string) ($hardening['blocked_backup_folders'] ?? '')), true)); ?>>
+                            <span>
+                                <strong><?php
+                                /* translators: %s: name of a backup folder inside wp-content. */
+                                echo esc_html(sprintf(__('Close backup folder %s', 'xerotact-shield-x-security'), $backupFolder)); ?></strong>
+                                <small><?php echo esc_html__('Nobody can download files from this folder by web address. Download buttons of the backup plugin that link straight to the file stop working.', 'xerotact-shield-x-security'); ?></small>
+                            </span>
+                        </label>
+                        <?php endforeach; ?>
                     </div>
                     <dl class="shieldx-detail-list shieldx-detail-list--compact shieldx-direct-access-summary">
                         <?php $this->renderDetail(__('Root rule block', 'xerotact-shield-x-security'), $this->formatLabel((string) ($webServerRules['root_status'] ?? 'not_applied'))); ?>
@@ -7619,7 +7655,24 @@ final class AdminPage
         $this->assertSharedFilesAccess();
         try {
             $job = new \ShieldX\Maintenance\SetupScopeRestore();
-            $state = $this->postFlag('acknowledge') ? $job->acknowledge() : ($this->postFlag('resume') ? $job->resume() : $job->step());
+            $browserJob = $this->postedText('browser_job', '');
+            if ($this->postFlag('browser_check') || $browserJob !== '') {
+                $nonce = $this->postedText('_wpnonce', '');
+                try {
+                    $state = $browserJob !== '' ? $job->confirmBrowserCheck($browserJob, 'shieldx_setup_scope_restore', $nonce) : [];
+                    $prepared = $browserJob !== '' ? ['ok' => true] : $job->prepareBrowserCheck('shieldx_setup_scope_restore', $nonce);
+                } catch (\RuntimeException $error) {
+                    $prepared = ['ok' => false, 'message' => $error->getMessage()];
+                }
+                if (empty($prepared['ok'])) {
+                    wp_send_json_error(['message' => (string) $prepared['message']], 409);
+                }
+                if ($browserJob === '') {
+                    wp_send_json_success(['job_id' => $prepared['job_id'], 'probes' => $prepared['probes']]);
+                }
+            } else {
+                $state = $this->postFlag('acknowledge') ? $job->acknowledge() : ($this->postFlag('resume') ? $job->resume() : $job->step());
+            }
             if (!empty($state['refresh_hardening_cookie']) && (int) ($state['user_id'] ?? 0) === get_current_user_id()) {
                 $settings = HardeningSettings::fromWordPress();
                 if ($settings->adminGateEnabled()) {
@@ -7631,6 +7684,7 @@ final class AdminPage
             wp_send_json_success([
                 'status' => (string) ($state['status'] ?? ''),
                 'message' => (string) ($state['message'] ?? ''),
+                'browser_check' => ($state['status'] ?? '') === 'failed' && !empty($state['browser_check']),
             ] + $this->stepCompletedSetupCleanup($state));
         } catch (\Throwable $error) {
             wp_send_json_error(['message' => __('Could not check setup restore progress. Reload this page to try again.', 'xerotact-shield-x-security')], 500);
@@ -8766,6 +8820,10 @@ final class AdminPage
             wp_die(esc_html__('Invalid response header selection. Reload the form and try again.', 'xerotact-shield-x-security'));
         }
         $responseHeaders = HardeningSettings::responseHeadersFromSelection($selection);
+        $backupFolders = $this->optionalSelection('blocked_backup_folders');
+        if ($backupFolders === null || array_diff($backupFolders, \ShieldX\Security\WebRootRules::BACKUP_FOLDERS)) {
+            wp_die(esc_html__('Invalid backup folder selection. Reload the form and try again.', 'xerotact-shield-x-security'));
+        }
         $adminGateEnabled = $current->adminGateEnabled();
         $adminGateKey = $current->adminGateKey();
         $mode = $this->postedText('xmlrpc_mode', $current->xmlRpcMode());
@@ -8785,6 +8843,9 @@ final class AdminPage
             'sensitive_file_protection' => $this->postedSwitch('sensitive_file_protection'),
             'directory_browsing_protection' => $this->postedSwitch('directory_browsing_protection'),
             'data_php_execution_protection' => $this->postedSwitch('data_php_execution_protection'),
+            'web_root_protection' => $this->postedSwitch('web_root_protection'),
+            'well_known_paths' => $this->postedText('well_known_paths', $current->wellKnownPaths()),
+            'blocked_backup_folders' => implode(',', $backupFolders),
             'admin_gate_strict_cookie' => $current->adminGateStrictCookie(),
         ];
         if (self::sharedFilesLocked()) {
@@ -8794,6 +8855,12 @@ final class AdminPage
             foreach (['direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection'] as $key) {
                 $advanced[$key] = !empty($stored[$key]);
             }
+            foreach (['web_root_protection', 'well_known_paths', 'blocked_backup_folders'] as $key) {
+                $advanced[$key] = $stored[$key];
+            }
+        } elseif ($advanced['web_root_protection'] && !$current->webRootProtection()) {
+            // Keep every .well-known address this site already answers.
+            $advanced['well_known_paths'] .= "\n" . \ShieldX\Security\WebRootRules::detectPaths();
         }
 
         return new HardeningSettings(array_merge([
@@ -13300,6 +13367,9 @@ final class AdminPage
                 'sensitive_file_protection' => (bool) ($current['sensitive_file_protection'] ?? false),
                 'directory_browsing_protection' => (bool) ($current['directory_browsing_protection'] ?? false),
                 'data_php_execution_protection' => (bool) ($current['data_php_execution_protection'] ?? false),
+                'web_root_protection' => (bool) ($current['web_root_protection'] ?? false),
+                'well_known_paths' => (string) ($current['well_known_paths'] ?? ''),
+                'blocked_backup_folders' => (string) ($current['blocked_backup_folders'] ?? ''),
                 'admin_gate_strict_cookie' => $this->postedSwitch('admin_gate_strict_cookie'),
             ]
         );
@@ -23901,6 +23971,9 @@ final class AdminPage
                     'file.uploads' => __('Uploads .htaccess', 'xerotact-shield-x-security'),
                     'file.cache' => __('Cache .htaccess', 'xerotact-shield-x-security'),
                     'file.upgrade' => __('Upgrade .htaccess', 'xerotact-shield-x-security'),
+                    'file.updraft' => 'wp-content/updraft/.htaccess',
+                    'file.ai1wm-backups' => 'wp-content/ai1wm-backups/.htaccess',
+                    'file.backupwordpress' => 'wp-content/backupwordpress/.htaccess',
                 ];
                 foreach ((array) $detail['scope_file_targets'] as $target) :
                     if (in_array($target, ['file.lockdown_change', 'file.scanner_trust', 'file.translation_update', 'file.package_update'], true) || ($target === 'file.core_repair' && empty($coreRepairScope['file_changed']))
@@ -24010,8 +24083,14 @@ final class AdminPage
                 <p><a href="<?php echo esc_url(admin_url('admin.php?page=shield-x-backup') . '#shieldx-rate-backup-' . $rateBackupId); ?>"><?php echo esc_html__('Open related rate-limit backup', 'xerotact-shield-x-security'); ?></a> <code><?php echo esc_html($rateBackupId); ?></code></p>
             <?php endif; ?>
             <?php if ($showJob) : ?>
-                <div data-shieldx-setup-job data-action="shieldx_setup_scope_restore_step" data-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>" data-nonce="<?php echo esc_attr(wp_create_nonce('shieldx_setup_scope_restore')); ?>" data-status="<?php echo esc_attr((string) ($job['status'] ?? '')); ?>" data-cleanup-pending="<?php echo esc_attr(($job['status'] ?? '') === 'completed' && $setupCleanup['cleanup_pending'] ? '1' : '0'); ?>">
+                <div data-shieldx-setup-job data-action="shieldx_setup_scope_restore_step" data-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>" data-nonce="<?php echo esc_attr(wp_create_nonce('shieldx_setup_scope_restore')); ?>" data-status="<?php echo esc_attr((string) ($job['status'] ?? '')); ?>" data-cleanup-pending="<?php echo esc_attr(($job['status'] ?? '') === 'completed' && $setupCleanup['cleanup_pending'] ? '1' : '0'); ?>"
+                    data-shieldx-hardening-preflight-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
+                    data-shieldx-hardening-preflight-nonce="<?php echo esc_attr(wp_create_nonce('shieldx_prepare_hardening_preflight')); ?>"
+                    data-shieldx-hardening-preflight-working="<?php echo esc_attr__('Testing the previous .htaccess rules in this browser...', 'xerotact-shield-x-security'); ?>"
+                    data-shieldx-hardening-preflight-error="<?php echo esc_attr__('This browser could not verify the previous .htaccess rules. No files or settings were changed.', 'xerotact-shield-x-security'); ?>"
+                    data-shieldx-hardening-preflight-cloudflare="<?php echo esc_attr__('Cloudflare returned a challenge or block page instead of the .htaccess test. No files or settings were changed.', 'xerotact-shield-x-security'); ?>">
                     <p data-shieldx-setup-job-message><?php echo esc_html(trim((string) ($job['message'] ?? '') . ' ' . $setupCleanup['cleanup_message'])); ?></p>
+                    <button type="button" class="button button-primary" data-shieldx-setup-job-browser <?php echo ($job['status'] ?? '') === 'failed' && !empty($job['browser_check']) ? '' : 'hidden'; ?>><?php echo esc_html__('Test in this browser', 'xerotact-shield-x-security'); ?></button>
                     <button type="button" class="button" data-shieldx-setup-job-resume <?php echo ($job['status'] ?? '') === 'paused' ? '' : 'hidden'; ?>><?php echo esc_html__('Resume restore', 'xerotact-shield-x-security'); ?></button>
                     <button type="button" class="button" data-shieldx-setup-job-acknowledge <?php echo ($job['status'] ?? '') === 'uncertain' ? '' : 'hidden'; ?>><?php echo esc_html__('I reviewed the result', 'xerotact-shield-x-security'); ?></button>
                 </div>

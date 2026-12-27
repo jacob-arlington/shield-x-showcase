@@ -1084,6 +1084,9 @@ final class SettingsPortability
             'sensitive_file_protection',
             'directory_browsing_protection',
             'data_php_execution_protection',
+            'web_root_protection',
+            'well_known_paths',
+            'blocked_backup_folders',
             'admin_gate_enabled',
             'admin_gate_key',
             'admin_gate_strict_cookie',
@@ -1097,6 +1100,15 @@ final class SettingsPortability
         $gate = ['admin_gate_enabled' => true, 'admin_gate_key' => true];
         if (!self::carriesAdminGate($incoming)) {
             $incoming = array_diff_key($incoming, $gate);
+        }
+        if (!$replace && is_string($incoming['well_known_paths'] ?? null)) {
+            // Keep the addresses that this site already allows.
+            $incoming['well_known_paths'] .= "\n" . $current->wellKnownPaths();
+        }
+        if (!(function_exists('is_multisite') && is_multisite()) && !empty($incoming['web_root_protection']) && !$current->webRootProtection()) {
+            // Keep every .well-known address this site already answers, as the Hardening page does.
+            $paths = $incoming['well_known_paths'] ?? ($replace ? '' : $current->wellKnownPaths());
+            $incoming['well_known_paths'] = (is_string($paths) ? $paths : '') . "\n" . \ShieldX\Security\WebRootRules::detectPaths();
         }
         $settings = new HardeningSettings(array_replace_recursive($replace ? array_intersect_key($base, $gate) : $base, $incoming));
         $proposed = $settings->all();

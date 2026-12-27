@@ -26,6 +26,8 @@ final class Hardening
     private const HTACCESS_PREFLIGHT_OPTION = 'shieldx_hardening_htaccess_preflight';
     private const HTACCESS_PREFLIGHT_FORMAT_VERSION = 8;
     private const HTACCESS_SANDBOX_PREFIX = 'shieldx-config-check-';
+    /** Exception code: the server could not test the previous root rules, so the administrator browser may do it. */
+    public const RESTORE_CHECK_BLOCKED = 4031;
     private const HTACCESS_SANDBOX_INDEX = 'index.php';
     private const HTACCESS_SANDBOX_BACKUP = 'htaccess.bak';
     private const HTACCESS_BROWSER_JOB_PREFIX = 'shieldx_hardening_browser_probe_';
@@ -692,9 +694,9 @@ final class Hardening
     /**
      * @return array<string,mixed>
      */
-    public static function syncWebServerRules(HardeningSettings $settings, string $rootDir = '', string $contentDir = '', ?callable $rootPreflightRequester = null, string $nonceAction = '', string $nonce = '', ?callable $setupReceipt = null, array $browserApprovals = []): array
+    public static function syncWebServerRules(HardeningSettings $settings, string $rootDir = '', string $contentDir = '', ?callable $rootPreflightRequester = null, string $nonceAction = '', string $nonce = '', ?callable $setupReceipt = null, array $browserApprovals = [], ?callable $liveRequester = null): array
     {
-        return self::syncWebServerRulesWithAuthorization($settings, $rootDir, $contentDir, $rootPreflightRequester, $nonceAction, $nonce, false, $setupReceipt, $browserApprovals);
+        return self::syncWebServerRulesWithAuthorization($settings, $rootDir, $contentDir, $rootPreflightRequester, $nonceAction, $nonce, false, $setupReceipt, $browserApprovals, $liveRequester);
     }
 
     /**
@@ -744,8 +746,9 @@ final class Hardening
         if (trim($rootBody) !== '' && ($plannedKinds === null || in_array('root', $plannedKinds, true))) {
             $bodies['root'] = $rootBody;
         }
-        if ($settings->dataPhpExecutionProtection() && ($plannedKinds === null || in_array('data', $plannedKinds, true))) {
-            $bodies['data'] = self::sandboxNoExecHtaccessBody();
+        $dataBody = self::sandboxDataHtaccessBody($settings);
+        if ($dataBody !== '' && ($plannedKinds === null || in_array('data', $plannedKinds, true))) {
+            $bodies['data'] = $dataBody;
         }
 
         if ($bodies === []) {
@@ -758,6 +761,51 @@ final class Hardening
             ];
         }
 
+        return self::openBrowserPreflight($rootDir, $bodies, self::htaccessSettingsFingerprint($settings), $filePlan['guards'] ?? null);
+    }
+
+    /**
+     * Lets the administrator browser test the root rules that a restore puts back, for a site
+     * that blocks requests from its own server. The caller must have read them from a verified backup.
+     *
+     * @return array<string,mixed>
+     */
+    public static function prepareBrowserRestorePreflight(string $rules, string $rootDir = '', string $nonceAction = '', string $nonce = ''): array
+    {
+        $guardError = self::adminWriteGuard($nonceAction, $nonce);
+        $rootDir = self::rootPath($rootDir);
+        if ($guardError !== '' || trim($rules) === '' || $rootDir === '' || !is_dir($rootDir)) {
+            return [
+                'ok' => false,
+                'status' => $guardError !== '' ? 'unauthorized' : 'root_unavailable',
+                'message' => $guardError !== '' ? $guardError : 'The previous web-server rules are not available for the browser test.',
+                'job_id' => '',
+                'probes' => [],
+            ];
+        }
+
+        return self::openBrowserPreflight($rootDir, ['root' => $rules], self::restoreRulesFingerprint($rules));
+    }
+
+    /** @return array<string,mixed> */
+    public static function consumeBrowserRestorePreflight(string $jobId, string $rules, string $nonceAction = '', string $nonce = ''): array
+    {
+        return self::consumeBrowserPreflight($jobId, self::restoreRulesFingerprint($rules), $nonceAction, $nonce);
+    }
+
+    /** A test for saving settings can never approve a restore, and the other way round. */
+    private static function restoreRulesFingerprint(string $rules): string
+    {
+        return hash('sha256', "restore\0" . $rules);
+    }
+
+    /**
+     * @param array<string,string> $bodies
+     * @param array<mixed>|null $fileGuards
+     * @return array<string,mixed>
+     */
+    private static function openBrowserPreflight(string $rootDir, array $bodies, string $fingerprint, ?array $fileGuards = null): array
+    {
         self::sweepStaleSandboxes($rootDir);
         $sandboxes = [];
         $publicProbes = [];
@@ -818,14 +866,14 @@ final class Hardening
 
         $job = [
             'identity' => self::browserPreflightIdentity(),
-            'fingerprint' => self::htaccessSettingsFingerprint($settings),
+            'fingerprint' => $fingerprint,
             'root' => $rootDir,
             'sandboxes' => $sandboxes,
             'probes' => $publicProbes,
             'expires' => time() + self::HTACCESS_BROWSER_JOB_TTL_SECONDS,
         ];
-        if ($filePlan !== null) {
-            $job['file_guards'] = $filePlan['guards'];
+        if ($fileGuards !== null) {
+            $job['file_guards'] = $fileGuards;
         }
         $transientKey = self::browserPreflightTransientKey($jobId);
         if (
@@ -857,6 +905,12 @@ final class Hardening
      */
     public static function consumeBrowserHtaccessPreflight(string $jobId, HardeningSettings $settings, string $nonceAction = '', string $nonce = ''): array
     {
+        return self::consumeBrowserPreflight($jobId, self::htaccessSettingsFingerprint($settings), $nonceAction, $nonce);
+    }
+
+    /** @return array<string,mixed> */
+    private static function consumeBrowserPreflight(string $jobId, string $fingerprint, string $nonceAction, string $nonce): array
+    {
         $guardError = self::adminWriteGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return [
@@ -887,7 +941,7 @@ final class Hardening
         self::deleteBrowserPreflightJob($transientKey, $job);
         if (
             (int) ($job['expires'] ?? 0) < time()
-            || !hash_equals((string) ($job['fingerprint'] ?? ''), self::htaccessSettingsFingerprint($settings))
+            || !hash_equals((string) ($job['fingerprint'] ?? ''), $fingerprint)
         ) {
             return [
                 'ok' => false,
@@ -1176,6 +1230,8 @@ final class Hardening
             'sensitive_file_protection' => false,
             'directory_browsing_protection' => false,
             'data_php_execution_protection' => false,
+            'web_root_protection' => false,
+            'blocked_backup_folders' => '',
         ]);
         $rules = self::removeWebServerRulesForEmergencyRecovery($settings);
         $config = self::wpConfigFileEditStatus();
@@ -1186,7 +1242,7 @@ final class Hardening
     /**
      * @return array<string,mixed>
      */
-    private static function syncWebServerRulesWithAuthorization(HardeningSettings $settings, string $rootDir, string $contentDir, ?callable $rootPreflightRequester, string $nonceAction, string $nonce, bool $trustedRecovery, ?callable $setupReceipt = null, array $browserApprovals = []): array
+    private static function syncWebServerRulesWithAuthorization(HardeningSettings $settings, string $rootDir, string $contentDir, ?callable $rootPreflightRequester, string $nonceAction, string $nonce, bool $trustedRecovery, ?callable $setupReceipt = null, array $browserApprovals = [], ?callable $liveRequester = null): array
     {
         $rootDir = self::rootPath($rootDir);
         $contentDir = self::contentPath($contentDir, $rootDir);
@@ -1215,7 +1271,7 @@ final class Hardening
             return $result;
         }
 
-        if (!self::htaccessRulesSupported($needsRetest) && (self::rootHtaccessBody($settings) !== '' || $settings->dataPhpExecutionProtection())) {
+        if (!self::htaccessRulesSupported($needsRetest) && (self::rootHtaccessBody($settings) !== '' || self::sandboxDataHtaccessBody($settings) !== '')) {
             self::recordUnsupportedOrigin();
             $result['ok'] = !$needsRetest;
             $result['root_status'] = $needsRetest ? 'retest_required' : 'not_supported';
@@ -1254,7 +1310,7 @@ final class Hardening
         $rootBody = self::rootHtaccessBody($settings);
         $tests = [
             'root' => in_array('root', $kinds, true) ? $rootBody : '',
-            'data' => in_array('data', $kinds, true) && $settings->dataPhpExecutionProtection() ? self::sandboxNoExecHtaccessBody() : '',
+            'data' => in_array('data', $kinds, true) ? self::sandboxDataHtaccessBody($settings) : '',
         ];
         if (($tests['root'] !== '' && !in_array('root', $browserApprovals, true))
             || ($tests['data'] !== '' && !in_array('data', $browserApprovals, true))) {
@@ -1287,7 +1343,10 @@ final class Hardening
         }
 
         $rootPath = $rootDir . '/.htaccess';
-        $rootWrite = self::syncMarkedHtaccess($rootPath, self::ROOT_RULES_MARKER, $rootBody, false, $setupReceipt, $files[$rootPath] ?? null);
+        $liveCheck = $settings->webRootProtection() && isset($files[$rootPath]) && function_exists('home_url')
+            ? self::essentialAddressCheck($liveRequester)
+            : null;
+        $rootWrite = self::syncMarkedHtaccess($rootPath, self::ROOT_RULES_MARKER, $rootBody, false, $setupReceipt, $files[$rootPath] ?? null, $liveCheck);
         $result['root_status'] = (string) $rootWrite['status'];
         $result['messages'][] = (string) $rootWrite['message'];
         if ($rootWrite['status'] === 'write_failed') {
@@ -1301,7 +1360,7 @@ final class Hardening
             $write = self::syncMarkedHtaccess(
                 $path,
                 self::DATA_NO_EXEC_MARKER,
-                $settings->dataPhpExecutionProtection() ? self::noExecHtaccessBody() : '',
+                self::dataHtaccessBody($directory, $settings),
                 true,
                 $setupReceipt,
                 $files[$path] ?? null
@@ -1434,9 +1493,10 @@ final class Hardening
         }
 
         foreach (self::dataNoExecDirectories($contentDir) as $directory) {
+            $dataBody = self::dataHtaccessBody($directory, $settings);
             $dataDirs[] = [
                 'path' => $directory,
-                'status' => self::markedBlockStatus($directory . '/.htaccess', self::DATA_NO_EXEC_MARKER, self::noExecHtaccessBody(), !$settings->dataPhpExecutionProtection()),
+                'status' => self::markedBlockStatus($directory . '/.htaccess', self::DATA_NO_EXEC_MARKER, $dataBody, $dataBody === ''),
             ];
         }
 
@@ -1458,7 +1518,7 @@ final class Hardening
         $dbPrefixStatus = self::usesDefaultDbPrefix() ? 'warning' : 'ready';
         $keysStatus = self::securityKeysConfigured() ? 'ready' : 'warning';
 
-        return [
+        $measures = [
             self::measure('default_admin_username', 'Change default administrator username', $adminUsernameStatus, $adminUsernameStatus === 'ready' ? 'No admin login named "admin" detected.' : 'A login named "admin" exists. Rename through a guided user-management workflow.', 'Manual review'),
             self::measure('xmlrpc', 'XML-RPC protection', $settings->blockXmlRpc() ? 'ready' : 'warning', [
                 'trusted' => 'Only signed Jetpack and WordPress.com requests from Jetpack networks are allowed.',
@@ -1482,6 +1542,12 @@ final class Hardening
             self::measure('db_prefix', 'Change default database table prefix', $dbPrefixStatus, $dbPrefixStatus === 'ready' ? 'Database prefix is not the default wp_ prefix.' : 'The site appears to use the default wp_ prefix. Changing it requires a tested migration.', 'Manual migration'),
             self::measure('sensitive_files', 'Block access to sensitive files', $settings->sensitiveFileProtection() ? 'ready' : 'warning', $settings->sensitiveFileProtection() ? 'Common logs, backups, env files, and dumps are covered.' : 'Enable sensitive file protection.', 'Reversible'),
         ];
+        if ($settings->webRootProtection()) {
+            // Optional control: a site that leaves it off gets no extra warning.
+            $measures[] = self::measure('web_root', 'Answer missing and hidden paths before WordPress starts', 'ready', 'The web server refuses hidden and leaked files and answers missing paths itself.', 'Reversible');
+        }
+
+        return $measures;
     }
 
     /**
@@ -2483,7 +2549,7 @@ final class Hardening
      */
     private static function measure(string $id, string $label, string $status, string $detail, string $type): array
     {
-        if ($status === 'ready' && in_array($id, ['wp_includes_php', 'uploads_php', 'sensitive_files', 'directory_browsing', 'cache_php', 'wp_config', 'potential_sensitive', 'htaccess_htpasswd', 'direct_access'], true)) {
+        if ($status === 'ready' && in_array($id, ['wp_includes_php', 'uploads_php', 'sensitive_files', 'directory_browsing', 'cache_php', 'wp_config', 'potential_sensitive', 'htaccess_htpasswd', 'direct_access', 'web_root'], true)) {
             $results = get_option(HardeningEvidence::OPTION, []);
             if (empty($results[$id]['passed']) || (int) ($results[$id]['checked_at'] ?? 0) < time() - 90000) {
                 $status = 'not_enforced';
@@ -2492,6 +2558,7 @@ final class Hardening
                     'uploads_php' => 'Nginx: location ~* ^/wp-content/uploads/.*\.php(?:/|$) { deny all; }',
                     'wp_includes_php' => 'Nginx: location ~ ^/wp-includes/[^/]+\.php$ { deny all; }',
                     'sensitive_files' => 'Nginx: location ~* (?:^|/)(?:wp-config\.php|debug\.log|[^/]+\.(?:bak|sql))$ { deny all; }',
+                    'web_root' => 'Nginx: location ~ /\.(?!well-known(?:/|$)) { deny all; } location ~* \.(?:jpe?g|png|gif|webp|avif|svg|woff2?|ttf|mp4|webm|mp3|map)$ { try_files $uri =404; }',
                     'directory_browsing' => 'Set autoindex off in the Nginx location, or disable browse in the Caddy file_server directive.',
                 ];
                 if (isset($examples[$id])) {
@@ -2576,8 +2643,10 @@ final class Hardening
      * Find where root rules must go so an earlier rewrite rule cannot end
      * processing first. WordPress network rules pass every existing file
      * through with "RewriteRule ^ - [L]". Null means the end of the file works.
+     *
+     * @param bool $missingPaths The rules also answer missing paths, so they must run before WordPress takes those over.
      */
-    public static function rootRulesOffset(string $contents): ?int
+    public static function rootRulesOffset(string $contents, bool $missingPaths = false): ?int
     {
         preg_match_all('/^[^\n]*/m', $contents, $lines, PREG_OFFSET_CAPTURE);
         $group = null;
@@ -2617,7 +2686,7 @@ final class Hardening
                 continue;
             }
             $run = $run ?? $offset;
-            if (self::rewriteRulePassesProtectedFiles($line)) {
+            if (self::rewriteRulePassesProtectedFiles($line, $missingPaths)) {
                 return $group ?? $run;
             }
         }
@@ -2625,7 +2694,7 @@ final class Hardening
         return null;
     }
 
-    private static function rewriteRulePassesProtectedFiles(string $line): bool
+    private static function rewriteRulePassesProtectedFiles(string $line, bool $missingPaths = false): bool
     {
         if (preg_match('/^RewriteRule\s+("(?:[^"\\\\]|\\\\.)*"|\S+)\s+("(?:[^"\\\\]|\\\\.)*"|\S+)\s+\[([^\]]*)\]/i', $line, $rule) !== 1) {
             return false;
@@ -2653,8 +2722,19 @@ final class Hardening
                 return true;
             }
         }
+        foreach ($missingPaths ? ['.well-known/missing', 'missing.png'] : [] as $path) {
+            if (@preg_match($pattern, $path) === ($negated ? 0 : 1)) {
+                return true;
+            }
+        }
 
         return false;
+    }
+
+    /** True when a managed root block answers missing paths itself. */
+    private static function answersMissingPaths(string $block): bool
+    {
+        return strpos($block, '- [R=404') !== false;
     }
 
     private static function rootHtaccessBody(HardeningSettings $settings): string
@@ -2730,7 +2810,73 @@ HTACCESS;
             $parts[] = self::allowNetworkFileHandler((string) array_pop($parts));
         }
 
+        if ($settings->webRootProtection()) {
+            $parts[] = WebRootRules::rootBody($settings->wellKnownPaths(), function_exists('is_multisite') && is_multisite());
+        }
+
         return implode("\n\n", $parts);
+    }
+
+    /** Rules for one folder inside wp-content. Empty means SHIELD-X keeps no rules there. */
+    private static function dataHtaccessBody(string $directory, HardeningSettings $settings): string
+    {
+        $name = basename($directory);
+        if (in_array($name, WebRootRules::BACKUP_FOLDERS, true)) {
+            return in_array($name, $settings->blockedBackupFolders(), true) ? WebRootRules::denyAllBody() : '';
+        }
+
+        return implode("\n", array_filter([
+            $settings->dataPhpExecutionProtection() ? self::noExecHtaccessBody() : '',
+            $name === 'uploads' && $settings->webRootProtection() ? WebRootRules::uploadsBody() : '',
+        ]));
+    }
+
+    /** The directives of all data-folder rules in a form the sandbox page can still answer. */
+    private static function sandboxDataHtaccessBody(HardeningSettings $settings): string
+    {
+        return implode("\n", array_filter([
+            $settings->dataPhpExecutionProtection() || $settings->blockedBackupFolders() !== [] ? self::sandboxNoExecHtaccessBody() : '',
+            $settings->webRootProtection() ? WebRootRules::uploadsBody() : '',
+        ]));
+    }
+
+    /**
+     * Remember how the essential addresses answer now, and compare after the write.
+     *
+     * @return callable Returns an empty string when they still work, otherwise the reason to restore the file.
+     */
+    private static function essentialAddressCheck(?callable $requester): callable
+    {
+        $before = WebRootRules::essentialStatuses($requester);
+
+        return static function () use ($before, $requester): string {
+            if (max($before) === 0) {
+                // This server cannot reach itself. The sandbox test in the administrator browser already passed.
+                return '';
+            }
+            $broken = WebRootRules::brokenAddresses($before, WebRootRules::essentialStatuses($requester));
+            if ($broken !== []) {
+                // One slow answer is no reason to undo a good change.
+                $broken = WebRootRules::brokenAddresses($before, WebRootRules::essentialStatuses($requester));
+            }
+
+            return $broken === [] ? '' : 'SHIELD-X put the previous .htaccess file back, because these addresses stopped working with the new rules: ' . implode(', ', $broken) . '.';
+        };
+    }
+
+    /**
+     * The address and headers for a request from this server to its own site.
+     *
+     * @return array{0:string,1:array<string,string>}
+     */
+    public static function loopbackTarget(string $url): array
+    {
+        $target = self::localSandboxProbeFallbackUrl($url);
+        $parts = wp_parse_url($url);
+
+        return $target === $url || !is_array($parts)
+            ? [$url, []]
+            : [$target, ['Host' => (string) ($parts['host'] ?? '') . (isset($parts['port']) ? ':' . $parts['port'] : '')]];
     }
 
     private static function noExecHtaccessBody(): string
@@ -2797,6 +2943,9 @@ HTACCESS;
             $contentDir . '/cache',
             $contentDir . '/upgrade',
         ];
+        foreach (WebRootRules::BACKUP_FOLDERS as $name) {
+            $directories[] = $contentDir . '/' . $name;
+        }
         $existing = [];
 
         foreach ($directories as $directory) {
@@ -3551,7 +3700,7 @@ HTACCESS;
 
     private static function htaccessSettingsFingerprint(HardeningSettings $settings): string
     {
-        $dataBody = $settings->dataPhpExecutionProtection() ? self::noExecHtaccessBody() : '';
+        $dataBody = self::dataHtaccessBody('uploads', $settings) . implode(',', $settings->blockedBackupFolders());
 
         return hash('sha256', self::rootHtaccessBody($settings) . "\0" . $dataBody);
     }
@@ -3740,7 +3889,7 @@ HTACCESS;
     /**
      * @return array<string,mixed>
      */
-    private static function syncMarkedHtaccess(string $path, string $marker, string $body, bool $deleteIfEmpty, ?callable $setupReceipt, ?array $expected): array
+    private static function syncMarkedHtaccess(string $path, string $marker, string $body, bool $deleteIfEmpty, ?callable $setupReceipt, ?array $expected, ?callable $liveCheck = null): array
     {
         if ($path === '' || !is_dir(dirname($path))) {
             return [
@@ -3776,11 +3925,12 @@ HTACCESS;
                 'message' => $projection['message'],
             ];
         }
-        if (!self::writeSetupHtaccess($path, $marker, $existing, $projection['contents'], $setupReceipt)) {
+        $problem = '';
+        if (!self::writeSetupHtaccess($path, $marker, $existing, $projection['contents'], $setupReceipt, $liveCheck, $problem)) {
             return [
                 'changed' => false,
                 'status' => 'write_failed',
-                'message' => ($body === '' ? 'Unable to remove ' : 'Unable to write ') . $marker . '.',
+                'message' => $problem !== '' ? $problem : ($body === '' ? 'Unable to remove ' : 'Unable to write ') . $marker . '.',
             ];
         }
 
@@ -3848,7 +3998,7 @@ HTACCESS;
     /** Append a block, or put root rules before a rule that would skip them. */
     private static function insertHtaccessBlock(string $contents, string $marker, string $block): string
     {
-        $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents) : null;
+        $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents, self::answersMissingPaths($block)) : null;
 
         return $offset === null
             ? $contents . $block . "\n"
@@ -3858,15 +4008,18 @@ HTACCESS;
     private static function htaccessBlockIsEffective(string $contents, string $marker, string $block): bool
     {
         $position = strpos($contents, $block);
-        $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents) : null;
+        $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents, self::answersMissingPaths($block)) : null;
 
         return $position !== false && ($offset === null || $position < $offset);
     }
 
-    private static function writeSetupHtaccess(string $path, string $marker, ?string $before, ?string $after, ?callable $receipt): bool
+    private static function writeSetupHtaccess(string $path, string $marker, ?string $before, ?string $after, ?callable $receipt, ?callable $liveCheck = null, string &$problem = ''): bool
     {
         if ($receipt === null) {
-            return $after === null ? self::deleteFile($path) : self::writeHostFile($path, $after, self::existingFileMode($path));
+            $mode = self::existingFileMode($path);
+            $ok = $after === null ? self::deleteFile($path) : self::writeHostFile($path, $after, $mode);
+
+            return $ok && self::keepAfterLiveCheck($path, $before, $mode, $liveCheck, $problem);
         }
         $kind = $marker === self::ROOT_RULES_MARKER ? 'root' : 'data';
         $beforeState = self::setupFileState($kind, $before);
@@ -3883,8 +4036,27 @@ HTACCESS;
         if (!$ok || !self::setupFileContentsMatch($path, $after) || ($after !== null && self::setupFileMode($path) !== $writeMode)) {
             throw new \RuntimeException('The web-server rule write could not be verified.');
         }
+        if (!self::keepAfterLiveCheck($path, $before, $writeMode, $liveCheck, $problem)) {
+            // The backup journal keeps this step as attempted; the file is in its earlier state.
+            return false;
+        }
         $receipt('complete', $path, $kind, $beforeState, $afterState);
         return true;
+    }
+
+    /** Put the earlier file back when the site stopped working with the new rules. */
+    private static function keepAfterLiveCheck(string $path, ?string $before, int $mode, ?callable $liveCheck, string &$problem): bool
+    {
+        $problem = $liveCheck === null ? '' : (string) $liveCheck();
+        if ($problem === '') {
+            return true;
+        }
+        $restored = $before === null ? self::deleteFile($path) : self::writeHostFile($path, $before, $mode);
+        if (!$restored || !self::setupFileContentsMatch($path, $before)) {
+            throw new \RuntimeException('The new web-server rules failed their live check and the previous .htaccess file could not be put back. Restore it from the backup.');
+        }
+
+        return false;
     }
 
     private static function setupFileContentsMatch(string $path, ?string $expected): bool
@@ -3924,6 +4096,16 @@ HTACCESS;
     }
 
     /**
+     * Folders inside wp-content that can hold managed rules.
+     *
+     * @return array<int,string>
+     */
+    public static function dataDirectoryNames(): array
+    {
+        return array_merge(['uploads', 'cache', 'upgrade'], WebRootRules::BACKUP_FOLDERS);
+    }
+
+    /**
      * Resolve only paths that the setup hardening operation can modify.
      *
      * @return array<string,array{path:string,kind:string}>
@@ -3945,7 +4127,7 @@ HTACCESS;
         ];
         foreach (self::dataNoExecDirectories($content) as $directory) {
             $name = basename($directory);
-            if (in_array($name, ['uploads', 'cache', 'upgrade'], true)) {
+            if (in_array($name, self::dataDirectoryNames(), true)) {
                 $targets[$name] = ['path' => $directory . '/.htaccess', 'kind' => 'data'];
             }
         }
@@ -4026,11 +4208,11 @@ HTACCESS;
         if ($webRules) {
             $guards[] = ['type' => 'htaccess_support', 'supported' => $supportsHtaccess];
         }
-        if ($webRules && ($supportsHtaccess || (self::rootHtaccessBody($settings) === '' && !$settings->dataPhpExecutionProtection()))) {
+        if ($webRules && ($supportsHtaccess || (self::rootHtaccessBody($settings) === '' && self::sandboxDataHtaccessBody($settings) === ''))) {
             $guards[] = self::hardeningPathGuard($root, false);
             if ($content !== '') {
                 $guards[] = self::hardeningPathGuard($content, false);
-                foreach (['uploads', 'cache', 'upgrade'] as $directory) {
+                foreach (self::dataDirectoryNames() as $directory) {
                     $guards[] = self::hardeningPathGuard($content . '/' . $directory, false);
                 }
             }
@@ -4046,7 +4228,7 @@ HTACCESS;
                     'path' => $directory . '/.htaccess',
                     'kind' => 'data',
                     'marker' => self::DATA_NO_EXEC_MARKER,
-                    'body' => $settings->dataPhpExecutionProtection() ? self::noExecHtaccessBody() : '',
+                    'body' => self::dataHtaccessBody($directory, $settings),
                     'delete_empty' => true,
                 ];
             }
@@ -4288,9 +4470,10 @@ HTACCESS;
      *
      * @param array<string,array<string,mixed>> $before
      * @param array<string,array<string,mixed>> $after
+     * @param string $browserCheckedRules SHA-256 of the previous root rules that the administrator browser tested.
      * @return array{ok:bool,changed:int,message:string}
      */
-    public static function restoreSetupFileState(array $before, array $after, string $nonceAction, string $nonce, string $rootDir = '', string $contentDir = '', ?callable $rootPreflightRequester = null, ?callable $restoreReceipt = null, bool $preflightOnly = false, array $projectedModes = []): array
+    public static function restoreSetupFileState(array $before, array $after, string $nonceAction, string $nonce, string $rootDir = '', string $contentDir = '', ?callable $rootPreflightRequester = null, ?callable $restoreReceipt = null, bool $preflightOnly = false, array $projectedModes = [], string $browserCheckedRules = ''): array
     {
         $guardError = self::adminWriteGuard($nonceAction, $nonce);
         if ($guardError !== '') {
@@ -4303,7 +4486,7 @@ HTACCESS;
             return ['ok' => true, 'changed' => 0, 'message' => 'Setup did not change any hardening files.'];
         }
         $targets = self::setupFileTargets($rootDir, $contentDir);
-        $kinds = ['config' => 'config', 'root' => 'root', 'uploads' => 'data', 'cache' => 'data', 'upgrade' => 'data'];
+        $kinds = ['config' => 'config', 'root' => 'root'] + array_fill_keys(self::dataDirectoryNames(), 'data');
         $planned = [];
         foreach ($before as $name => $item) {
             if (!is_string($name) || !isset($kinds[$name]) || !is_array($item) || !is_array($after[$name])
@@ -4406,7 +4589,14 @@ HTACCESS;
                     if (!is_int($position)) {
                         throw new \RuntimeException('The web-server rules changed after setup.');
                     }
-                    $restored = substr_replace($restored, $old['fragment'], $position, strlen($new['fragment']));
+                    $around = $restored;
+                    $restored = substr_replace($around, $old['fragment'], $position, strlen($new['fragment']));
+                    if ($target['kind'] === 'root' && $old['fragment'] !== ''
+                        && !self::htaccessBlockIsEffective($restored, self::ROOT_RULES_MARKER, $old['fragment'])) {
+                        // The earlier rules must run before WordPress, but the current ones may stand after it.
+                        $around = rtrim(substr_replace($around, '', $position, strlen($new['fragment']))) . "\n";
+                        $restored = self::insertHtaccessBlock($around, self::ROOT_RULES_MARKER, $old['fragment']);
+                    }
                 } elseif ($old['fragment'] !== '') {
                     $restored = self::insertHtaccessBlock(rtrim($restored) . "\n", $target['kind'] === 'root' ? self::ROOT_RULES_MARKER : self::DATA_NO_EXEC_MARKER, $old['fragment']);
                 }
@@ -4423,10 +4613,13 @@ HTACCESS;
                 if ($restoredState !== $expectedState) {
                     throw new \RuntimeException('The web-server rules cannot be restored safely.');
                 }
-                if ($target['kind'] === 'root' && $old['fragment'] !== '') {
+                if ($target['kind'] === 'root' && $old['fragment'] !== '' && !hash_equals(hash('sha256', $old['fragment']), $browserCheckedRules)) {
                     $preflight = self::preflightRootHtaccess(self::rootPath($rootDir), $old['fragment'], $rootPreflightRequester);
                     if (empty($preflight['ok'])) {
-                        throw new \RuntimeException('The previous web-server rules failed their safety preflight.');
+                        // Without a server error the rules can be good, but the site blocked the request from its own server.
+                        $blocked = (string) ($preflight['url'] ?? '') !== '' && (int) ($preflight['http_code'] ?? 0) < 500;
+                        // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The second argument is a fixed integer code, not output.
+                        throw new \RuntimeException('The previous web-server rules failed their safety preflight.', $blocked ? self::RESTORE_CHECK_BLOCKED : 0);
                     }
                 }
             }

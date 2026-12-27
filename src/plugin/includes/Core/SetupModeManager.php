@@ -981,6 +981,9 @@ final class SetupModeManager
             'sensitive_file_protection' => true,
             'directory_browsing_protection' => true,
             'data_php_execution_protection' => true,
+            'web_root_protection' => $settings->webRootProtection(),
+            'well_known_paths' => $settings->wellKnownPaths(),
+            'blocked_backup_folders' => implode(',', $settings->blockedBackupFolders()),
             'admin_gate_strict_cookie' => !empty($current['admin_gate_strict_cookie']),
         ];
     }

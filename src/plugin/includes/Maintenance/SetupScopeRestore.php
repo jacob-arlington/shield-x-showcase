@@ -295,10 +295,7 @@ final class SetupScopeRestore
             if (in_array((string) ($existing['status'] ?? ''), ['running', 'paused', 'uncertain'], true)) {
                 throw new \RuntimeException('A setup restore is already running or requires review.');
             }
-            $setup = SetupModeJob::fromWordPress()->status();
-            if (in_array((string) ($setup['status'] ?? ''), ['queued', 'initializing', 'running', 'paused', 'applying', 'uncertain'], true)) {
-                throw new \RuntimeException('Finish or review the pending setup job before restoring.');
-            }
+            self::requireIdleSetup();
             $state = [
                 'restore_id' => $restoreId, 'source' => $source, 'user_id' => $userId,
                 'status' => 'running', 'phase' => 'prepare', 'message' => 'Preparing the setup restore.',
@@ -319,6 +316,72 @@ final class SetupScopeRestore
         } finally {
             $this->unlock();
         }
+    }
+
+    private static function requireIdleSetup(): void
+    {
+        $setup = SetupModeJob::fromWordPress()->status();
+        if (in_array((string) ($setup['status'] ?? ''), ['queued', 'initializing', 'running', 'paused', 'applying', 'uncertain'], true)) {
+            throw new \RuntimeException('Finish or review the pending setup job before restoring.');
+        }
+    }
+
+    /**
+     * Prepare the browser test of the previous root rules after the server could not reach its own address.
+     *
+     * @return array<string,mixed>
+     */
+    public function prepareBrowserCheck(string $nonceAction, string $nonce): array
+    {
+        $this->lock();
+        try {
+            return Hardening::prepareBrowserRestorePreflight($this->rulesForBrowserCheck($this->storedState()), '', $nonceAction, $nonce);
+        } finally {
+            $this->unlock();
+        }
+    }
+
+    /**
+     * Continue the restore after the browser passed the test. Every other check runs again.
+     *
+     * @return array<string,mixed>
+     */
+    public function confirmBrowserCheck(string $jobId, string $nonceAction, string $nonce): array
+    {
+        $this->lock();
+        try {
+            $state = $this->storedState();
+            $rules = $this->rulesForBrowserCheck($state);
+            self::requireIdleSetup();
+            $checked = Hardening::consumeBrowserRestorePreflight($jobId, $rules, $nonceAction, $nonce);
+            if (empty($checked['ok'])) {
+                // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The caller escapes messages when displaying them.
+                throw new \RuntimeException((string) $checked['message']);
+            }
+            unset($state['browser_check']);
+            $state['browser_checked_rules'] = hash('sha256', $rules);
+            $state['status'] = 'running';
+            $state['message'] = __('This browser verified the previous rules. The restore continues.', 'xerotact-shield-x-security');
+            $this->save($state);
+            $this->schedule($state);
+            return $state;
+        } finally {
+            $this->unlock();
+        }
+    }
+
+    /** The exact previous root rules from the authenticated backup receipt. */
+    private function rulesForBrowserCheck(array $state): string
+    {
+        if (($state['status'] ?? '') !== 'failed' || empty($state['browser_check']) || ($state['phase'] ?? '') !== 'preflight') {
+            throw new \RuntimeException('No restore is waiting for a browser check. Start the restore again.');
+        }
+        $journal = SetupScopeJournal::fromWordPress()->read((string) $state['restore_id']);
+        $rules = ($journal['status'] ?? '') === 'sealed' ? ($journal['components']['file.root']['before']['state']['fragment'] ?? '') : '';
+        if (!is_string($rules) || $rules === '') {
+            throw new \RuntimeException('The previous web-server rules are not available. Start the restore again.');
+        }
+        return $rules;
     }
 
     /** @return array<string,mixed> */
@@ -527,6 +590,11 @@ final class SetupScopeRestore
             }
             if (in_array((string) ($state['phase'] ?? ''), ['lockdown_applying', 'profile_lockdown_applying', 'options_applying', 'files_applying', 'events', 'schedules_applying'], true)) {
                 return $this->uncertain($state, 'The setup restore stopped after changes may have been made. Review the site before retrying.');
+            }
+            if ($error->getCode() === Hardening::RESTORE_CHECK_BLOCKED && ($state['phase'] ?? '') === 'preflight') {
+                // Nothing was written yet. The failed state blocks no other work while it waits for the browser.
+                $state['browser_check'] = true;
+                return $this->fail($state, __('This server could not reach its own address to test the previous .htaccess rules. No files or settings were changed. Open this restore point in WordPress and select "Test in this browser" to continue.', 'xerotact-shield-x-security'));
             }
             return $this->fail($state, $error->getMessage());
         } finally {
@@ -766,7 +834,7 @@ final class SetupScopeRestore
                         PackageUpdateBackup::restore($beforeFiles['package_update'], $afterFiles['package_update'], true, !empty($state['resume_package_update']));
                     }
                 } elseif ($beforeFiles !== [] || $afterFiles !== []) {
-                    Hardening::restoreSetupFileState($beforeFiles, $afterFiles, 'shieldx_restore_restore_point', $nonce, '', '', null, null, true, $projectedModes);
+                    Hardening::restoreSetupFileState($beforeFiles, $afterFiles, 'shieldx_restore_restore_point', $nonce, '', '', null, null, true, $projectedModes, (string) ($state['browser_checked_rules'] ?? ''));
                 }
                 $hasOptions = $scopedOption !== null || $scopedRate !== null || $importScopes !== [];
                 $state['phase'] = $profileLockdown !== null ? 'profile_lockdown'
@@ -886,7 +954,7 @@ final class SetupScopeRestore
                             });
                     }
                 } elseif ($beforeFiles !== [] || $afterFiles !== []) {
-                    Hardening::restoreSetupFileState($beforeFiles, $afterFiles, 'shieldx_restore_restore_point', wp_create_nonce('shieldx_restore_restore_point'), '', '', null, $receipt);
+                    Hardening::restoreSetupFileState($beforeFiles, $afterFiles, 'shieldx_restore_restore_point', wp_create_nonce('shieldx_restore_restore_point'), '', '', null, $receipt, false, [], (string) ($state['browser_checked_rules'] ?? ''));
                 }
                 if ($runtimeScoped) {
                     $state['status'] = 'completed';

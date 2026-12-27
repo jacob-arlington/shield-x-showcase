@@ -3904,8 +3904,9 @@ final class LocalScanner
         clearstatcache(true, $index);
         $size = is_file($index) ? (int) filesize($index) : 0;
 
-        // The spare room is for the entries that one batch adds. A small index needs less of it.
-        return $this->memoryBeforeShadows + $size * 10 + min(16777216, 5242880 + $size * 10) < $limit;
+        // The packed index needs about 1.7 times its file size, writing included. The spare room is for the entries that
+        // one batch adds. A small index needs less of it.
+        return $this->memoryBeforeShadows + $size * 3 + min(16777216, 5242880 + $size * 10) < $limit;
     }
 
     private function startShadowTracking(string $context, bool $skipped): void

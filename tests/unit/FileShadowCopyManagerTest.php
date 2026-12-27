@@ -610,6 +610,63 @@ final class FileShadowCopyManagerTest extends TestCase
         @rmdir($path);
     }
 
+    /** The index of a large site is read and written in pieces and stays packed in memory. */
+    public function testLargeIndexSurvivesPiecesAndStaysSmallInMemory(): void
+    {
+        $storage = new FileStorage($this->storageDir);
+        $manager = new FileShadowCopyManager($storage, $this->rootDir);
+        $write = new \ReflectionMethod(FileShadowCopyManager::class, 'writeIndex');
+        if (PHP_VERSION_ID < 80100) {
+            $write->setAccessible(true);
+        }
+        $items = [];
+        for ($i = 0; $i < 6000; ++$i) {
+            $path = 'wp-content/plugins/example/{"' . $i . '"}, [ünï] ' . $i . '.php';
+            $items[$path] = json_encode($manager->trustedItem($path, null, hash('sha256', (string) $i), $i, '2026-01-01 00:00:00', 0));
+        }
+        $manager->beginIndexBatch();
+        $write->invoke($manager, $items);
+        $manager->commitIndexBatch();
+        $file = $storage->sensitiveFile($manager->shadowDirectory() . '/index.json');
+        self::assertGreaterThan(4 * 1048576, filesize($file));
+        self::assertCount(6000, json_decode((string) file_get_contents($file), true)['items']);
+        unset($items);
+
+        $path = 'wp-content/plugins/example/plugin.php';
+        file_put_contents($this->rootDir . '/' . $path, 'one');
+        $fresh = new FileShadowCopyManager($storage, $this->rootDir);
+        gc_collect_cycles();
+        $before = memory_get_usage();
+        $fresh->beginIndexBatch();
+        self::assertTrue($fresh->ensureTrusted($path, $this->rootDir . '/' . $path, hash('sha256', 'one'))['ok']);
+        self::assertLessThan(3 * filesize($file), memory_get_usage() - $before, 'Decoded entries would need about eight times the file size.');
+        $fresh->commitIndexBatch();
+        clearstatcache();
+        $stored = json_decode((string) file_get_contents($file), true)['items'];
+        self::assertCount(6001, $stored);
+        self::assertSame(hash('sha256', '4321'), $stored['wp-content/plugins/example/{"4321"}, [ünï] 4321.php']['trusted_hash']);
+
+        // A cut file is refused as before. It must never be read as a shorter index.
+        file_put_contents($file, substr((string) file_get_contents($file), 0, 3000000));
+        $cut = new FileShadowCopyManager($storage, $this->rootDir);
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('corrupt');
+        $cut->ensureTrusted($path, $this->rootDir . '/' . $path, hash('sha256', 'one'));
+    }
+
+    public function testReadingTheCompleteIndexRaisesTheMemoryLimit(): void
+    {
+        $path = 'wp-content/plugins/example/plugin.php';
+        file_put_contents($this->rootDir . '/' . $path, 'one');
+        $manager = new FileShadowCopyManager(new FileStorage($this->storageDir), $this->rootDir);
+        $manager->ensureTrusted($path, $this->rootDir . '/' . $path, hash('sha256', 'one'));
+        unset($GLOBALS['shieldx_test_raised_memory']);
+        $manager->pending();
+        self::assertArrayNotHasKey('shieldx_test_raised_memory', $GLOBALS, 'A scan checks the limit it really has.');
+        self::assertSame(1, $manager->summary()['total']);
+        self::assertSame('admin', $GLOBALS['shieldx_test_raised_memory'] ?? '');
+    }
+
     public function testIssue1283LongChangedLineKeepsAPreview(): void
     {
         $path = 'wp-content/plugins/example/long.php';

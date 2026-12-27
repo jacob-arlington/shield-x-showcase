@@ -24,14 +24,16 @@
     var setupResume = setupJob.querySelector('[data-shieldx-setup-job-resume]');
     var setupAcknowledge = setupJob.querySelector('[data-shieldx-setup-job-acknowledge]');
     var setupRecover = setupJob.querySelector('[data-shieldx-setup-job-recover]');
+    var setupBrowser = setupJob.querySelector('[data-shieldx-setup-job-browser]');
     var setupStatus = setupJob.getAttribute('data-status');
     var setupPending = false;
 
-    function updateSetupJob(action) {
+    function updateSetupJob(action, value) {
       if (setupPending) {
         return;
       }
       setupPending = true;
+      var refusal = '';
       if (setupResume) {
         setupResume.disabled = true;
       }
@@ -49,7 +51,7 @@
         body.set('job_id', jobId);
       }
       if (action) {
-        body.set(action, '1');
+        body.set(action, value || '1');
       }
       fetch(setupJob.getAttribute('data-url'), {
         method: 'POST',
@@ -57,6 +59,12 @@
         headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
         body: body.toString()
       }).then(function (response) {
+        if (!response.ok && action === 'browser_job') {
+          return response.json().then(function (refused) {
+            refusal = refused && refused.data && refused.data.message ? String(refused.data.message) : '';
+            throw new Error('request refused');
+          });
+        }
         if (!response.ok) {
           throw new Error('request failed');
         }
@@ -82,6 +90,12 @@
         if (setupRecover) {
           setupRecover.hidden = setupStatus !== 'uncertain';
         }
+        if (setupBrowser) {
+          setupBrowser.hidden = !state.browser_check;
+          if (state.browser_check) {
+            window.setTimeout(checkInBrowser, 0);
+          }
+        }
         if (setupStatus === 'completed' && state.cleanup_pending) {
           window.setTimeout(function () { updateSetupJob(''); }, 1000 * Math.max(10, Number(state.cleanup_retry_after) || 0));
         } else if (setupStatus === 'completed' || (setupProgress && setupStatus === 'failed') || (action === 'acknowledge' && setupStatus === '')) {
@@ -91,7 +105,7 @@
         }
       }).catch(function () {
         if (setupMessage) {
-          setupMessage.textContent = setupJob.getAttribute('data-progress-error') || __('Could not check setup progress. Reload this page to try again.');
+          setupMessage.textContent = refusal || setupJob.getAttribute('data-progress-error') || __('Could not check setup progress. Reload this page to try again.');
         }
       }).then(function () {
         setupPending = false;
@@ -107,6 +121,52 @@
       });
     }
 
+    // The server could not reach its own address, so test the previous rules here and let the restore continue.
+    function checkInBrowser() {
+      var body = new URLSearchParams();
+      var working = setupJob.getAttribute('data-shieldx-hardening-preflight-working') || '';
+      if (setupPending) {
+        return;
+      }
+      setupPending = true;
+      setupBrowser.disabled = true;
+      setupMessage.textContent = working;
+      body.set('action', setupJob.getAttribute('data-action') || '');
+      body.set('_wpnonce', setupJob.getAttribute('data-nonce') || '');
+      body.set('browser_check', '1');
+      fetch(setupJob.getAttribute('data-url'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: body.toString()
+      }).then(function (response) {
+        return response.json();
+      }).then(function (response) {
+        var data = response && response.data ? response.data : {};
+        if (!response || !response.success || !data.job_id || !Array.isArray(data.probes) || !data.probes.length) {
+          throw new Error(data.message || '');
+        }
+        return createHtaccessProbe(setupJob).run(data.job_id, data.probes, function () {
+          setupMessage.textContent = working;
+        }).then(function () {
+          return data.job_id;
+        });
+      }).then(function (jobId) {
+        setupPending = false;
+        setupBrowser.disabled = false;
+        updateSetupJob('browser_job', jobId);
+      }, function (error) {
+        setupPending = false;
+        setupBrowser.disabled = false;
+        setupMessage.textContent = error && error.message
+          ? error.message
+          : setupJob.getAttribute('data-shieldx-hardening-preflight-error') || '';
+      });
+    }
+
+    if (setupBrowser) {
+      setupBrowser.addEventListener('click', checkInBrowser);
+    }
     if (setupResume) {
       setupResume.addEventListener('click', function () { updateSetupJob('resume'); });
     }
@@ -4189,10 +4249,215 @@
     });
   }
 
+  // Tests prepared .htaccess sandboxes in this browser. The element carries the endpoint, nonce and texts.
+  function createHtaccessProbe(element) {
+    var endpoint = element.getAttribute('data-shieldx-hardening-preflight-url') || '';
+    var nonce = element.getAttribute('data-shieldx-hardening-preflight-nonce') || '';
+
+    function message(name, fallback) {
+      return element.getAttribute(name) || fallback;
+    }
+
+    function cancelJob(jobId) {
+      var cancelData;
+
+      if (!jobId || !window.fetch || !window.FormData) {
+        return;
+      }
+
+      cancelData = new window.FormData();
+      cancelData.append('action', 'shieldx_prepare_hardening_preflight');
+      cancelData.append('_ajax_nonce', nonce);
+      cancelData.append('cancel_job_id', jobId);
+      window.fetch(endpoint, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: cancelData
+      }).catch(function () {});
+    }
+
+    function reportFailedJob(jobId, diagnostic) {
+      var reportData;
+
+      if (!jobId || !window.fetch || !window.FormData || !window.Promise) {
+        return window.Promise.reject(new Error('Browser diagnostic reporting is unavailable.'));
+      }
+
+      diagnostic = diagnostic || {};
+      reportData = new window.FormData();
+      reportData.append('action', 'shieldx_prepare_hardening_preflight');
+      reportData.append('_ajax_nonce', nonce);
+      reportData.append('report_job_id', jobId);
+      reportData.append('probe_label', String(diagnostic.label || ''));
+      reportData.append('probe_http_code', String(diagnostic.httpCode || 0));
+      reportData.append('probe_server', String(diagnostic.server || ''));
+      reportData.append('probe_cf_ray', String(diagnostic.cfRay || ''));
+      reportData.append('probe_cf_cache_status', String(diagnostic.cfCacheStatus || ''));
+      reportData.append('probe_cf_mitigated', String(diagnostic.cfMitigated || ''));
+      reportData.append('probe_content_type', String(diagnostic.contentType || ''));
+      reportData.append('probe_cloudflare', diagnostic.cloudflare ? '1' : '0');
+
+      return window.fetch(endpoint, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        referrer: window.location.href,
+        referrerPolicy: 'same-origin',
+        body: reportData
+      }).then(function (response) {
+        return response.json().then(function (payload) {
+          if (!response.ok || !payload || !payload.success) {
+            throw new Error('Browser diagnostic reporting failed.');
+          }
+
+          return payload.data || {};
+        });
+      });
+    }
+
+    function sameOriginProbeUrl(url) {
+      var parsed;
+
+      if (!window.URL) {
+        return url;
+      }
+
+      parsed = new window.URL(url, window.location.href);
+      return window.location.origin + parsed.pathname + parsed.search;
+    }
+
+    function verifyProbe(probe) {
+      var probeUrl = sameOriginProbeUrl(String(probe.url || ''));
+      var expectedToken = String(probe.token || '');
+      var probeLabel = String(probe.label || '');
+
+      if (!probeUrl || !expectedToken) {
+        return Promise.reject(new Error(message(
+          'data-shieldx-hardening-preflight-error',
+          'SHIELD-X could not verify the selected .htaccess rules in this browser.'
+        )));
+      }
+
+      return window.fetch(probeUrl, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'follow',
+        referrer: window.location.href,
+        referrerPolicy: 'same-origin'
+      }).then(function (response) {
+        var server = response.headers.get('server') || '';
+        var cfRay = response.headers.get('cf-ray') || '';
+        var cfCacheStatus = response.headers.get('cf-cache-status') || '';
+        var cfMitigated = response.headers.get('cf-mitigated') || '';
+        var contentType = response.headers.get('content-type') || '';
+
+        return response.text().then(function (body) {
+          var lowerBody = body.toLowerCase();
+          var tokenMatched = body.indexOf(expectedToken) !== -1;
+          var expectedPhpBlock = probeLabel === 'data' && response.status === 403 && tokenMatched;
+          var cloudflareEdge = !!cfRay || server.toLowerCase().indexOf('cloudflare') !== -1;
+          var cloudflarePage = cfMitigated.toLowerCase() === 'challenge' || (
+            cloudflareEdge &&
+            (contentType === '' || contentType.toLowerCase().indexOf('text/html') !== -1) &&
+            (
+              lowerBody.indexOf('attention required! | cloudflare') !== -1 ||
+              lowerBody.indexOf('cloudflare ray id') !== -1 ||
+              lowerBody.indexOf('sorry, you have been blocked') !== -1 ||
+              lowerBody.indexOf('<title>just a moment...</title>') !== -1 ||
+              lowerBody.indexOf('/cdn-cgi/challenge-platform/') !== -1
+            )
+          );
+          var cloudflareFailure = cloudflarePage;
+
+          if ((response.ok && tokenMatched) || expectedPhpBlock) {
+            return;
+          }
+
+          var probeError = new Error(message(
+            cloudflareFailure
+              ? 'data-shieldx-hardening-preflight-cloudflare'
+              : 'data-shieldx-hardening-preflight-error',
+            'SHIELD-X could not verify the selected .htaccess rules in this browser.'
+          ));
+          probeError.shieldxProbeDiagnostic = {
+            label: probeLabel,
+            httpCode: response.status,
+            server: server,
+            cfRay: cfRay,
+            cfCacheStatus: cfCacheStatus,
+            cfMitigated: cfMitigated,
+            contentType: contentType,
+            cloudflare: cloudflareFailure
+          };
+          throw probeError;
+        });
+      }).catch(function (error) {
+        var networkError;
+
+        if (error && error.shieldxProbeDiagnostic) {
+          throw error;
+        }
+
+        networkError = new Error(error && error.message
+          ? error.message
+          : message(
+            'data-shieldx-hardening-preflight-error',
+            'SHIELD-X could not verify the selected .htaccess rules in this browser.'
+          ));
+        networkError.shieldxProbeDiagnostic = {
+          label: probeLabel,
+          httpCode: 0,
+          server: '',
+          cfRay: '',
+          cfCacheStatus: '',
+          cfMitigated: '',
+          contentType: '',
+          cloudflare: false
+        };
+        throw networkError;
+      });
+    }
+
+    // Resolves when every sandbox answered with its token. A blocked sandbox gets one retry.
+    // A rejected error has shieldxRecorded when the server saved the diagnostic.
+    function run(jobId, probes, onRetry) {
+      function report(error) {
+        return reportFailedJob(jobId, error && error.shieldxProbeDiagnostic).catch(function () {
+          cancelJob(jobId);
+          throw error;
+        });
+      }
+
+      function recorded(error) {
+        error.shieldxRecorded = true;
+        throw error;
+      }
+
+      return window.Promise.all(probes.map(verifyProbe)).catch(function (error) {
+        return report(error).then(function (result) {
+          if (!result || !result.retry_probe) {
+            return recorded(error);
+          }
+          onRetry();
+          return verifyProbe(result.retry_probe).catch(function (retryError) {
+            return report(retryError).then(function () {
+              return recorded(retryError);
+            });
+          });
+        });
+      });
+    }
+
+    return { run: run };
+  }
+
   function initHardeningBrowserPreflight(scope) {
     (scope || root).querySelectorAll('[data-shieldx-hardening-form]').forEach(function (form) {
       var endpoint;
       var nonce;
+      var probe = createHtaccessProbe(form);
       var status;
       var submitButton;
 
@@ -4245,75 +4510,6 @@
         nativeSubmit();
       }
 
-      function cancelJob(jobId) {
-        var cancelData;
-
-        if (!jobId || !window.fetch || !window.FormData) {
-          return;
-        }
-
-        cancelData = new window.FormData();
-        cancelData.append('action', 'shieldx_prepare_hardening_preflight');
-        cancelData.append('_ajax_nonce', nonce);
-        cancelData.append('cancel_job_id', jobId);
-        window.fetch(endpoint, {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          body: cancelData
-        }).catch(function () {});
-      }
-
-      function reportFailedJob(jobId, diagnostic) {
-        var reportData;
-
-        if (!jobId || !window.fetch || !window.FormData || !window.Promise) {
-          return window.Promise.reject(new Error('Browser diagnostic reporting is unavailable.'));
-        }
-
-        diagnostic = diagnostic || {};
-        reportData = new window.FormData();
-        reportData.append('action', 'shieldx_prepare_hardening_preflight');
-        reportData.append('_ajax_nonce', nonce);
-        reportData.append('report_job_id', jobId);
-        reportData.append('probe_label', String(diagnostic.label || ''));
-        reportData.append('probe_http_code', String(diagnostic.httpCode || 0));
-        reportData.append('probe_server', String(diagnostic.server || ''));
-        reportData.append('probe_cf_ray', String(diagnostic.cfRay || ''));
-        reportData.append('probe_cf_cache_status', String(diagnostic.cfCacheStatus || ''));
-        reportData.append('probe_cf_mitigated', String(diagnostic.cfMitigated || ''));
-        reportData.append('probe_content_type', String(diagnostic.contentType || ''));
-        reportData.append('probe_cloudflare', diagnostic.cloudflare ? '1' : '0');
-
-        return window.fetch(endpoint, {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          referrer: window.location.href,
-          referrerPolicy: 'same-origin',
-          body: reportData
-        }).then(function (response) {
-          return response.json().then(function (payload) {
-            if (!response.ok || !payload || !payload.success) {
-              throw new Error('Browser diagnostic reporting failed.');
-            }
-
-            return payload.data || {};
-          });
-        });
-      }
-
-      function sameOriginProbeUrl(url) {
-        var parsed;
-
-        if (!window.URL) {
-          return url;
-        }
-
-        parsed = new window.URL(url, window.location.href);
-        return window.location.origin + parsed.pathname + parsed.search;
-      }
-
       function reloadWithHardeningErrorNotice() {
         var nextUrl;
 
@@ -4325,99 +4521,6 @@
         nextUrl = new window.URL(window.location.href);
         nextUrl.searchParams.set('shieldx_hardening_error', '1');
         window.location.assign(nextUrl.toString());
-      }
-
-      function verifyProbe(probe) {
-        var probeUrl = sameOriginProbeUrl(String(probe.url || ''));
-        var expectedToken = String(probe.token || '');
-        var probeLabel = String(probe.label || '');
-
-        if (!probeUrl || !expectedToken) {
-          return Promise.reject(new Error(message(
-            'data-shieldx-hardening-preflight-error',
-            'SHIELD-X could not verify the selected .htaccess rules in this browser.'
-          )));
-        }
-
-        return window.fetch(probeUrl, {
-          method: 'GET',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          redirect: 'follow',
-          referrer: window.location.href,
-          referrerPolicy: 'same-origin'
-        }).then(function (response) {
-          var server = response.headers.get('server') || '';
-          var cfRay = response.headers.get('cf-ray') || '';
-          var cfCacheStatus = response.headers.get('cf-cache-status') || '';
-          var cfMitigated = response.headers.get('cf-mitigated') || '';
-          var contentType = response.headers.get('content-type') || '';
-
-          return response.text().then(function (body) {
-            var lowerBody = body.toLowerCase();
-            var tokenMatched = body.indexOf(expectedToken) !== -1;
-            var expectedPhpBlock = probeLabel === 'data' && response.status === 403 && tokenMatched;
-            var cloudflareEdge = !!cfRay || server.toLowerCase().indexOf('cloudflare') !== -1;
-            var cloudflarePage = cfMitigated.toLowerCase() === 'challenge' || (
-              cloudflareEdge &&
-              (contentType === '' || contentType.toLowerCase().indexOf('text/html') !== -1) &&
-              (
-                lowerBody.indexOf('attention required! | cloudflare') !== -1 ||
-                lowerBody.indexOf('cloudflare ray id') !== -1 ||
-                lowerBody.indexOf('sorry, you have been blocked') !== -1 ||
-                lowerBody.indexOf('<title>just a moment...</title>') !== -1 ||
-                lowerBody.indexOf('/cdn-cgi/challenge-platform/') !== -1
-              )
-            );
-            var cloudflareFailure = cloudflarePage;
-
-            if ((response.ok && tokenMatched) || expectedPhpBlock) {
-              return;
-            }
-
-            var probeError = new Error(message(
-              cloudflareFailure
-                ? 'data-shieldx-hardening-preflight-cloudflare'
-                : 'data-shieldx-hardening-preflight-error',
-              'SHIELD-X could not verify the selected .htaccess rules in this browser.'
-            ));
-            probeError.shieldxProbeDiagnostic = {
-              label: probeLabel,
-              httpCode: response.status,
-              server: server,
-              cfRay: cfRay,
-              cfCacheStatus: cfCacheStatus,
-              cfMitigated: cfMitigated,
-              contentType: contentType,
-              cloudflare: cloudflareFailure
-            };
-            throw probeError;
-          });
-        }).catch(function (error) {
-          var networkError;
-
-          if (error && error.shieldxProbeDiagnostic) {
-            throw error;
-          }
-
-          networkError = new Error(error && error.message
-            ? error.message
-            : message(
-              'data-shieldx-hardening-preflight-error',
-              'SHIELD-X could not verify the selected .htaccess rules in this browser.'
-            ));
-          networkError.shieldxProbeDiagnostic = {
-            label: probeLabel,
-            httpCode: 0,
-            server: '',
-            cfRay: '',
-            cfCacheStatus: '',
-            cfMitigated: '',
-            contentType: '',
-            cloudflare: false
-          };
-          throw networkError;
-        });
       }
 
       form.addEventListener('submit', function (event) {
@@ -4478,11 +4581,15 @@
             return null;
           }
 
-          setStatus(message(
-            'data-shieldx-hardening-preflight-working',
-            'Testing the selected .htaccess rules...'
-          ), false);
-          return Promise.all(probes.map(verifyProbe)).then(function () {
+          function showTesting() {
+            setStatus(message(
+              'data-shieldx-hardening-preflight-working',
+              'Testing the selected .htaccess rules...'
+            ), false);
+          }
+
+          showTesting();
+          return probe.run(preparedJobId, probes, showTesting).then(function () {
             submitPreparedJob(preparedJobId);
           });
         }).catch(function (error) {
@@ -4494,61 +4601,23 @@
             nativeSubmit();
             return;
           }
+          if (error && error.shieldxRecorded) {
+            reloadWithHardeningErrorNotice();
+            return;
+          }
 
-          reportFailedJob(preparedJobId, error && error.shieldxProbeDiagnostic)
-            .then(function (recorded) {
-              var retryProbe = recorded && recorded.retry_probe;
-
-              if (!retryProbe) {
-                reloadWithHardeningErrorNotice();
-                return null;
-              }
-
-              setStatus(message(
-                'data-shieldx-hardening-preflight-working',
-                'Testing the selected .htaccess rules...'
-              ), false);
-
-              return verifyProbe(retryProbe).then(function () {
-                submitPreparedJob(preparedJobId);
-              }).catch(function (retryError) {
-                return reportFailedJob(
-                  preparedJobId,
-                  retryError && retryError.shieldxProbeDiagnostic
-                ).then(function () {
-                  reloadWithHardeningErrorNotice();
-                }).catch(function () {
-                  cancelJob(preparedJobId);
-                  setStatus(
-                    retryError && retryError.message
-                      ? retryError.message
-                      : message(
-                        'data-shieldx-hardening-preflight-error',
-                        'SHIELD-X could not verify the selected .htaccess rules in this browser.'
-                      ),
-                    true
-                  );
-                  if (submitButton) {
-                    submitButton.disabled = false;
-                  }
-                });
-              });
-            })
-            .catch(function () {
-              cancelJob(preparedJobId);
-              setStatus(
-                error && error.message
-                  ? error.message
-                  : message(
-                    'data-shieldx-hardening-preflight-error',
-                    'SHIELD-X could not verify the selected .htaccess rules in this browser.'
-                  ),
-                true
-              );
-              if (submitButton) {
-                submitButton.disabled = false;
-              }
-            });
+          setStatus(
+            error && error.message
+              ? error.message
+              : message(
+                'data-shieldx-hardening-preflight-error',
+                'SHIELD-X could not verify the selected .htaccess rules in this browser.'
+              ),
+            true
+          );
+          if (submitButton) {
+            submitButton.disabled = false;
+          }
         });
       });
     });

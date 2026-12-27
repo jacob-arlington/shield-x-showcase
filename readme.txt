@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.8.3
+Stable tag: 2.8.4
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,14 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.8.4 =
+
+* New optional Hardening setting "Protect paths outside WordPress": the web server itself refuses hidden files, error logs, keys and leftover installers, and answers missing images and .well-known paths without starting WordPress. The setting is off until you turn it on. SHIELD-X puts the earlier rules back when an important address stops working.
+* The download folders of UpdraftPlus, All-in-One WP Migration and BackUpWordPress can be closed for visitors.
+* File scans on large sites need much less memory.
+* Google Drive uploads and scheduled scans share the time of one request, so servers with strict time limits stop them less often.
+* A Hardening restore can test the earlier rules in your browser when the server cannot reach its own website.
+
 = 2.8.3 =
 
 * Log rotation also removes old scan result folders that versions before 2.7.0 left behind. On sites with many scans this can free several gigabytes. Unfinished and recent scans are kept.
@@ -254,23 +262,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Fix full restores on MySQL 8, blocked picture uploads through the REST API, and emergency recovery without HTTPS.
 * Infected files hidden with "Ignore once" are reported again, and ignored vulnerabilities are no longer counted. The first scan after updating reads every file.
 
-= 2.7.16 =
-
-* Sites beside each other on one hosting account no longer share a Recovery folder. The second site moves to its own folder on the next admin page, and existing backups stay in place.
-* An action on one site can no longer change or remove the Recovery files of another site.
-* A full restore that brings back an older SHIELD-X version can still be finished or rolled back.
-* An unfinished restore of a deleted site, or of a site with its own backups, no longer stops the backup cleanup of another site.
-* Deleting SHIELD-X also removes the Recovery program files and secrets from a folder that only this site uses.
-* Fix an error when SHIELD-X changes the early firewall line and WordPress uses FTP without saved login details.
-
-= 2.7.15 =
-
-* Fix the refresh of the Recovery files after an update on sites that use system cron. It failed and tried again every hour.
-* The log now says when cron or WP-CLI runs as a different system user than the website, which Recovery refuses.
-* Scheduled tasks keep the HTTPS address of the full restore page and leave cache clearing after a restore to the website.
-* Fix early firewall alerts from scheduled tasks when a site only had no visitors for some hours.
-
 == Upgrade Notice ==
+
+= 2.8.4 =
+
+Less memory for file scans on large sites, and an optional protection for files outside WordPress.
 
 = 2.8.3 =
 

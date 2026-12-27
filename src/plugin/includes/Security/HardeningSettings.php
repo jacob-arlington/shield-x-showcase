@@ -71,6 +71,9 @@ final class HardeningSettings
             'sensitive_file_protection' => $this->sensitiveFileProtection(),
             'directory_browsing_protection' => $this->directoryBrowsingProtection(),
             'data_php_execution_protection' => $this->dataPhpExecutionProtection(),
+            'web_root_protection' => $this->webRootProtection(),
+            'well_known_paths' => $this->wellKnownPaths(),
+            'blocked_backup_folders' => implode(',', $this->blockedBackupFolders()),
             'admin_gate_enabled' => $this->adminGateEnabled(),
             'admin_gate_key' => $this->adminGateKey(),
             'admin_gate_strict_cookie' => $this->adminGateStrictCookie(),
@@ -230,6 +233,24 @@ final class HardeningSettings
         return $this->settings['data_php_execution_protection'];
     }
 
+    /** Server rules for missing paths, hidden files and leaked files outside WordPress. */
+    public function webRootProtection(): bool
+    {
+        return $this->settings['web_root_protection'];
+    }
+
+    /** Extra paths below /.well-known/ that stay with WordPress, one per line. */
+    public function wellKnownPaths(): string
+    {
+        return $this->settings['well_known_paths'];
+    }
+
+    /** @return array<int,string> */
+    public function blockedBackupFolders(): array
+    {
+        return $this->settings['blocked_backup_folders'] === '' ? [] : explode(',', $this->settings['blocked_backup_folders']);
+    }
+
     public function adminGateEnabled(): bool
     {
         return $this->settings['admin_gate_enabled'];
@@ -333,6 +354,9 @@ final class HardeningSettings
             'data_php_execution_protection' => array_key_exists('data_php_execution_protection', $settings)
                 ? self::toBool($settings['data_php_execution_protection'])
                 : false,
+            'web_root_protection' => self::toBool($settings['web_root_protection'] ?? false),
+            'well_known_paths' => WebRootRules::normalizePaths(self::toText($settings['well_known_paths'] ?? '')),
+            'blocked_backup_folders' => WebRootRules::normalizeBackupFolders(self::toText($settings['blocked_backup_folders'] ?? '')),
             // Keep the admin gate opt-in so fresh installs do not look broken
             // when someone opens the normal /wp-admin/ URL before setup.
             'admin_gate_enabled' => array_key_exists('admin_gate_enabled', $settings)
@@ -357,6 +381,14 @@ final class HardeningSettings
         }
 
         return in_array((string) $value, ['1', 'true', 'yes', 'on'], true);
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private static function toText($value): string
+    {
+        return is_scalar($value) ? (string) $value : '';
     }
 
     public static function isReservedAdminGateKey(string $key): bool
@@ -405,7 +437,7 @@ final class HardeningSettings
     }
 
     /**
-     * @return array<string,bool>
+     * @return array<string,bool|string>
      */
     private function advancedSettings(): array
     {
@@ -422,6 +454,9 @@ final class HardeningSettings
             'sensitive_file_protection' => $this->sensitiveFileProtection(),
             'directory_browsing_protection' => $this->directoryBrowsingProtection(),
             'data_php_execution_protection' => $this->dataPhpExecutionProtection(),
+            'web_root_protection' => $this->webRootProtection(),
+            'well_known_paths' => $this->wellKnownPaths(),
+            'blocked_backup_folders' => implode(',', $this->blockedBackupFolders()),
             'admin_gate_strict_cookie' => $this->adminGateStrictCookie(),
         ];
     }

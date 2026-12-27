@@ -2474,7 +2474,7 @@ final class LocalScannerTest extends TestCase
             file_put_contents($this->contentDir . '/plugins/example/b.php', '<?php echo 2;');
             $index = $this->rootDir . '/storage/shadow/index.json';
             $handle = fopen($index, 'c+b');
-            ftruncate($handle, 60 * 1048576);
+            ftruncate($handle, 200 * 1048576);
             fclose($handle);
             clearstatcache();
             $large = $scan();
@@ -2505,7 +2505,7 @@ final class LocalScannerTest extends TestCase
         ini_set('memory_limit', '384M');
         @mkdir(dirname($index), 0755, true);
         $handle = fopen($index, 'cb');
-        ftruncate($handle, 60 * 1048576);
+        ftruncate($handle, 200 * 1048576);
         fclose($handle);
         try {
             return $run();

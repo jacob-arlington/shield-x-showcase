@@ -641,6 +641,31 @@ namespace ShieldX\Tests {
             return [$result, HardeningSettings::fromWordPress()->all()];
         }
 
+        public function testImportThatTurnsOnWebRootProtectionKeepsTheAnsweredPaths(): void
+        {
+            $local = array_replace((new HardeningSettings())->all(), ['well_known_paths' => 'local.json']);
+            $file = array_replace($local, ['web_root_protection' => true, 'well_known_paths' => 'file.json']);
+            $method = new ReflectionMethod(SettingsPortability::class, 'prepareHardening');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $oldDb = $GLOBALS['wpdb'] ?? null;
+            $GLOBALS['wpdb'] = $this->optionDatabase();
+            set_transient('shieldx_well_known_detected', 'answered.json', 600);
+            try {
+                foreach ([[false, "answered.json\nfile.json\nlocal.json"], [true, "answered.json\nfile.json"]] as [$replace, $expected]) {
+                    update_option(HardeningSettings::OPTION_NAME, $local);
+                    \ShieldX\Core\RequestCache::clear();
+                    $settings = $method->invoke(null, $file, $replace, true)['settings'];
+                    self::assertTrue($settings->webRootProtection());
+                    self::assertSame($expected, $settings->wellKnownPaths());
+                }
+            } finally {
+                $GLOBALS['wpdb'] = $oldDb;
+                delete_transient('shieldx_well_known_detected');
+            }
+        }
+
         public function testIssue1318ImportKeepsTheLocalLoginGate(): void
         {
             $on = array_replace((new HardeningSettings())->all(), ['admin_gate_enabled' => true, 'admin_gate_key' => 'my-door']);
