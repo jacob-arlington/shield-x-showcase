@@ -5020,8 +5020,9 @@ final class MaintenanceTest extends TestCase
             $call($on, 'removePath', $points);
         }
         // Damaged copies never replace a good older point.
-        $day = static function (int $age): string {
-            return 'restore-' . gmdate('Ymd-His', time() - $age * 86400) . '-' . str_repeat((string) ($age % 10), 32);
+        $now = time();
+        $day = static function (int $age) use ($now): string {
+            return 'restore-' . gmdate('Ymd-His', $now - $age * 86400) . '-' . str_repeat((string) ($age % 10), 32);
         };
         [$sample, $manifest] = $samples['small'][0];
         foreach ([44, 43, 42] as $age) {

@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.8.2
+Stable tag: 2.8.3
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,12 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.8.3 =
+
+* Log rotation also removes old scan result folders that versions before 2.7.0 left behind. On sites with many scans this can free several gigabytes. Unfinished and recent scans are kept.
+* The Log Rotation page says when old scan folders were kept, and why.
+* A log rotation that meets another one still at work now says so, instead of reporting a database error.
+
 = 2.8.2 =
 
 * The Google Drive copy of an update backup finishes much sooner on sites where a server job runs the scheduled tasks every few minutes. An interrupted copy still continues where it stopped.
@@ -265,6 +271,10 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Fix early firewall alerts from scheduled tasks when a site only had no visitors for some hours.
 
 == Upgrade Notice ==
+
+= 2.8.3 =
+
+Log rotation also removes old scan result folders that versions before 2.7.0 left behind.
 
 = 2.8.2 =
 
