@@ -190,12 +190,16 @@ final class Uninstaller
     /** @var array<string,bool> Folders already reported as kept. */
     private static $reported = [];
 
+    /** @var bool The Recovery add-on is damaged and the code that removes its layers was refused. */
+    private static $recoveryCleanupRefused = false;
+
     public static function uninstall(): void
     {
         self::refuseDuringTargetedRecovery();
         try {
             self::uninstallSites();
         } finally {
+            self::reportDamagedAddons();
             AddonRegistry::detachAddonCallbacks();
         }
     }
@@ -224,6 +228,7 @@ final class Uninstaller
             // Core and its data stay, so snapshots stay too. Deleting Core removes them when the owner chose to delete all data.
             self::teardownRecoveryLayers();
         } finally {
+            self::reportDamagedAddons();
             AddonRegistry::detachAddonCallbacks();
         }
     }
@@ -260,6 +265,9 @@ final class Uninstaller
             self::forEachNetworkSite(static function (): void {
                 if (self::siteHasData()) {
                     self::uninstallCurrentSite();
+                } else {
+                    // Activation gives every site this capability, also a site without any data to keep.
+                    self::removeAdministratorCapability();
                 }
             });
             return;
@@ -478,13 +486,72 @@ final class Uninstaller
         self::reportKept($vault, 'the Recovery folder %s completely, because it is not proven that only this site uses it. It can hold an active early firewall file, a secret key and snapshots. Delete it yourself only when no other site uses it and no PHP setting loads its early-waf.php.');
     }
 
+    /**
+     * A damaged add-on runs its cleanup with every file that still matches the signature. Where a file that the
+     * cleanup needs was refused, the deletion still finishes. Say in one line each what stays on the site.
+     */
+    private static function reportDamagedAddons(): void
+    {
+        $reason = static function (string $id): string {
+            $problem = AddonRegistry::packageProblem($id);
+            $file = (string) ($problem['file'] ?? '');
+
+            return str_replace('%', '%%', ($file !== '' ? 'its file ' . $file : 'the extension') . ' did not pass the signature check (' . (string) ($problem['error'] ?? '') . ')');
+        };
+        $notStarted = AddonRegistry::notStartedForDeletion();
+        if (self::$recoveryCleanupRefused) {
+            $content = rtrim(str_replace('\\', '/', defined('WP_CONTENT_DIR') ? (string) WP_CONTENT_DIR : ABSPATH . 'wp-content'), '/');
+            $left = array_filter([$content . '/mu-plugins/shieldx-recovery-boot.php', $content . '/shieldx-recovery-gateway.php', $content . '/shieldx-recovery-gateway-own.php'], 'is_file');
+            foreach (array_keys(self::$recoveryVaults) as $vault) {
+                if (is_file($vault . '/secret.key') || is_dir($vault . '/bin')) {
+                    $left[] = $vault;
+                }
+            }
+            if ($left !== []) {
+                self::reportKept(implode(', ', $left), 'the Recovery bridge, web gateway, secret key and command files, because ' . $reason('shieldx-recovery') . ' and the code that removes them could not be loaded: %s. They stay usable. Install the Recovery extension again and delete it once more, or delete them yourself.');
+            }
+        }
+        // For Recovery the lines above and teardownRecoveryLayers() already say what stays.
+        unset($notStarted['shieldx-recovery']);
+        foreach (array_keys($notStarted) as $id) {
+            $text = 'The extension ' . $id . ' could not be started for its own cleanup, because ' . str_replace('%%', '%', $reason((string) $id)) . '.';
+            if ($id === 'shieldx-scheduler') {
+                $text .= self::schedulerCronBlockLeft();
+            }
+            self::reportDeletion($text);
+        }
+    }
+
     private static function reportKept(string $path, string $text): void
     {
         if (isset(self::$reported[$path])) {
             return;
         }
         self::$reported[$path] = true;
-        $message = '[SHIELD-X] Deletion kept ' . sprintf($text, $path);
+        self::reportDeletion('Deletion kept ' . sprintf($text, $path));
+    }
+
+    /** What the Scheduler wrote outside the plugin folders and could not take back. */
+    private static function schedulerCronBlockLeft(): string
+    {
+        $root = rtrim(str_replace('\\', '/', (string) ABSPATH), '/');
+        $left = '';
+        foreach ([$root . '/wp-config.php', dirname($root) . '/wp-config.php'] as $config) {
+            if (!is_file($config)) {
+                continue;
+            }
+            if (is_readable($config) && strpos((string) file_get_contents($config), '/* BEGIN SHIELD-X DISABLE_WP_CRON */') !== false) {
+                $left = ' Its DISABLE_WP_CRON block is still in ' . $config . ', so visitors do not start scheduled tasks. Remove that block yourself.';
+            }
+            break;
+        }
+
+        return $left . ' If you set up its server cron, also remove the lines between "# BEGIN SHIELD-X Scheduler" and "# END SHIELD-X Scheduler" from the crontab.';
+    }
+
+    private static function reportDeletion(string $text): void
+    {
+        $message = '[SHIELD-X] ' . $text;
         \ShieldX\Support\ErrorLog::write($message);
         if (defined('WP_CLI') && constant('WP_CLI') && is_callable(['WP_CLI', 'warning'])) {
             \call_user_func(['WP_CLI', 'warning'], $message);
@@ -616,8 +683,6 @@ final class Uninstaller
             wp_clear_scheduled_hook(\ShieldX\Maintenance\DriveFileCleanup::HOOK);
         }
 
-        self::removeAdministratorCapability();
-
         $storage = FileStorage::fromWordPress();
         self::removeAiGatewayData($storage);
         Lockdown::fromWordPress()->revert(false, 'uninstall');
@@ -658,6 +723,8 @@ final class Uninstaller
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- This is a non-sensitive, last-resort diagnostic for a failed purge.
                 \ShieldX\Support\ErrorLog::write('[SHIELD-X] Schema cleanup failed during uninstall; continuing with remaining cleanup.');
             }
+            // Kept data also keeps the permission to use it.
+            self::removeAdministratorCapability();
             self::deleteKnownOptions();
             self::deleteKnownOptionPrefixes([
                 'shieldx_db_signal_',
@@ -808,6 +875,10 @@ final class Uninstaller
         // must not leave its MU bridge or auto_prepend_file configuration live.
         // An older add-on has no uninstallForDeletion(). It would delete the early firewall file that PHP may still load.
         if (!class_exists('\\ShieldXRecovery\\RecoveryInstaller') || !method_exists('\\ShieldXRecovery\\RecoveryInstaller', 'uninstallForDeletion')) {
+            // A refused file of a damaged add-on, not a site without Recovery: reportDamagedAddons() names what stays.
+            self::$recoveryCleanupRefused = self::$recoveryCleanupRefused
+                || (!class_exists('\\ShieldXRecovery\\RecoveryInstaller', false) && AddonRegistry::packageProblem('shieldx-recovery') !== []);
+
             return;
         }
 
@@ -818,6 +889,7 @@ final class Uninstaller
             // uninstall cleanup rather than turning one Recovery filesystem
             // failure into an incomplete WordPress uninstall.
             \ShieldX\Support\ErrorLog::write('[SHIELD-X] Recovery layers could not be removed during uninstall: ' . $error->getMessage());
+            self::$recoveryCleanupRefused = self::$recoveryCleanupRefused || ($error instanceof \Error && AddonRegistry::packageProblem('shieldx-recovery') !== []);
             $result = [];
         }
         foreach ((array) ($result['kept'] ?? []) as $vault) {

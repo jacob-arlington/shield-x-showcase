@@ -1338,7 +1338,7 @@ final class Hardening
                 $capability = defined('SHIELDX_MANAGE_CAPABILITY') ? (string) SHIELDX_MANAGE_CAPABILITY : 'manage_options';
 
                 return current_user_can($capability)
-                    ? ''
+                    ? \ShieldX\Maintenance\BackupScope::sharedFilesError()
                     : 'WP-CLI hardening file changes require an administrator context. Re-run with --user=<admin>.';
             }
 
@@ -1352,6 +1352,10 @@ final class Hardening
         $capability = defined('SHIELDX_MANAGE_CAPABILITY') ? (string) SHIELDX_MANAGE_CAPABILITY : 'manage_options';
         if (!current_user_can($capability)) {
             return 'Administrator permission is required to change hardening files.';
+        }
+        $sharedError = \ShieldX\Maintenance\BackupScope::sharedFilesError();
+        if ($sharedError !== '') {
+            return $sharedError;
         }
 
         if ($nonceAction === '') {
@@ -3141,9 +3145,26 @@ HTACCESS;
         }
 
         $relativeProbePath = ltrim($relativeProbePath, '/');
-        $home = (string) home_url('/');
 
-        return [rtrim($home, '/') . '/' . $relativeProbePath];
+        return [rtrim(self::sandboxBaseUrl(), '/') . '/' . $relativeProbePath];
+    }
+
+    /**
+     * The address that serves the WordPress folder. A site such as /two of a network has no folder of its own on the
+     * disk, so its files are reached at the address of the main site. A site with its own domain uses that domain.
+     */
+    private static function sandboxBaseUrl(): string
+    {
+        $home = (string) home_url('/');
+        if (!function_exists('is_multisite') || !is_multisite() || !function_exists('get_main_site_id') || !function_exists('get_home_url')) {
+            return $home;
+        }
+        $main = (string) get_home_url((int) get_main_site_id(), '/');
+        $path = static function (string $url): string {
+            return trim((string) wp_parse_url($url, PHP_URL_PATH), '/');
+        };
+
+        return $path($home) === $path($main) ? $home : $main;
     }
 
     /**
@@ -3175,7 +3196,7 @@ HTACCESS;
             ],
         ];
         if (function_exists('home_url') && function_exists('wp_parse_url')) {
-            $parts = wp_parse_url((string) home_url('/'));
+            $parts = wp_parse_url($url);
             $host = is_array($parts) && isset($parts['host']) && is_string($parts['host']) ? $parts['host'] : '';
             $port = is_array($parts) && isset($parts['port']) && is_int($parts['port']) ? $parts['port'] : null;
             if (is_string($host) && $host !== '') {
@@ -3217,7 +3238,7 @@ HTACCESS;
         }
 
         if ($homeUrl === '' && function_exists('home_url')) {
-            $homeUrl = (string) home_url('/');
+            $homeUrl = self::sandboxBaseUrl();
         }
 
         $parts = wp_parse_url($url);

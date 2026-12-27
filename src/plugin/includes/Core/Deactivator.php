@@ -32,17 +32,21 @@ final class Deactivator
         } catch (\Throwable $error) {
             wp_die(esc_html__('SHIELD-X could not safely stop an active setup backup. Wait for the current operation to finish or review its progress, then try deactivating again.', 'xerotact-shield-x-security'));
         }
+        // A site administrator must not remove protection that the other sites of the network use.
+        $sharedFiles = \ShieldX\Maintenance\BackupScope::sharedFilesError() === '';
         // Deactivation must leave the host writable and remove only the
         // reversible Lockdown changes recorded in its signed manifest.
         try {
-            Lockdown::fromWordPress()->revert(true, 'deactivated');
+            if ($sharedFiles) {
+                Lockdown::fromWordPress()->revert(true, 'deactivated');
+            }
         } catch (\Throwable $error) {
             // A deactivation request must still complete if the host cannot
             // currently read the rollback manifest. Lockdown retains its own
             // diagnostic state for a later manual recovery attempt.
         }
 
-        if (!defined('SHIELDX_KEEP_HARDENING_ON_DEACTIVATE') || SHIELDX_KEEP_HARDENING_ON_DEACTIVATE !== true) {
+        if ($sharedFiles && (!defined('SHIELDX_KEEP_HARDENING_ON_DEACTIVATE') || SHIELDX_KEEP_HARDENING_ON_DEACTIVATE !== true)) {
             try {
                 if (!function_exists('is_multisite') || !is_multisite() || is_network_admin()) {
                     PluginUpdateProtection::remove();

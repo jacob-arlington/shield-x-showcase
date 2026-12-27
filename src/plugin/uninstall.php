@@ -32,6 +32,11 @@ if (!defined('SHIELDX_VERSION')) {
     define('SHIELDX_VERSION', (string) get_file_data(__DIR__ . '/shield-x.php', ['Version' => 'Version'])['Version']);
 }
 
+// Activation gave this capability to the administrators. Deleting all data takes it back.
+if (!defined('SHIELDX_MANAGE_CAPABILITY')) {
+    define('SHIELDX_MANAGE_CAPABILITY', 'manage_shieldx');
+}
+
 // The same is true for the extensions plugin, which holds the code that removes the Recovery layers.
 if (!defined('SHIELDX_EXTENSIONS_DIR') && is_dir(SHIELDX_PLUGINS_DIR . 'xerotact-shield-x-extensions/addons')) {
     define('SHIELDX_EXTENSIONS_DIR', SHIELDX_PLUGINS_DIR . 'xerotact-shield-x-extensions/');

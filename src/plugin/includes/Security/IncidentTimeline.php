@@ -56,7 +56,7 @@ final class IncidentTimeline
         return $this->eventSummary($limit);
     }
 
-    private function eventSummary(int $limit, int $since = 0, int $until = 0): array
+    private function eventSummary(int $limit, int $since = 0, int $until = 0, bool $withFollowups = true): array
     {
         $limit = max(5, min(500, $limit));
         $cacheKey = $since ? '' : $this->summaryCacheKey($limit);
@@ -72,6 +72,11 @@ final class IncidentTimeline
         $events = array_merge($this->auditEvents($limit * 4, $since, $until), $scanner ?? []);
 
         usort($events, [self::class, 'newestFirst']);
+        if (!$withFollowups) {
+            $events = array_values(array_filter($events, static function (array $event): bool {
+                return empty($event['followup']);
+            }));
+        }
 
         $totalAvailable = count($events);
         // A request that a firewall rule blocked has two events. Count it once.
@@ -233,6 +238,10 @@ final class IncidentTimeline
             return [];
         }
         $summaries = [];
+        $repeated = [];
+        foreach (self::wafRequestCounts($rows) as $date => $counts) {
+            $repeated[$date] = max(0, $counts['match'] + $counts['block'] - $counts['requests']);
+        }
 
         foreach ($rows as $row) {
             $date = (string) ($row['summary_date'] ?? '');
@@ -243,6 +252,12 @@ final class IncidentTimeline
             $eventType = (string) ($row['event_type'] ?? '');
             $category = $this->auditEventTypeCategory($eventType);
             $count = max(0, (int) ($row['count'] ?? 0));
+            if ($eventType === 'waf.block') {
+                // Leave out the blocks that belong to a rule match of the same request.
+                $followups = min($count, $repeated[$date] ?? 0);
+                $repeated[$date] = ($repeated[$date] ?? 0) - $followups;
+                $count -= $followups;
+            }
             if ($category === null || $count <= 0) {
                 continue;
             }
@@ -265,6 +280,32 @@ final class IncidentTimeline
         }
 
         return $summaries;
+    }
+
+    /**
+     * The firewall requests of each day. A request that a rule blocked has a waf.match and a waf.block counter. The waf.hit
+     * counter has it once. Days saved before that counter existed only have the first two: the higher one counts no
+     * request twice.
+     *
+     * @param array<int,array<string,mixed>> $rows
+     * @return array<string,array{hit:int,match:int,block:int,requests:int}>
+     */
+    private static function wafRequestCounts(array $rows): array
+    {
+        $days = [];
+        foreach ($rows as $row) {
+            $date = (string) ($row['summary_date'] ?? '');
+            $type = (string) ($row['event_type'] ?? '');
+            if ($date === '' || !in_array($type, ['waf.hit', 'waf.match', 'waf.block'], true)) {
+                continue;
+            }
+
+            $days[$date] = $days[$date] ?? ['hit' => 0, 'match' => 0, 'block' => 0, 'requests' => 0];
+            $days[$date][substr($type, 4)] += max(0, (int) ($row['count'] ?? 0));
+            $days[$date]['requests'] = max($days[$date]['hit'], $days[$date]['match'], $days[$date]['block']);
+        }
+
+        return $days;
     }
 
     /**
@@ -303,8 +344,6 @@ final class IncidentTimeline
             return [];
         }
         $summaries = [];
-        $dedicatedTotals = [];
-        $legacyTotals = [];
 
         foreach ($rows as $row) {
             $date = (string) ($row['summary_date'] ?? '');
@@ -314,15 +353,6 @@ final class IncidentTimeline
                 continue;
             }
 
-            if ($eventType === 'waf.hit') {
-                $dedicatedTotals[$date] = (int) ($dedicatedTotals[$date] ?? 0) + $count;
-                continue;
-            }
-
-            if (in_array($eventType, ['waf.match', 'waf.block'], true)) {
-                $legacyTotals[$date] = (int) ($legacyTotals[$date] ?? 0) + $count;
-                continue;
-            }
 
             $dimension = self::wafTrendDimension($eventType);
             if ($dimension === []) {
@@ -339,16 +369,10 @@ final class IncidentTimeline
             ];
         }
 
-        foreach ($dedicatedTotals as $date => $count) {
-            $summaries[] = self::wafTrendTotalSummary($date, $count, 'waf.hit');
-        }
-
-        foreach ($legacyTotals as $date => $count) {
-            if (isset($dedicatedTotals[$date])) {
-                continue;
+        foreach (self::wafRequestCounts($rows) as $date => $counts) {
+            if ($counts['requests'] > 0 && $date >= $startDate && $date <= $endDate) {
+                $summaries[] = self::wafTrendTotalSummary($date, $counts['requests'], $counts['hit'] > 0 ? 'waf.hit' : 'waf.legacy_total');
             }
-
-            $summaries[] = self::wafTrendTotalSummary($date, $count, 'waf.legacy_total');
         }
 
         usort($summaries, static function (array $left, array $right): int {
@@ -379,7 +403,7 @@ final class IncidentTimeline
     {
         $now = time();
         $since = (int) strtotime(gmdate('Y-m-d', $now) . ' 00:00:00 UTC') - ($days - 1) * 86400;
-        $summary = $this->eventSummary(40, $since, $now);
+        $summary = $this->eventSummary(40, $since, $now, false);
         $summary['daily_summaries'] = [];
 
         return $summary;
@@ -420,7 +444,7 @@ final class IncidentTimeline
     private static function dashboardActivityCacheKey(int $days, string $table): string
     {
         $fingerprint = wp_json_encode([
-            'format' => 3,
+            'format' => 4,
             'days' => $days,
             'table' => $table,
         ]);

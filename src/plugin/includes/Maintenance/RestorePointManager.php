@@ -48,6 +48,15 @@ final class RestorePointManager
     private const PREVIEW_MAX_BYTES = 262144;
     private const ROOT_CHANGED_ERROR = 'The WordPress folder changed while the restore point was being created. Start a new restore point.';
     private const SKIPPED_LINKS_LISTED = 50;
+    /** File names listed for each note. The count is always complete. */
+    private const FILE_NOTES_LISTED = 20;
+    /** More files that cannot be copied mean a problem with the storage, not with a file. */
+    private const COPY_FAILURES_MAX = 20;
+    /** A file that keeps changing is copied again a few times, but not for long. */
+    private const CHANGED_FILE_TRIES = 3;
+    private const CHANGED_FILE_SECONDS = 10;
+    /** Room for the prefix that private files get in some storage folders. File systems allow 255 bytes. */
+    private const SNAPSHOT_NAME_BYTES = 222;
     /** Exception codes. The message names the file and is shown to the administrator. */
     private const CAPTURE_FAILED = 134501;
     private const CAPTURE_PAUSED = 134502;
@@ -560,18 +569,6 @@ final class RestorePointManager
         return $manifest;
     }
 
-    /** Stage the two authenticated files for conditional undo from Drive. */
-    public function stageUpdateRemoteCopy(string $id, string $mode, string $component): array
-    {
-        $manifest = $this->preparedSetupRestorePoint($id, $mode);
-        if (!in_array($mode, [self::PACKAGE_UPDATE, self::TRANSLATION_UPDATE], true)
-            || ($manifest['scope_status'] ?? '') !== 'prepared' || !empty($manifest['include_database'])
-            || ($manifest['scope_file_targets'] ?? []) !== [$component]) {
-            throw new \RuntimeException('The update backup is not ready for remote storage.');
-        }
-        return $this->stageRemoteCopy($id, $manifest, [$component]);
-    }
-
     public function stageChangeRemoteCopy(string $id, string $mode): array
     {
         $manifest = $this->preparedSetupRestorePoint($id, $mode);
@@ -646,19 +643,10 @@ final class RestorePointManager
     {
         $copy = $this->nativeUpdateRemoteManifest($id, $mode);
         $pointPath = $this->restoreDirectory() . '/' . $id;
-        if (self::isStagedChangeMode($mode)) {
-            SetupScopeJournal::fromWordPress()->publishPreparedProjection($id, $copy['scope_receipt']);
-            if (!@rename($pointPath . '/.pre-write-remote/manifest.json', $this->storage->restoreManifest($pointPath, true))) {
-                throw new \RuntimeException('The verified targeted backup could not be made available locally.');
-            }
-            return;
+        SetupScopeJournal::fromWordPress()->publishPreparedProjection($id, $copy['scope_receipt']);
+        if (!@rename($pointPath . '/.pre-write-remote/manifest.json', $this->storage->restoreManifest($pointPath, true))) {
+            throw new \RuntimeException('The verified targeted backup could not be made available locally.');
         }
-        $receipt = $pointPath . '/.pre-write-remote/setup-scope.receipt';
-        if (($copy['scope_receipt']['sha256'] ?? null) !== hash_file('sha256', $receipt)
-            || !@rename($receipt, $pointPath . '/setup-scope.receipt')) {
-            throw new \RuntimeException('The verified remote update receipt could not be finalized locally.');
-        }
-        $this->finalizeSetupRestorePoint($id);
     }
 
     /** Authenticate the staged manifest without rereading the large receipt on every upload step. */
@@ -675,9 +663,10 @@ final class RestorePointManager
         if (!in_array($mode, [self::PACKAGE_UPDATE, self::TRANSLATION_UPDATE], true) && !self::isStagedChangeMode($mode)) {
             throw new \InvalidArgumentException('The native update backup mode is invalid.');
         }
-        if ($mode === self::PACKAGE_UPDATE) {
+        if (in_array($mode, [self::PACKAGE_UPDATE, self::TRANSLATION_UPDATE], true)) {
             $sealed = $this->completedSetupManifest($id);
-            if (isset($sealed['scope_package_update']['archive'])) {
+            if (($sealed['setup_mode'] ?? '') === $mode && isset($sealed['scope_receipt'])
+                && (isset($sealed['scope_package_update']['archive']) || !isset($sealed['scope_package_update']['stream']))) {
                 return $sealed;
             }
         }
@@ -1400,6 +1389,17 @@ final class RestorePointManager
                 if ($updateFileScope && (!$this->pathHasNoSymlinks($path) || $this->isInsideStorage($path))) {
                     throw new \RuntimeException('An installed update path is unsafe to back up.');
                 }
+                if (DIRECTORY_SEPARATOR === '/' && strpos($path, '\\') !== false && file_exists($path)) {
+                    // Backups use this character between folders, so the name could be taken for another path.
+                    if ($updateFileScope) {
+                        throw new \RuntimeException('An installed update path has an unsupported name.');
+                    }
+                    $processedEntries++;
+                    if (is_dir($path) || $this->fileTypes->backsUp($path)) {
+                        self::noteFile($manifest, 'name', substr($path, strlen($this->rootPath()) + 1));
+                    }
+                    continue;
+                }
                 $absolute = $this->normalizePath($path);
                 $processedEntries++;
                 if ($updateFileScope && $absolute !== str_replace('\\', '/', $path)) {
@@ -1613,14 +1613,16 @@ final class RestorePointManager
      * Search retained backups without re-listing the directory on every page.
      * Skip large partial snapshots when their headers already identify the scope.
      *
+     * @param bool $partial Also return points of the site without all its files.
      * @return \Generator<int,array<int,array<string,mixed>>>
      */
-    public function fullSiteHistoryBatches(): \Generator
+    public function fullSiteHistoryBatches(bool $partial = false): \Generator
     {
         $files = [];
         foreach (FileStorage::restoreManifests($this->restoreDirectory()) as $path) {
             $header = file_get_contents($path, false, null, 0, 1024);
-            if (is_string($header) && preg_match('/^    "snapshot_scope": "([a-z0-9_]+)",$/m', $header, $match) && $match[1] !== 'full_site') {
+            if (is_string($header) && preg_match('/^    "snapshot_scope": "([a-z0-9_]+)",$/m', $header, $match) && $match[1] !== 'full_site'
+                && (!$partial || $match[1] !== self::IMPORTANT_FILES)) {
                 continue;
             }
             $files[basename(dirname($path))] = $path;
@@ -1729,6 +1731,7 @@ final class RestorePointManager
                 'space_limited' => !empty($manifest['space_limited']),
                 'folders_outside' => self::outsideFolders($manifest),
                 'file_types' => self::savedFileTypes($manifest),
+                'file_notes' => self::fileNotes($manifest),
                 'scope_status' => (string) ($manifest['scope_status'] ?? ''),
                 'manual_drive_destination' => (string) ($manifest['manual_drive_destination'] ?? ''),
                 'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
@@ -2579,6 +2582,7 @@ final class RestorePointManager
             'space_limited' => !empty($manifest['space_limited']),
             'folders_outside' => self::outsideFolders($manifest),
             'file_types' => self::savedFileTypes($manifest),
+            'file_notes' => self::fileNotes($manifest),
             'file_export_mode' => (string) ($manifest['file_export_mode'] ?? 'policy'),
             'scope_status' => (string) ($manifest['scope_status'] ?? ''),
             'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
@@ -3153,7 +3157,8 @@ final class RestorePointManager
             'reason' => (string) ($manifest['reason'] ?? ''),
             'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
             'not_included' => self::coverageNotice(['snapshot_scope' => self::effectiveScope($manifest), 'space_limited' => !empty($manifest['space_limited']),
-                'folders_outside' => self::outsideFolders($manifest), 'file_types' => self::savedFileTypes($manifest)]),
+                'folders_outside' => self::outsideFolders($manifest), 'file_types' => self::savedFileTypes($manifest),
+                'file_notes' => self::fileNotes($manifest)]),
             'files_total' => $filesTotal,
             'protected_files' => $protectedFiles,
             'database' => $database,
@@ -3582,17 +3587,26 @@ final class RestorePointManager
         foreach ($this->manifestCollectionEntries($manifest, 'file_index') as $key => $file) {
             $relative = (string) ($file['relative_path'] ?? $key);
             if (!empty($file['existed']) && $relative !== '' && !$this->isProtectedRecoveryRuntimePath($relative)
-                && isset($types[FileTypeSettings::tokenForPath($relative)])) {
+                && self::typeSelected($types, $relative)) {
                 return true;
             }
         }
         return false;
     }
 
+    /** Up to 2.8.0 a point saved archives and media without their own checkbox as "other". @param array<string,bool> $types */
+    private static function typeSelected(array $types, string $relative): bool
+    {
+        return isset($types[FileTypeSettings::tokenForPath($relative)]) || isset($types[FileTypeSettings::backupTokenForPath($relative)]);
+    }
+
     public function recoveryReady(string $restoreId): bool
     {
         $state = $this->recoveryState($restoreId);
-        $ready = $this->supportsScopedRecovery() && $this->verifiedRecoverySnapshot($restoreId);
+        if (!$this->supportsScopedRecovery()) {
+            return false;
+        }
+        $ready = $this->verifiedRecoverySnapshot($restoreId);
         RecoveryStatusMemory::store('local|' . $restoreId, $state, $ready);
 
         return $ready;
@@ -3606,9 +3620,17 @@ final class RestorePointManager
     {
         $state = $this->recoveryState($restoreId);
 
-        return $state !== '' && RecoveryStatusMemory::remember('local|' . $restoreId, $state, function () use ($restoreId): bool {
-            return $this->supportsScopedRecovery() && $this->verifiedRecoverySnapshot($restoreId);
+        return $state !== '' && $this->supportsScopedRecovery() && RecoveryStatusMemory::remember('local|' . $restoreId, $state, function () use ($restoreId): bool {
+            return $this->verifiedRecoverySnapshot($restoreId);
         });
+    }
+
+    /** Like recoveryStatus(), but the page does not wait for the complete check. Null means that the result is not known yet. */
+    public function recoveryPageStatus(string $restoreId): ?bool
+    {
+        return $this->supportsScopedRecovery() ? RecoveryStatusMemory::status('local|' . $restoreId, $this->recoveryState($restoreId), function () use ($restoreId): bool {
+            return $this->verifiedRecoverySnapshot($restoreId);
+        }) : false;
     }
 
     /** What a quick look can tell about a local point and the points that it needs. Empty when a part is missing. */
@@ -3621,7 +3643,7 @@ final class RestorePointManager
             if ($database === '' || !is_file($database)) {
                 return '';
             }
-            $state = [defined('SHIELDX_RECOVERY_VERSION') ? (string) SHIELDX_RECOVERY_VERSION : '', (string) filesize($database), (string) filemtime($database)];
+            $state = [(string) filesize($database), (string) filemtime($database)];
             foreach ($chain as $point) {
                 $state[] = (string) ($point['restore_id'] ?? '') . '|' . (string) ($point['manifest_hmac'] ?? '');
                 foreach (array_merge((array) ($point['files_parts'] ?? []), (array) ($point['file_index_parts'] ?? [])) as $part) {
@@ -3773,7 +3795,7 @@ final class RestorePointManager
                 || empty($file['existed'])
                 || $this->isProtectedRecoveryRuntimePath($relative)
                 || $this->isRuntimeLogPath($relative)
-                || !isset($allowedFileTypes[FileTypeSettings::tokenForPath($relative)])
+                || !self::typeSelected($allowedFileTypes, $relative)
             ) {
                 continue;
             }
@@ -4039,6 +4061,7 @@ final class RestorePointManager
             'space_limited' => !empty($manifest['space_limited']),
             'folders_outside' => self::outsideFolders($manifest),
             'file_types' => self::savedFileTypes($manifest),
+            'file_notes' => self::fileNotes($manifest),
             'percent' => 100,
             'files_processed' => $metadataSkipped + $hashChecks,
             'files_total' => max(1, $metadataSkipped + $hashChecks),
@@ -4675,6 +4698,7 @@ final class RestorePointManager
             'space_limited' => !empty($manifest['space_limited']),
             'folders_outside' => self::outsideFolders($manifest),
             'file_types' => self::savedFileTypes($manifest),
+            'file_notes' => self::fileNotes($manifest),
             'percent' => max(0, min(100, $percent)),
             // The first database request only selects tables. Once an export
             // page is checkpointed, its table/throughput metrics are real and
@@ -5015,6 +5039,12 @@ final class RestorePointManager
      */
     public static function coverageNotice(array $point): string
     {
+        return trim(self::scopeNotice($point) . ' ' . self::fileNotice($point));
+    }
+
+    /** @param array<string,mixed> $point */
+    private static function scopeNotice(array $point): string
+    {
         $scope = $point['snapshot_scope'] ?? '';
         $outside = array_filter((array) ($point['folders_outside'] ?? []), 'is_string');
         if ($scope === self::IMPORTANT_FILES && $outside === []) {
@@ -5025,6 +5055,62 @@ final class RestorePointManager
         }
 
         return trim(self::outsideNotice($outside) . ' ' . FileTypeSettings::leftOutNotice($point['file_types'] ?? []));
+    }
+
+    /**
+     * Name the files that are not in a backup as they are on the site. Empty when there are none.
+     *
+     * @param array<string,mixed> $point
+     */
+    public static function fileNotice(array $point): string
+    {
+        $notices = [];
+        foreach (self::fileNotes($point) as $kind => $note) {
+            $names = implode(', ', array_slice($note['paths'], 0, 3)) . ($note['count'] > 3 ? ', ...' : '');
+            if ($kind === 'changed') {
+                /* translators: 1: number of files, 2: file paths. */
+                $text = _n('%1$d file changed while it was copied, so its copy may be incomplete: %2$s.', '%1$d files changed while they were copied, so their copies may be incomplete: %2$s.', $note['count'], 'xerotact-shield-x-security');
+            } elseif ($kind === 'name') {
+                /* translators: 1: number of files and folders, 2: file paths. */
+                $text = _n('%1$d file or folder with a backslash in its name is not in this backup: %2$s. Rename it, then create a new backup.', '%1$d files or folders with a backslash in their names are not in this backup: %2$s. Rename them, then create a new backup.', $note['count'], 'xerotact-shield-x-security');
+            } else {
+                /* translators: 1: number of files, 2: file paths. */
+                $text = _n('%1$d file could not be copied and is not in this backup: %2$s. Check this file, then create a new backup.', '%1$d files could not be copied and are not in this backup: %2$s. Check these files, then create a new backup.', $note['count'], 'xerotact-shield-x-security');
+            }
+            $notices[] = sprintf($text, $note['count'], $names);
+        }
+
+        return implode(' ', $notices);
+    }
+
+    /**
+     * Files with a note: 'changed' during the copy, with a 'name' that cannot be saved, or whose 'copy' failed.
+     *
+     * @param array<string,mixed> $point
+     * @return array<string,array{count:int,paths:array<int,string>}>
+     */
+    public static function fileNotes(array $point): array
+    {
+        $notes = [];
+        foreach (['changed', 'name', 'copy'] as $kind) {
+            $note = is_array($point['file_notes'] ?? null) ? $point['file_notes'][$kind] ?? null : null;
+            $count = is_array($note) ? (int) ($note['count'] ?? 0) : 0;
+            if ($count > 0) {
+                $paths = array_values(array_filter((array) ($note['paths'] ?? []), 'is_string'));
+                $notes[$kind] = ['count' => $count, 'paths' => array_slice($paths, 0, self::FILE_NOTES_LISTED)];
+            }
+        }
+
+        return $notes;
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private static function noteFile(array &$manifest, string $kind, string $relative): void
+    {
+        $manifest['file_notes'][$kind]['count'] = (int) ($manifest['file_notes'][$kind]['count'] ?? 0) + 1;
+        if (count((array) ($manifest['file_notes'][$kind]['paths'] ?? [])) < self::FILE_NOTES_LISTED) {
+            $manifest['file_notes'][$kind]['paths'][] = self::displayPath($relative);
+        }
     }
 
     /** @param array<int,string> $folders */
@@ -5118,6 +5204,9 @@ final class RestorePointManager
         }
         if (self::outsideFolders($manifest) !== []) {
             $notices[] = self::outsideNotice(self::outsideFolders($manifest));
+        }
+        if (self::fileNotes($manifest) !== []) {
+            $notices[] = self::fileNotice($manifest);
         }
         // The database backup names network tables it left out. Repeat only that part.
         $database = (string) ($manifest['database_backup']['message'] ?? '');
@@ -5331,8 +5420,9 @@ final class RestorePointManager
     /**
      * @param array<string,mixed> $manifest
      */
-    private function captureFile(string $path, string $filesDirectory, array &$manifest, array $baseFileIndex = [], bool $incremental = false, string $baseFileIndexPath = '', array $baseFileIndexParts = []): void
+    private function captureFile(string $path, string $filesDirectory, array &$manifest, array $baseFileIndex = [], bool $incremental = false, string $baseFileIndexPath = '', array $baseFileIndexParts = [], int $try = 1, float $firstTry = 0.0): void
     {
+        $firstTry = $firstTry > 0 ? $firstTry : microtime(true);
         $updateFileScope = ($manifest['file_export_mode'] ?? '') === self::UPDATE_FILES_EXPORT;
         if (is_file($path) || is_link($path)) {
             $path = $this->safeSnapshotSourcePath($path);
@@ -5364,7 +5454,7 @@ final class RestorePointManager
             return;
         }
 
-        if (!$this->fileTypes->allowsPath($relative, FileTypeSettings::CONTEXT_BACKUP)) {
+        if (!$this->fileTypes->backsUp($relative)) {
             return;
         }
 
@@ -5458,6 +5548,7 @@ final class RestorePointManager
                     throw new \RuntimeException('Not enough free storage for the site files.', self::CAPTURE_NO_SPACE);
                 }
             }
+            error_clear_last();
             if (!$this->safeSnapshotDestination($backupPath, $filesDirectory) || !$this->copySnapshotFile($path, $backupPath)) {
                 clearstatcache(true, $path);
                 if (!is_file($path)) {
@@ -5469,24 +5560,61 @@ final class RestorePointManager
                 if (!is_readable($path)) {
                     $this->stopUnreadableFile($relative);
                 }
+                $full = self::storageIsFull();
+                $free = $this->freeSpace();
+                if (!$updateFileScope && !$full && ($free === null || $free > $size) && $this->storageAcceptsFiles($filesDirectory)) {
+                    // Only this file is the problem. Without this, it would stop every later backup too.
+                    $this->removeTemporaryFile($backupPath);
+                    unset($manifest['file_index'][$relative]);
+                    self::noteFile($manifest, 'copy', $relative);
+                    if ($manifest['file_notes']['copy']['count'] > self::COPY_FAILURES_MAX) {
+                        $this->stopCapture(self::CAPTURE_FAILED, sprintf(
+                            /* translators: 1: number of files, 2: file path. */
+                            __('More than %1$d files could not be copied to the backup storage. First file: %2$s. Check this file and the backup storage, then start a new restore point.', 'xerotact-shield-x-security'),
+                            self::COPY_FAILURES_MAX,
+                            (string) ($manifest['file_notes']['copy']['paths'][0] ?? '-')
+                        ));
+                    }
+                    return;
+                }
                 $manifest['storage_error'] = 'Could not persist a restore point file snapshot.';
 
                 return;
             }
             // A successful copy can contain different bytes if the source changed after hashing.
-            // Never publish that manifest or count it toward retention.
+            // Never record a size or hash that is not that of the copy.
             clearstatcache(true, $backupPath);
+            $changed = false;
             if ($hash === '' || !is_file($backupPath) || filesize($backupPath) !== $size
                 || hash_file('sha256', $backupPath) !== $hash
                 || ($updateFileScope && ($this->safeSnapshotSourcePath($path) !== $path || hash_file('sha256', $path) !== $hash))) {
                 if ($updateFileScope) {
                     throw new \RuntimeException('An installed update file changed during backup.');
                 }
-                $this->stopCapture(self::CAPTURE_FAILED, sprintf(
-                    /* translators: %s: file path. */
-                    __('%s changed during the backup, or its copy could not be verified. Start a new restore point.', 'xerotact-shield-x-security'),
-                    self::displayPath($relative)
-                ));
+                if ($try < self::CHANGED_FILE_TRIES && microtime(true) - $firstTry < self::CHANGED_FILE_SECONDS) {
+                    $this->removeTemporaryFile($backupPath);
+                    unset($manifest['file_index'][$relative]);
+                    usleep(100000);
+                    $this->captureFile($path, $filesDirectory, $manifest, $baseFileIndex, $incremental, $baseFileIndexPath, $baseFileIndexParts, $try + 1, $firstTry);
+                    return;
+                }
+                $size = is_file($backupPath) ? (int) filesize($backupPath) : 0;
+                $copied = is_file($backupPath) ? (string) hash_file('sha256', $backupPath) : '';
+                clearstatcache(true, $path);
+                $changed = $hash !== '' && $copied !== '' && (string) @hash_file('sha256', $path) !== $hash;
+                if (!$changed) {
+                    // The file stayed the same, so the copy itself is wrong.
+                    $this->stopCapture(self::CAPTURE_FAILED, sprintf(
+                        /* translators: %s: file path. */
+                        __('%s changed during the backup, or its copy could not be verified. Start a new restore point.', 'xerotact-shield-x-security'),
+                        self::displayPath($relative)
+                    ));
+                }
+                // Something writes to this file all the time. Keep the bytes that were copied, and say so.
+                $hash = $copied;
+                $currentIndex = ['size' => $size, 'hash' => $hash] + $currentIndex;
+                $manifest['file_index'][$relative] = $currentIndex;
+                self::noteFile($manifest, 'changed', $relative);
             }
         }
 
@@ -5500,9 +5628,25 @@ final class RestorePointManager
             'hash_algorithm' => 'sha256',
             'hash' => $hash,
             'change_type' => $this->changeType($currentIndex, $previousIndex),
-        ] + $this->capturedMode($path, $exists);
+        ] + (!empty($changed) ? ['changed_during_copy' => true] : []) + $this->capturedMode($path, $exists);
         $manifest['bytes_exported'] = (int) $manifest['bytes_exported'] + $size;
         $this->maybeFlushManifestCollections($filesDirectory, $manifest);
+    }
+
+    /** What the last failed write reported. */
+    private static function storageIsFull(): bool
+    {
+        return preg_match('/errno=(?:28|122)\b|No space left|quota exceeded/i', (string) (error_get_last()['message'] ?? '')) === 1;
+    }
+
+    /** Whether the backup storage still accepts an ordinary file. */
+    private function storageAcceptsFiles(string $filesDirectory): bool
+    {
+        $probe = $this->storage->newSensitiveFile($filesDirectory . '/.write-test-' . bin2hex(random_bytes(8)));
+        $written = @file_put_contents($probe, str_repeat('0', 65536)) === 65536;
+        $this->removeTemporaryFile($probe);
+
+        return $written;
     }
 
     /** @return never */
@@ -5599,7 +5743,8 @@ final class RestorePointManager
             return;
         }
 
-        if (!$this->fileTypes->allowsPath($relative, FileTypeSettings::CONTEXT_BACKUP)) {
+        // A file whose type is no longer saved is not a deleted file.
+        if (!$this->fileTypes->backsUp($relative)) {
             return;
         }
 
@@ -5789,7 +5934,7 @@ final class RestorePointManager
                 $relative = $this->relativePath($path);
                 if ($relative === '' || !is_file($path) || $this->isProtectedRecoveryRuntimePath($relative)
                     || ($relative === 'wp-config.php' && !$this->settings->allowFullSiteSnapshots())
-                    || !$this->fileTypes->allowsPath($relative, FileTypeSettings::CONTEXT_BACKUP)) {
+                    || !$this->fileTypes->backsUp($relative)) {
                     continue;
                 }
                 // Disks store whole blocks, and every file also has a record in the backup.
@@ -5830,7 +5975,7 @@ final class RestorePointManager
             'metadata_checked_count' => 0, 'metadata_skipped_count' => 0, 'hash_checks_count' => 0, 'bytes_exported' => 0,
         ]);
         unset($job['manifest']['files_parts'], $job['manifest']['file_index_parts'], $job['manifest']['storage_error'],
-            $job['manifest']['skipped_links_count'], $job['manifest']['skipped_links']);
+            $job['manifest']['skipped_links_count'], $job['manifest']['skipped_links'], $job['manifest']['file_notes']);
         $job = array_merge($job, [
             'phase' => 'space_discard', 'incremental' => false, 'verify_base' => [],
             'selected_paths' => array_map([self::class, 'encodePath'], $targets),
@@ -5855,9 +6000,9 @@ final class RestorePointManager
             || !in_array($job['phase'] ?? '', ['files', 'base_index_prepare', 'base_index_indexing'], true)) {
             return false;
         }
-        $last = (string) (error_get_last()['message'] ?? '');
+        $full = self::storageIsFull();
         $free = $this->freeSpace();
-        if ($error->getCode() !== self::CAPTURE_NO_SPACE && preg_match('/errno=(?:28|122)\b|No space left|quota exceeded/i', $last) !== 1) {
+        if ($error->getCode() !== self::CAPTURE_NO_SPACE && !$full) {
             return false;
         }
         $changed = $job;
@@ -8603,7 +8748,8 @@ final class RestorePointManager
 
     private function normalizePath(string $path): string
     {
-        $path = str_replace('\\', '/', trim($path));
+        // A file name can start or end with a space, so the path stays exactly as it is on the disk.
+        $path = str_replace('\\', '/', $path);
         if ($path === '') {
             return '';
         }
@@ -8667,7 +8813,14 @@ final class RestorePointManager
             return '';
         }
 
-        return $relative . self::SNAPSHOT_SUFFIX;
+        $folder = strrpos($relative, '/');
+        $name = ($folder === false ? $relative : substr($relative, $folder + 1)) . self::SNAPSHOT_SUFFIX;
+        if (strlen($name) > self::SNAPSHOT_NAME_BYTES) {
+            // The manifest keeps the original name, and a restore uses only that one.
+            $name = hash('sha256', $relative) . self::SNAPSHOT_SUFFIX;
+        }
+
+        return ($folder === false ? '' : substr($relative, 0, $folder + 1)) . $name;
     }
 
     private function safeSnapshotSourcePath(string $path): string

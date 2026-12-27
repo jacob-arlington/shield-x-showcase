@@ -602,6 +602,20 @@ final class PluginFileVerifierTest extends TestCase
         }
     }
 
+    public function testAnUpdatedPluginNamesTheDownloadItNeedsOnlyOnce(): void
+    {
+        $path = 'wp-content/plugins/example/example.php';
+        self::assertSame('', $this->verifier()->downloadNeededFor($path), 'Without earlier hashes nothing is downloaded.');
+        $this->verifier()->prepareAllInstalled(true);
+        self::assertSame('', $this->verifier()->downloadNeededFor($path));
+        $this->installUpdate("<?php\n// official plugin 1.2.4\n");
+        self::assertSame('plugin:example/example.php:1.2.4', $this->verifier()->downloadNeededFor($path));
+        self::assertSame('', $this->verifier()->downloadNeededFor('wp-includes/user.php'));
+        $this->verifier()->refreshHashesFor($path);
+        self::assertSame('', $this->verifier()->downloadNeededFor($path));
+        self::assertTrue($this->verifier()->isOfficialPluginMatch($path));
+    }
+
     public function testIssue1359AFailedDownloadIsNotRepeatedForEveryFileAndKeepsTheReason(): void
     {
         $path = 'wp-content/plugins/example/example.php';

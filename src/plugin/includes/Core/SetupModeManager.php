@@ -569,11 +569,8 @@ final class SetupModeManager
             }
         }
 
-        $scan = ScheduledScanSettings::fromWordPress(false)->sections();
         $blockedScans = [];
-        $scanNormalize = static function (array $raw): array { return ['sections' => (new ScheduledScanSettings($raw))->sections()]; };
-        $add(ScopedOptionChange::plan(ScheduledScanSettings::OPTION_NAME, ['sections' => $scan],
-            $scanNormalize(['sections' => $this->scanScheduleSections($scan, $updates, $warnings, $blockedScans)]), $scanNormalize));
+        $add($this->planScans($updates, $warnings, $blockedScans));
         $rotation = LogRotationSettings::fromWordPress()->all();
         if (!empty($rotation['invalid_targets'])) {
             $warnings[] = __('Correct the log rotation settings before applying rotation changes.', 'xerotact-shield-x-security');
@@ -616,6 +613,31 @@ final class SetupModeManager
         $result = self::profileResult($mode, $profile, $userId, $warnings, $managed, array_keys(self::preservedAreas()), $lockdown !== null);
         $add(ScopedOptionChange::plan(self::OPTION_NAME, $previous, array_replace($previous, $result), $identity));
         return ['scopes' => $scopes, 'files' => $files, 'lockdown' => $lockdown, 'result' => $result];
+    }
+
+    /**
+     * Every scan writes its result to an option of its own, so this compares and saves only the settings, never that history.
+     *
+     * @param array<string,mixed> $profile
+     * @param array<int,string> $warnings
+     * @param array<string,bool> $blocked
+     */
+    private function planScans(array $profile, array &$warnings, array &$blocked): ?array
+    {
+        $normalize = static function (array $raw): array {
+            // Setup does not change the runner tokens. A missing token gets a new random value on every read.
+            return ['sections' => array_map(static function (array $section): array {
+                return array_diff_key($section, ['external_token' => 1, 'external_token_hash' => 1]);
+            }, (new ScheduledScanSettings($raw))->sections())];
+        };
+        $raw = get_option(ScheduledScanSettings::OPTION_NAME, []);
+        $current = $normalize(is_array($raw) ? $raw : ['sections' => null]);
+        $history = ScheduledScanSettings::fromWordPress(false)->sections();
+        $desired = $normalize(['sections' => $this->scanScheduleSections($current['sections'], $profile, $warnings, $blocked, $history)]);
+        // A section that Setup leaves alone stays as it is stored, also when it cannot be read.
+        $desired['sections'] = array_replace($desired['sections'], array_intersect_key($current['sections'], $blocked));
+
+        return ScopedOptionChange::plan(ScheduledScanSettings::OPTION_NAME, $current, $desired, $normalize);
     }
 
     private static function profileResult(string $mode, array $profile, int $userId, array $warnings, array $managed, array $preserved, bool $lockdownApplied): array
@@ -1048,7 +1070,8 @@ final class SetupModeManager
         return __('Scheduled file scans remain paused. Correct the saved file scopes before enabling scans.', 'xerotact-shield-x-security');
     }
 
-    private function scanScheduleSections(array $sections, array $profile, array &$warnings = [], array &$blocked = []): array
+    /** @param array<string,mixed>|null $history The sections with the results of their last scans, when $sections has only settings. */
+    private function scanScheduleSections(array $sections, array $profile, array &$warnings = [], array &$blocked = [], ?array $history = null): array
     {
         $recurrence = (string) ($profile['scan_recurrence'] ?? 'daily');
 
@@ -1078,7 +1101,7 @@ final class SetupModeManager
                 'enabled' => true,
                 'recurrence' => $recurrence,
             ];
-            if ($this->isPristineScheduleSection($type, $section)) {
+            if ($this->isPristineScheduleSection($type, $history[$type] ?? $section)) {
                 $changes['scopes'] = $type === 'file' ? self::DEFAULT_FILE_SCOPES : ($type === 'database' ? ['database'] : []);
             }
             $sections[$type] = array_merge($section, $changes);

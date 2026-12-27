@@ -39,8 +39,9 @@ namespace {
     }
 
     if (!function_exists('add_query_arg')) {
-        function add_query_arg($args, $url): string
+        function add_query_arg($args, $url, $target = null): string
         {
+            [$args, $url] = is_array($args) ? [$args, $url] : [[$args => $url], $target];
             return $url . (strpos($url, '?') === false ? '?' : '&') . http_build_query($args);
         }
     }
@@ -467,6 +468,161 @@ namespace ShieldX\Tests {
             }
 
             return $method->invokeArgs((new ReflectionClass(AdminPage::class))->newInstanceWithoutConstructor(), $arguments);
+        }
+
+        private function settingsRevision(string $form): string
+        {
+            return (string) $this->invokePrivate('settingsRevision', $form);
+        }
+
+        /**
+         * Issues 1417 and 1419: a deliberate whitelisting names the address, and an old page changes nothing.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1419FirewallFormRefusesAnOldPageAndIssue1417NamesTheAllowedAddress(): void
+        {
+            $this->defineAdminFunctions();
+            $GLOBALS['shieldx_test_options'] = [];
+            $_SERVER['REMOTE_ADDR'] = '192.0.2.200';
+            foreach (['shieldx_save_waf_settings', 'shieldx_waf_access_action', 'shieldx_waf_hit_action'] as $action) {
+                $GLOBALS['shieldx_test_valid_nonces'][$action] = 'n';
+            }
+            $settings = static function (): array {
+                \ShieldX\Core\RequestCache::clear();
+
+                return \ShieldX\Security\WafSettings::fromWordPress()->all();
+            };
+            $this->saveWaf(['ip_blocklist' => ['203.0.113.7']]);
+            $settings();
+            $old = $this->settingsRevision('waf');
+
+            // The server renews its feed and adds a temporary block by itself. The open page stays valid.
+            $this->saveWaf([
+                'temporary_blocks' => [['id' => 'abcdef0123456789', 'type' => 'ip', 'value' => '203.0.113.9', 'expires_at' => time() + 3600]],
+                'reputation_ip_blocklist' => ['203.0.113.8'],
+                'reputation_last_refresh' => time(),
+                'reputation_last_attempt' => time(),
+                'reputation_last_status' => 'ok',
+            ]);
+            $settings();
+            self::assertSame($old, $this->settingsRevision('waf'));
+            $form = ['_wpnonce' => 'n', 'waf_mode' => 'log_only', 'ip_blocklist' => '203.0.113.7'];
+            $_POST = $_REQUEST = $form + ['shieldx_settings_revision' => $old];
+            // This page is accepted. The save then stops, because this test has no database for the conditional write.
+            $this->redirectQuery('saveWafSettings');
+            self::assertStringNotContainsString('Nothing was saved.', \ShieldX\Support\AdminFlashNotice::consume('shieldx_waf_error'));
+
+            // Another administrator blocks an address after this page was opened.
+            $settings();
+            $old = $this->settingsRevision('waf');
+            $this->saveWaf(['ip_blocklist' => ['203.0.113.7', '198.51.100.77']]);
+            $before = $settings();
+            foreach ([['shieldx_settings_revision' => $old], [], ['shieldx_settings_revision' => ['x']]] as $revision) {
+                $_POST = $_REQUEST = $form + ['quick_ip_allow' => '198.51.100.9'] + $revision;
+                $query = $this->redirectQuery('saveWafSettings');
+                self::assertSame('1', $query['shieldx_waf_error'] ?? '');
+                self::assertArrayNotHasKey('shieldx_saved', $query);
+                self::assertStringContainsString('Nothing was saved.', \ShieldX\Support\AdminFlashNotice::consume('shieldx_waf_error'));
+                self::assertSame($before, $settings());
+            }
+
+            // Buttons that add one address do not send the lists, so they need no revision.
+            foreach (['wafAccessAction' => ['waf_access_action' => 'allow_ip|' . rtrim(strtr(base64_encode('198.51.100.20'), '+/', '-_'), '=')],
+                'wafHitAction' => ['hit_ip' => '198.51.100.21', 'hit_action' => 'allow']] as $handler => $fields) {
+                $_POST = $_REQUEST = ['_wpnonce' => 'n'] + $fields;
+                self::assertSame('1', $this->redirectQuery($handler)['shieldx_waf_ip_allowed'] ?? '', $handler);
+                self::assertStringContainsString($handler === 'wafHitAction' ? '198.51.100.21' : '198.51.100.20', \ShieldX\Support\AdminFlashNotice::consume('shieldx_waf_ip_allowed'));
+            }
+            self::assertSame([], array_diff(['198.51.100.20', '198.51.100.21'], $settings()['ip_allowlist']));
+            self::assertSame('', $this->invokePrivate('wafIpAllowedMessage', '198.51.100.22'), 'An address that is not on the whitelist must not be reported as allowed.');
+        }
+
+        /**
+         * Issues 1417, 1418 and 1430: Enter is the normal save, one log asks first, and times are in the zone of the site.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1418LogFormSavesOnEnterAndIssue1430ShowsSiteTime(): void
+        {
+            $this->defineAdminFunctions();
+            foreach (['esc_url' => 'return $a[0];', 'esc_attr__' => 'return $a[0];', 'wp_nonce_field' => '', 'wp_create_nonce' => 'return "n";', 'checked' => '', 'selected' => '',
+                'size_format' => 'return $a[0] . " B";', 'wp_date' => '$d = new \DateTime("@" . $a[1]); $d->setTimezone(new \DateTimeZone("America/New_York")); return $d->format($a[0]);',
+            ] as $name => $body) {
+                if (!function_exists($name)) {
+                    eval('function ' . $name . '(...$a) { ' . $body . ' }');
+                }
+            }
+            $GLOBALS['shieldx_test_options'] = [];
+            // PHP can have another time zone than WordPress and than the stored text.
+            date_default_timezone_set('Asia/Tokyo');
+            ob_start();
+            $this->invokePrivate('renderLogRotationPanel', [
+                'enabled' => true,
+                'file_scan' => ['scanned_at' => '2026-01-15 12:00:00', 'total_files' => 1, 'marked_files' => 1],
+                'last_result' => ['ran_at' => '2026-07-15 12:00:00', 'status' => 'completed'],
+                'target_status' => [['id' => 'history', 'type' => 'database', 'label' => 'History', 'available' => true, 'inventory' => ['count' => 2, 'oldest_at' => '2026-01-01 03:00:00', 'newest_at' => '2026-07-01 03:00:00']]],
+                'files' => ['items' => [['file' => 'wp-content/debug.log', 'path' => 'wp-content/debug.log', 'relative_path' => 'wp-content/debug.log', 'name' => 'debug.log', 'size' => 5, 'modified_at' => '2026-07-02 01:30:00']]],
+            ]);
+            $html = (string) ob_get_clean();
+
+            $form = substr($html, (int) strpos($html, 'data-shieldx-log-rotation-form'));
+            self::assertSame(1, preg_match('/<button type="submit"[^>]*>/', $form, $first));
+            self::assertStringContainsString('class="shieldx-default-submit" tabindex="-1" aria-hidden="true"', $first[0]);
+            self::assertStringNotContainsString('name=', $first[0]);
+            self::assertStringContainsString('data-shieldx-revision-form="log_rotation"', $form);
+            self::assertSame(1, preg_match('/<button[^>]+name="rotate_file"[^>]*>/', $form, $rotate), $html);
+            self::assertStringContainsString('data-shieldx-confirm="Rotate ', $rotate[0]);
+
+            foreach (['2026-01-15 07:00:00', '2026-07-15 08:00:00', '2026-07-01 21:30:00', 'Oldest 2025-12-31 22:00:00, newest 2026-06-30 23:00:00', 'Modified 2026-07-01 21:30:00'] as $local) {
+                self::assertStringContainsString($local, $html);
+            }
+            foreach (['2026-01-15 12:00:00', '2026-07-15 12:00:00', '2026-07-02 01:30:00', '2026-01-01 03:00:00', '2026-07-01 03:00:00'] as $utc) {
+                self::assertStringNotContainsString($utc, $html);
+            }
+
+            $source = str_replace("\r\n", "\n", (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/AdminPage.php'));
+            self::assertMatchesRegularExpression('/<form id="shieldx-waf-settings-form"[^\n]*\n\s*<\?php \$this->renderDefaultSubmit\(\); \?>/', $source);
+        }
+
+        /**
+         * Issue 1425: a form that admin-ajax.php builds leads back to its page, not to admin-ajax.php.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1425FormsBuiltByAjaxReturnToTheirPage(): void
+        {
+            $this->defineAdminFunctions();
+            $_SERVER['REQUEST_URI'] = '/wp-admin/admin-ajax.php';
+            $restore = AdminPage::useReturnPage(['s' => 'a b&c', 'page' => 'shield-x-waf', 'shieldx_saved' => '1', 'shieldx_waf_error' => '1']);
+            self::assertSame('/wp-admin/admin.php?page=shield-x-waf&s=a+b%26c', $_SERVER['REQUEST_URI']);
+            $restore();
+            self::assertSame('/wp-admin/admin-ajax.php', $_SERVER['REQUEST_URI']);
+            unset($_SERVER['REQUEST_URI']);
+            $restore = AdminPage::useReturnPage(['page' => '//evil.example']);
+            self::assertSame('/wp-admin/admin.php?page=%2F%2Fevil.example', $_SERVER['REQUEST_URI']);
+            $restore();
+            self::assertArrayNotHasKey('REQUEST_URI', $_SERVER);
+
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/AdminPage.php');
+            $start = (int) strpos($source, 'function sendAjaxAdminPageContent(');
+            self::assertMatchesRegularExpression('/useReturnPage\(.+?\bfinally\b.+?\$restoreReturnPage\(\);/s', substr($source, $start, 5000));
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Admin/CleanupController.php');
+            self::assertMatchesRegularExpression('/useReturnPage\(.+?renderCleanupFiles\(.+?\bfinally\b.+?\$restoreReturnPage\(\);/s', $source);
+        }
+
+        /** The loader stands in for the page object, so each action needs a method on it too. */
+        public function testIssue1419RevisionCheckIsReachable(): void
+        {
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Core/Plugin.php');
+            self::assertStringContainsString("'wp_ajax_shieldx_check_settings_revision'", $source);
+            preg_match_all('/\[\$adminPage, \'(\w+)\'\]/', $source, $callbacks);
+            foreach ($callbacks[1] as $callback) {
+                self::assertTrue(method_exists(\ShieldX\Admin\AdminPageLoader::class, $callback), $callback);
+            }
         }
 
         /** @param array<string,mixed> $settings */

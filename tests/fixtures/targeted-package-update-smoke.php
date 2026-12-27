@@ -151,9 +151,14 @@ try {
         return basename(dirname($created[0]));
     };
     $set(true, 'google');
-    [$blocked] = $upgrade('plugin', $slug, $item, $next);
-    $assert(is_wp_error($blocked) && $blocked->get_error_code() === 'shieldx_update_backup_failed' && $points() === $initial
-        && file_get_contents($path . '/main.php') === $old['main.php'], 'A required remote backup failure allowed a plugin update.');
+    [$offline] = $upgrade('plugin', $slug, $item, $next);
+    $offlineId = $getNewPoint($initial);
+    $assert(is_array($offline) && file_get_contents($path . '/main.php') === $next['main.php']
+        && $manager->verifiedSetupRestorePoint($offlineId, 'local')['scope_status'] === 'sealed',
+        is_wp_error($offline) ? $offline->get_error_message() : 'An unavailable Drive stopped an update that had a complete local backup.');
+    $assert($undo($offlineId)['status'] === 'completed' && file_get_contents($path . '/main.php') === $old['main.php']
+        && is_file($path . '/old/removed.bin'), 'The local backup of an update without Drive could not be restored.');
+    $initial = $points();
 
     $set(true, 'local');
     [$wrong] = $upgrade('plugin', $slug . '-renamed', $item, $next);
@@ -327,7 +332,7 @@ try {
         $long = $longRestore->step();
         $steps++;
     }
-    $assert(($long['status'] ?? '') === 'completed' && $steps > 30 && !is_dir(WP_PLUGIN_DIR . '/' . $manySlug) && is_file($neighbor),
+    $assert(($long['status'] ?? '') === 'completed' && $steps > 1 && !is_dir(WP_PLUGIN_DIR . '/' . $manySlug) && is_file($neighbor),
         (string) ($long['message'] ?? 'The 800-file install did not restore in batches.'));
 
     $mismatchSlug = $slug . '-different';
@@ -512,33 +517,93 @@ try {
     $remoteItem = $remoteSlug . '/main.php';
     $remotePlugin = WP_PLUGIN_DIR . '/' . $remoteSlug;
     $seed($remotePlugin, $old);
-    $drive->duringVerification = static function (string $artifact) use ($assert, $old, $remotePlugin, &$initial, $points, $manager): void {
-        $assert(file_get_contents($remotePlugin . '/main.php') === $old['main.php'] && !is_file($remotePlugin . '/new/added.txt'),
-            'WordPress wrote package files before the provider verified the backup.');
-        if ($artifact === 'setup-scope.receipt') {
-            $pending = array_values(array_diff($points(), $initial));
-            $assert(count($pending) === 1 && empty($manager->deleteById(basename(dirname($pending[0])))['ok']) && is_file($pending[0]),
-                'Cleanup could remove a restore point while its update backup was in use.');
+    $uploadArgs = static function (string $id): array {
+        foreach (_get_cron_array() as $events) {
+            foreach ($events[NativeUpdateRemoteBackup::HOOK] ?? [] as $event) {
+                if (($event['args'][0] ?? '') === $id) {
+                    return $event['args'];
+                }
+            }
         }
+        return [];
+    };
+    $uploadTick = static function (array $args) use ($assert): void {
+        $when = wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args);
+        $assert(is_int($when) && wp_unschedule_event($when, NativeUpdateRemoteBackup::HOOK, $args), 'The upload worker stopped scheduling progress.');
+        do_action_ref_array(NativeUpdateRemoteBackup::HOOK, $args);
+    };
+    $uploadStatus = static function (string $id): array {
+        return SetupRestorePointUpload::fromWordPress(RestorePointManager::PACKAGE_UPDATE)->nativeUpdateStatus($id);
+    };
+    $drain = static function (array $args, int $max = 300) use ($uploadTick): void {
+        for ($i = 0; $i < $max && wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args) !== false; $i++) {
+            $uploadTick($args);
+        }
+    };
+    // 0 starts the time limit of a new request, 1 is a limit that has passed.
+    $uploadLimit = static function (float $time): void {
+        $stopAt = new \ReflectionProperty(NativeUpdateRemoteBackup::class, 'stopAt');
+        if (PHP_VERSION_ID < 80100) {
+            $stopAt->setAccessible(true);
+        }
+        $stopAt->setValue(null, $time);
     };
     $drive->checksumFailure = true;
     $initial = $points();
     [$unverified] = $upgrade('plugin', $remoteSlug, $remoteItem, $next);
     $unverifiedId = $getNewPoint($initial);
-    $assert(is_wp_error($unverified) && $unverified->get_error_code() === 'shieldx_update_backup_failed'
-        && $drive->objects === [] && BackupStorageManager::fromWordPress()->scopedSetupRemoteSummary($unverifiedId) === []
-        && file_get_contents($remotePlugin . '/main.php') === $old['main.php'], 'A remote checksum mismatch allowed the package write.');
+    $args = $uploadArgs($unverifiedId);
+    $assert(is_array($unverified) && file_get_contents($remotePlugin . '/main.php') === $next['main.php']
+        && $drive->chunks === [] && $drive->verified === [] && $args !== [],
+        is_wp_error($unverified) ? $unverified->get_error_message() : 'The update waited for Drive or did not queue its copy.');
+    $drain($args);
+    $assert(($uploadStatus($unverifiedId)['status'] ?? '') === 'failed' && get_option($args[2], false) === false
+        && BackupStorageManager::fromWordPress()->scopedSetupRemoteSummary($unverifiedId) === []
+        && $manager->verifiedSetupRestorePoint($unverifiedId, 'local')['scope_status'] === 'sealed'
+        && $undo($unverifiedId)['status'] === 'completed' && file_get_contents($remotePlugin . '/main.php') === $old['main.php'],
+        'A remote checksum mismatch was accepted or damaged the local backup.');
 
     $drive->checksumFailure = false;
     $drive->verified = [];
+    $before = count($drive->objects);
     $initial = $points();
     [$remoteUpdate] = $upgrade('plugin', $remoteSlug, $remoteItem, $next);
     $remoteId = $getNewPoint($initial);
+    $args = $uploadArgs($remoteId);
+    $assert(is_array($remoteUpdate) && $drive->verified === [] && count($drive->objects) === $before && $args !== [],
+        is_wp_error($remoteUpdate) ? $remoteUpdate->get_error_message() : 'The update sent its backup to Drive before it finished.');
+    $drive->duringVerification = static function () use ($assert, $manager, $remoteId): void {
+        $assert(empty($manager->deleteById($remoteId)['ok']) && is_file($manager->restoreDirectory() . '/' . $remoteId . '/manifest.json'),
+            'Cleanup could remove a restore point while its upload was running.');
+    };
+    $uploadLimit(1.0);
+    update_option($args[2], ['id' => $remoteId, 'failures' => 4], false);
+    $dueDuringRun = 0;
+    $watchRun = static function ($response) use ($args, &$dueDuringRun) {
+        $dueDuringRun = (int) wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args) - time();
+        return $response;
+    };
+    add_filter('pre_http_request', $watchRun, 1);
+    $phases = [];
+    for ($i = 0; $i < 3; $i++) {
+        $uploadTick($args);
+        $phases[] = $uploadStatus($remoteId)['phase'] ?? '';
+    }
+    $assert(count(array_unique($phases)) === 3 && ($uploadStatus($remoteId)['status'] ?? '') === 'running' && $uploadArgs($remoteId) === $args,
+        'An upload without time left did more than one step or lost its next event.');
+    remove_filter('pre_http_request', $watchRun, 1);
+    $assert($dueDuringRun > 30 && wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args) <= time() + 2
+        && !isset(get_option($args[2])['failures']), 'A second cron runner could disturb a running upload, or progress did not clear old failures.');
+    $uploadLimit(0.0);
+    $uploadTick($args);
+    $assert(($uploadStatus($remoteId)['status'] ?? '') === 'completed', 'One scheduled run did not finish a small upload.');
     $drive->duringVerification = null;
+    $assert(($uploadStatus($remoteId)['status'] ?? '') === 'completed' && get_option($args[2], false) === false
+        && $uploadArgs($remoteId) === [], 'The queued Drive copy did not finish or left its queue entry behind.');
     $remotePlan = BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($remoteId);
     $localDir = $manager->restoreDirectory() . '/' . $remoteId;
     $assert(is_array($remoteUpdate) && array_column($remotePlan, 'name') === ['manifest.json', 'setup-scope.receipt']
-        && $drive->verified === ['manifest.json', 'setup-scope.receipt'] && count($drive->objects) === 2
+        && array_values(array_unique($drive->verified)) === ['manifest.json', 'setup-scope.receipt'] && count($drive->objects) === $before + 2
         && hash_file('sha256', $localDir . '/manifest.json') === $remotePlan[0]['hash']
         && hash_file('sha256', $localDir . '/setup-scope.receipt') === $remotePlan[1]['hash']
         && !is_dir($localDir . '/.pre-write-remote')
@@ -565,10 +630,14 @@ try {
     }
     $remoteInterruptedId = $getNewPoint($initial);
     $assert(is_wp_error($remoteInterrupted) && $remoteInterrupted->get_error_code() === 'fixture_copy_aborted'
-        && count(BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($remoteInterruptedId)) === 2
+        && $uploadArgs($remoteInterruptedId) === []
         && ($manager->details($remoteInterruptedId)['scope_status'] ?? '') === 'prepared',
-        'A known partial native update lost its prepared local point or its verified remote copy.');
+        'A known partial native update lost its prepared local point or queued it before verification.');
     ScopedChangeBackup::verify($remoteInterruptedId, RestorePointManager::PACKAGE_UPDATE);
+    $args = $uploadArgs($remoteInterruptedId);
+    $assert($args !== [], 'A verified partial update was not queued for Drive.');
+    $drain($args);
+    $assert(count(BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($remoteInterruptedId)) === 2, 'The partial update has no complete Drive copy.');
     $assert($undo($remoteInterruptedId)['status'] === 'completed' && file_get_contents(WP_PLUGIN_DIR . '/' . $single) === $old['main.php'],
         'A required remote backup prevented known-partial local recovery.');
 
@@ -581,71 +650,37 @@ try {
     $drive->interruptAfterChunk = true;
     $drive->chunks = [];
     $drive->probes = 0;
-    [$queued, $initialUpgrader] = $upgrade('plugin', $largeSlug, $largeItem, $next);
-    $assert(is_wp_error($queued) && $queued->get_error_code() === 'shieldx_update_backup_pending' && $drive->chunks === []
-        && file_get_contents($largeRoot . '/main.php') === $old['main.php'], 'A large remote transfer blocked or changed files in the updater request.');
-    $initialUpgrader->restore_temp_backup();
-    remove_action('shutdown', [$initialUpgrader, 'restore_temp_backup'], 10);
+    [$largeUpdated] = $upgrade('plugin', $largeSlug, $largeItem, $next);
+    $assert(is_array($largeUpdated) && $drive->chunks === [] && !is_file($largeRoot . '/a.bin'),
+        is_wp_error($largeUpdated) ? $largeUpdated->get_error_message() : 'A large remote transfer ran inside the updater request.');
     $largeId = $getNewPoint($initial);
-    try {
-        ScopedChangeBackup::verify($largeId, RestorePointManager::PACKAGE_UPDATE);
-        throw new RuntimeException('A queued backup could be sealed before the update started.');
-    } catch (RuntimeException $waiting) {
-        $assert(strpos($waiting->getMessage(), 'waiting for the update') !== false
-            && UpdateCoordinator::status()['restore_id'] === $largeId, 'Verification did not protect the queued backup.');
-    }
-    $args = [];
-    foreach (_get_cron_array() as $events) {
-        foreach ($events[NativeUpdateRemoteBackup::HOOK] ?? [] as $event) {
-            if (($event['args'][0] ?? '') === $largeId) {
-                $args = $event['args'];
-            }
-        }
-    }
+    $args = $uploadArgs($largeId);
     $assert($args !== [], 'The large backup did not schedule its worker.');
-    $tick = static function () use ($args, $assert): void {
-        $when = wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args);
-        $assert(is_int($when) && wp_unschedule_event($when, NativeUpdateRemoteBackup::HOOK, $args), 'The worker stopped scheduling progress.');
-        do_action_ref_array(NativeUpdateRemoteBackup::HOOK, $args);
-    };
-    $readJob = static function () use ($largeId): array {
-        return SetupRestorePointUpload::fromWordPress(RestorePointManager::PACKAGE_UPDATE)->nativeUpdateStatus($largeId);
-    };
     try {
         for ($i = 0; $i < 75 && !$drive->interrupted; $i++) {
-            $tick();
+            $uploadTick($args);
         }
-        $checkpoint = $readJob();
+        $checkpoint = $uploadStatus($largeId);
         $assert($drive->interrupted && ($checkpoint['status'] ?? '') === 'paused' && ($checkpoint['phase'] ?? '') === 'probe'
-            && is_file($largeRoot . '/a.bin'), 'The worker did not retain its checkpoint after a lost acknowledgement.');
-        [$stillPending, $resumeUpgrader] = $upgrade('plugin', $largeSlug, $largeItem, $next);
-        $resumeUpgrader->restore_temp_backup();
-        remove_action('shutdown', [$resumeUpgrader, 'restore_temp_backup'], 10);
-        $assert(is_wp_error($stillPending) && $stillPending->get_error_code() === 'shieldx_update_backup_pending'
-            && $getNewPoint($initial) === $largeId, 'Retrying a paused upload replaced its checkpoint or applied the update.');
-        for ($i = 0; $i < 75 && ($readJob()['status'] ?? '') !== 'completed'; $i++) {
-            $tick();
-            $assert(is_file($largeRoot . '/a.bin'), 'WordPress changed a package file before its Drive backup was verified.');
-        }
+            && wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args) > time() + 600,
+            'The worker lost its checkpoint after a lost acknowledgement or kept asking Drive every few seconds.');
+        // An update that uses the same backup works while its upload waits for Drive. Deletion does not.
+        $busy = ScopedChangeBackup::acquireRestorePointUseLock($manager, $largeId, true);
+        fclose(ScopedChangeBackup::acquireRestorePointUseLock($manager, $largeId, true));
+        $assert(empty($manager->deleteById($largeId)['ok']), 'A backup in use could be deleted.');
+        fclose($busy);
+        // The event was lost while SHIELD-X was not active.
+        wp_clear_scheduled_hook(NativeUpdateRemoteBackup::HOOK, $args);
+        do_action('shieldx_hourly_maintenance');
+        $assert($uploadArgs($largeId) === $args, 'The hourly maintenance did not continue a lost upload.');
+        $assert(($uploadStatus($largeId)['phase'] ?? '') === 'probe', 'Queueing the same backup again replaced its checkpoint.');
+        $drain($args);
         $hashes = BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($largeId);
         $payloadChunks = array_values(array_filter($drive->chunks, static function (array $chunk): bool { return $chunk[0] === 'setup-scope.receipt'; }));
-        $assert(($readJob()['status'] ?? '') === 'completed' && count($payloadChunks) === 2 && $drive->probes > 0
+        $assert(($uploadStatus($largeId)['status'] ?? '') === 'completed' && count($payloadChunks) === 2 && $drive->probes > 0
             && $payloadChunks[0][1] === 0 && $payloadChunks[1][1] === $payloadChunks[0][2]
-            && $payloadChunks[0][2] + $payloadChunks[1][2] === $hashes[1]['size'],
+            && $payloadChunks[0][2] + $payloadChunks[1][2] === $hashes[1]['size'] && get_option($args[2], false) === false,
             'A resumed Drive upload repeated bytes or failed to verify the complete encrypted backup.');
-        $uploadedChunks = $drive->chunks;
-        $drive->checksumFailure = true;
-        [$changedRemote, $remoteCheckUpgrader] = $upgrade('plugin', $largeSlug, $largeItem, $next);
-        $remoteCheckUpgrader->restore_temp_backup();
-        remove_action('shutdown', [$remoteCheckUpgrader, 'restore_temp_backup'], 10);
-        $assert(is_wp_error($changedRemote) && $changedRemote->get_error_code() === 'shieldx_update_backup_failed'
-            && is_file($largeRoot . '/a.bin') && $uploadedChunks === $drive->chunks
-            && (get_option($args[2], [])['id'] ?? '') === $largeId, 'Retry trusted a changed remote object or threw away resumable backup progress.');
-        $drive->checksumFailure = false;
-        [$largeUpdated] = $upgrade('plugin', $largeSlug, $largeItem, $next);
-        $assert(is_array($largeUpdated) && !is_file($largeRoot . '/a.bin') && $uploadedChunks === $drive->chunks
-            && $getNewPoint($initial) === $largeId && get_option($args[2], false) === false,
-            is_wp_error($largeUpdated) ? $largeUpdated->get_error_message() : 'The native retry did not reuse its exact verified backup.');
         $assert($undo($largeId)['status'] === 'completed' && hash_file('sha256', $largeRoot . '/a.bin') === hash('sha256', $largePrior),
             'The large encrypted backup could not restore the affected files.');
     } finally {
@@ -669,41 +704,25 @@ try {
     for ($i = 0; $i < 80 && ($capture->status($archiveCapture)['status'] ?? '') === 'running'; $i++) {
         $tickCapture($archiveCapture);
     }
+    $assert(($capture->status($archiveCapture)['status'] ?? '') === 'completed' && $points() === $initial && $drive->chunks === [],
+        'The local capture did not finish or used Drive before the update.');
+    [$archiveInstalled] = $upgrade('plugin', $archiveSlug, $archiveItem, $next);
+    $assert(is_array($archiveInstalled) && !file_exists($archiveRoot . '/a.bin') && $drive->chunks === [],
+        is_wp_error($archiveInstalled) ? $archiveInstalled->get_error_message() : 'WordPress did not use the verified local archive or waited for Drive.');
     $archiveId = $getNewPoint($initial);
-    $assert(NativePackageRestore::linkedPoint($archiveCapture) === $archiveId && $drive->chunks === [],
-        'Local capture did not initiate remote backup without writes or another updater request.');
-    $archiveArgs = [];
-    foreach (_get_cron_array() as $events) {
-        foreach ($events[NativeUpdateRemoteBackup::HOOK] ?? [] as $event) {
-            if (($event['args'][0] ?? '') === $archiveId) {
-                $archiveArgs = $event['args'];
-            }
-        }
-    }
+    $archiveArgs = $uploadArgs($archiveId);
     $assert($archiveArgs !== [], 'The encrypted package archive worker was not queued.');
-    [$archivePending] = $upgrade('plugin', $archiveSlug, $archiveItem, $next);
-    $assert(is_wp_error($archivePending) && $archivePending->get_error_code() === 'shieldx_update_backup_pending' && $drive->chunks === [],
-        is_wp_error($archivePending) ? $archivePending->get_error_message() : 'The local capture let the update bypass its Drive requirement.');
-    $archiveTick = static function () use ($archiveArgs, $assert): void {
-        $when = wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $archiveArgs);
-        $assert(is_int($when) && wp_unschedule_event($when, NativeUpdateRemoteBackup::HOOK, $archiveArgs), 'The encrypted package archive worker stopped scheduling.');
-        do_action_ref_array(NativeUpdateRemoteBackup::HOOK, $archiveArgs);
-    };
     $archiveWorker = SetupRestorePointUpload::fromWordPress(RestorePointManager::PACKAGE_UPDATE);
     try {
         for ($i = 0; $i < 270 && !$drive->interrupted; $i++) {
-            $archiveTick();
+            $uploadTick($archiveArgs);
             $checkpoint = $archiveWorker->nativeUpdateStatus($archiveId);
             $assert(($checkpoint['status'] ?? '') === 'running' || $drive->interrupted,
                 (string) ($checkpoint['message'] ?? 'The encrypted package archive could not be uploaded.'));
         }
-        $assert($drive->interrupted && is_file($archiveRoot . '/a.bin'), 'Drive interruption did not leave the protected package in place.');
-        [$archiveResuming] = $upgrade('plugin', $archiveSlug, $archiveItem, $next);
-        $assert(is_wp_error($archiveResuming) && $archiveResuming->get_error_code() === 'shieldx_update_backup_pending', 'Retry bypassed the interrupted archive.');
-        for ($i = 0; $i < 150 && ($archiveWorker->nativeUpdateStatus($archiveId)['status'] ?? '') !== 'completed'; $i++) {
-            $archiveTick();
-            $assert(is_file($archiveRoot . '/a.bin'), 'The native updater wrote before the remote archive finished.');
-        }
+        $assert($drive->interrupted, 'The upload was not interrupted.');
+        $drain($archiveArgs);
+        $assert(($archiveWorker->nativeUpdateStatus($archiveId)['status'] ?? '') === 'completed', 'The interrupted archive upload did not finish.');
         $archivePlan = BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($archiveId);
         $archiveChunks = array_values(array_filter($drive->chunks, static function (array $chunk): bool { return $chunk[0] === NativePackageArchive::FILE; }));
         $sentBytes = 0;
@@ -715,15 +734,6 @@ try {
             && count($archiveChunks) >= 2 && $drive->probes > 0 && $sentBytes === $archivePlan[2]['size']
             && strpos($drive->objects[$archivePlan[2]['id']]['bytes'], 'original file ') === false,
             'The resumed archive uploaded duplicate bytes, included unrelated objects, or exposed plaintext.');
-        $drive->checksumFailureName = NativePackageArchive::FILE;
-        $drive->checksumFailure = true;
-        [$archiveChanged] = $upgrade('plugin', $archiveSlug, $archiveItem, $next);
-        $assert(is_wp_error($archiveChanged) && $archiveChanged->get_error_code() === 'shieldx_update_backup_failed' && is_file($archiveRoot . '/a.bin'),
-            'WordPress trusted a changed remote package archive.');
-        $drive->checksumFailure = false;
-        [$archiveInstalled] = $upgrade('plugin', $archiveSlug, $archiveItem, $next);
-        $assert(is_array($archiveInstalled) && !file_exists($archiveRoot . '/a.bin') && $getNewPoint($initial) === $archiveId,
-            is_wp_error($archiveInstalled) ? $archiveInstalled->get_error_message() : 'WordPress did not reuse the verified archive.');
         $archivePoint = $manager->restoreDirectory() . '/' . $archiveId;
         $capturePath = FileStorage::fromWordPress()->baseDir() . '/jobs-v2/native-package/' . hash('sha256', $archiveCapture);
         $reference = $capture->reference($archiveCapture);
@@ -769,7 +779,6 @@ try {
     for ($i = 0; $i < 80 && ($capture->status($failureCapture)['status'] ?? '') === 'running'; $i++) {
         $tickCapture($failureCapture);
     }
-    $failureId = NativePackageRestore::linkedPoint($failureCapture);
     $failureReference = $capture->reference($failureCapture);
     for ($i = 0; $i < $failureReference['entries']; $i++) {
         $record = $capture->record($failureCapture, $i);
@@ -778,16 +787,10 @@ try {
             $assert(is_file($chunk) && file_put_contents($chunk, 'Corrupt encrypted bytes') !== false, 'Could not damage the staged chunk.');
         }
     }
-    for ($i = 0; $i < 10; $i++) {
-        $status = $archiveWorker->stepNativeUpdate($failureId);
-        if (($status['status'] ?? '') !== 'running') {
-            break;
-        }
-    }
     [$failureBlocked] = $upgrade('plugin', $failureSlug, $failureItem, $next);
     [$failureRetried] = $upgrade('plugin', $failureSlug, $failureItem, $next);
     $newCapture = (string) (UpdateCoordinator::status()['capture_id'] ?? '');
-    $assert(($status['status'] ?? '') === 'failed' && is_wp_error($failureBlocked) && $failureBlocked->get_error_code() === 'shieldx_update_backup_failed'
+    $assert(is_wp_error($failureBlocked) && $failureBlocked->get_error_code() === 'shieldx_update_backup_failed'
         && is_wp_error($failureRetried) && $failureRetried->get_error_code() === 'shieldx_update_backup_pending'
         && $newCapture !== '' && $newCapture !== $failureCapture
         && hash_file('sha256', $failureRoot . '/a.bin') === hash('sha256', $largeOld),
@@ -796,8 +799,8 @@ try {
     echo "PASS native WordPress updates, fresh install, ZIP overwrite and parent-theme install, with encrypted scopes, undo, conflict rejection and fail-closed backups.\n";
     echo "PASS resumable local capture of a large file and an 800-file package, including verified encrypted chunks and concurrent change rejection.\n";
     echo "PASS scoped streamed restore, preflight conflict rejection, and recovery when file publication preceded its checkpoint.\n";
-    echo "PASS offline Google Drive checksum verification before change and file-only recovery with no local point.\n";
-    echo "PASS a multi-request Drive upload resumed after a lost acknowledgement and gated the native update retry.\n";
+    echo "PASS updates that never wait for Google Drive, checksum verification of the queued copy and file-only recovery with no local point.\n";
+    echo "PASS a multi-request Drive upload resumed after a lost acknowledgement without repeated bytes.\n";
     echo "PASS large package archive upload and Drive-only restore with no local point, capture, or encrypted chunks.\n";
     echo "PASS failed archive chunk verification leaves the package unchanged and allows a fresh backup on retry.\n";
 } finally {

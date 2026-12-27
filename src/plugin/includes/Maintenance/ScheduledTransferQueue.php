@@ -233,8 +233,11 @@ final class ScheduledTransferQueue
         return self::save($hook, $state);
     }
 
-    /** An explicit retry can only select a stopped item at its original destination. */
-    public static function retry(string $hook, callable $upload, string $requestedId = ''): array
+    /**
+     * An explicit retry can only select a stopped item at its original destination.
+     * With $steps, the upload sends only a part at a time and says when it continues.
+     */
+    public static function retry(string $hook, callable $upload, string $requestedId = '', bool $steps = false): array
     {
         $state = get_option($hook . '_transfers', []);
         if (!is_array($state) || (array_key_exists('pending', $state) && !is_array($state['pending']))) {
@@ -289,6 +292,17 @@ final class ScheduledTransferQueue
             $attempts = $item['attempts'] ?? 0;
             $attempts = (is_int($attempts) || is_string($attempts)) && ctype_digit((string) $attempts)
                 ? min(5, (int) $attempts) : 0;
+            if ($steps && !self::blocked($item)) {
+                // A server can stop this worker at any time. Plan the next try before the upload starts.
+                $item['attempts'] = min(5, $attempts + 1);
+                $item['due'] = time() + min(self::MAX_RETRY_DELAY, 900 * (1 << $item['attempts']));
+                $state['pending'][$id] = $item;
+                if (!self::save($hook, $state)) {
+                    self::schedule($hook);
+                    return ['status' => 'paused', 'message' => __('Could not save the scheduled upload result.', 'xerotact-shield-x-security')];
+                }
+                self::schedule($hook);
+            }
             try {
                 $result = $upload((string) $id, $item['destination'], (string) ($item['archive_sha256'] ?? ''));
             } catch (\Throwable $error) {
@@ -311,6 +325,12 @@ final class ScheduledTransferQueue
                 unset($item['due']);
                 $state['pending'][$id] = $item;
                 $result['status'] = 'failed';
+            } elseif ($steps && !empty($result['upload_continues'])) {
+                $item['attempts'] = 0;
+                $item['due'] = time() + 60;
+                $state['pending'][$id] = $item;
+                $result['status'] = 'running';
+                $result['storage_message'] = self::progressMessage($result);
             } else {
                 if (filter_var($result['waiting_for_parent'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
                     $item['waiting_for_parent'] = true;
@@ -327,7 +347,7 @@ final class ScheduledTransferQueue
                 $result['status'] = 'paused';
                 $result['message'] = __('Could not save the scheduled upload result.', 'xerotact-shield-x-security');
                 unset($result['storage_message']);
-            } else {
+            } elseif ($result['status'] !== 'running') {
                 self::recordDelivery($hook, (string) $id, $result);
                 if ($result['status'] === 'completed' && ($result['retire_local'] ?? null) instanceof \Closure) {
                     $result['retire_local']();
@@ -342,6 +362,15 @@ final class ScheduledTransferQueue
         }
         self::schedule($hook);
         return ['status' => 'skipped', 'reason' => 'no_due_upload'];
+    }
+
+    /** @param array<string,mixed> $upload */
+    public static function progressMessage(array $upload): string
+    {
+        return (int) ($upload['upload_total'] ?? 0) > 0
+            /* translators: 1: number of finished files, 2: total number of files. */
+            ? sprintf(__('The Google Drive upload is not finished. It continues by itself: %1$d of %2$d files are done.', 'xerotact-shield-x-security'), (int) ($upload['upload_done'] ?? 0), (int) $upload['upload_total'])
+            : __('The Google Drive upload is not finished. It continues by itself.', 'xerotact-shield-x-security');
     }
 
     private static function lastRun(string $hook): array

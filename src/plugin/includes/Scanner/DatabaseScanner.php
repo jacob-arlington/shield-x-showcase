@@ -127,12 +127,12 @@ final class DatabaseScanner
      * @param int|string $cursor
      * @return array<string,mixed>
      */
-    public function scanDeepBatch(string $phase, $cursor = 0, int $limit = self::QUICK_PAGE_SIZE): array
+    public function scanDeepBatch(string $phase, $cursor = 0, int $limit = self::QUICK_PAGE_SIZE, ?float $deadline = null): array
     {
         if (!$this->available()) {
             throw new \RuntimeException('Database scanner is unavailable.');
         }
-        return $this->scanBatch($phase, $cursor, max(1, min(self::QUICK_PAGE_SIZE, $limit)), false);
+        return $this->scanBatch($phase, $cursor, max(1, min(self::QUICK_PAGE_SIZE, $limit)), false, $deadline);
     }
 
     /** @param int|string $cursor */

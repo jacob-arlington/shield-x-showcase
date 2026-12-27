@@ -222,10 +222,6 @@ final class ScopedChangeBackup
 
     public static function finishNativeUpdate(array $point, string $mode, string $component): void
     {
-        if (!empty($point['remote'])) {
-            RestorePointManager::fromWordPress()->finishUpdateRemoteCopy($point['id'], $mode);
-            return;
-        }
         SetupScopeJournal::fromWordPress()->complete($point['id'], $component, $point['after']);
         self::seal($point['id']);
     }
@@ -263,12 +259,6 @@ final class ScopedChangeBackup
             $ratePlanned = !empty($manifest['scope_rate_option_fields']);
             $importFields = (array) ($manifest[RestorePointManager::optionSetScopeKey($mode)] ?? []);
             $components = (array) ($data['components'] ?? []);
-            if (in_array($mode, [RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE], true)) {
-                $native = $mode === RestorePointManager::PACKAGE_UPDATE ? PackageUpdateBackup::COMPONENT : TranslationUpdateBackup::COMPONENT;
-                if (NativeUpdateRemoteBackup::awaitsUpdate($id, $mode, $native, $components[$native] ?? [])) {
-                    throw new \RuntimeException('This backup is waiting for the update to start.');
-                }
-            }
             $planned = $optionPlanned ? array_merge($targets, [$optionComponent]) : $targets;
             if ($ratePlanned) {
                 $planned[] = self::RATE_COMPONENT;
@@ -407,6 +397,9 @@ final class ScopedChangeBackup
                 $journal->seal($id);
             }
             $manager->finalizeSetupRestorePoint($id);
+            if (in_array($mode, [RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE], true)) {
+                NativeUpdateRemoteBackup::queue($id, $mode);
+            }
         } finally {
             fclose($lock);
         }
@@ -435,8 +428,12 @@ final class ScopedChangeBackup
         throw new \InvalidArgumentException('The scoped settings backup mode is invalid.');
     }
 
-    /** @return resource */
-    public static function acquireRestorePointUseLock(RestorePointManager $manager, string $id)
+    /**
+     * A shared lock lets an update use its finished backup while that backup goes to Drive. Both keep it from being deleted.
+     *
+     * @return resource
+     */
+    public static function acquireRestorePointUseLock(RestorePointManager $manager, string $id, bool $shared = false)
     {
         if (preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) !== 1) {
             throw new \InvalidArgumentException('The backup identifier is invalid.');
@@ -452,7 +449,7 @@ final class ScopedChangeBackup
         if (!is_resource($lock)) {
             throw new \RuntimeException('The private backup cannot be locked.');
         }
-        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+        if (!flock($lock, ($shared ? LOCK_SH : LOCK_EX) | LOCK_NB)) {
             fclose($lock);
             throw new \RuntimeException('The backup is still in use.');
         }

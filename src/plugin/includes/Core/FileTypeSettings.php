@@ -19,6 +19,13 @@ final class FileTypeSettings
     ];
     /** A backup also needs the text files that a theme or plugin cannot work without. */
     private const BACKUP_TYPES = ['css', 'html', 'htm', 'txt', 'xml', 'md'];
+    /** Types without their own checkbox follow a similar one, but only for backups. A malware scan still sees them as "other". */
+    private const BACKUP_SIMILAR_TYPES = [
+        '7z' => 'zip', 'rar' => 'zip', 'wpress' => 'zip', 'daf' => 'zip', 'jpa' => 'zip', 'jps' => 'zip',
+        'tgz' => 'gz', 'tbz' => 'gz', 'tbz2' => 'gz', 'txz' => 'gz', 'bz2' => 'gz', 'xz' => 'gz', 'zst' => 'gz',
+        'heic' => 'jpg', 'heif' => 'jpg', 'tif' => 'jpg', 'tiff' => 'jpg', 'bmp' => 'jpg', 'psd' => 'jpg',
+        'mkv' => 'mp4', 'm4v' => 'mp4', 'm4a' => 'mp3', 'flac' => 'mp3', 'eot' => 'woff',
+    ];
 
     /** @var array<string,mixed> */
     private $settings;
@@ -92,6 +99,32 @@ final class FileTypeSettings
         $selected = array_fill_keys($this->selected($context), true);
 
         return isset($selected[$token]);
+    }
+
+    /** Whether a restore point copies this file. A malware scan uses allowsPath(). */
+    public function backsUp(string $path): bool
+    {
+        return in_array(self::backupTokenForPath($path), $this->selected(self::CONTEXT_BACKUP), true);
+    }
+
+    /** The checkbox that decides about a file in a backup. */
+    public static function backupTokenForPath(string $path): string
+    {
+        $token = self::tokenForPath($path);
+        if ($token !== 'other') {
+            return $token;
+        }
+        $name = strtolower(basename(str_replace('\\', '/', $path)));
+        // The server writes to these logs all the time. They can also have a date or a number at the end.
+        if (preg_match('/^(?:error_log|php_errorlog)(?:[._-]\d+)*$/D', $name) === 1) {
+            return 'log';
+        }
+        // Parts of a split archive: .z01, .r00, .j01, and .zip.001.
+        if (preg_match('/\.(?:[zrj]\d{2,3}|(?:zip|7z|rar|tar|gz|tgz|bz2|xz|zst)\.\d{3})$/D', $name) === 1) {
+            return 'zip';
+        }
+
+        return self::BACKUP_SIMILAR_TYPES[pathinfo($name, PATHINFO_EXTENSION)] ?? $token;
     }
 
     /**

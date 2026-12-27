@@ -60,6 +60,33 @@ final class FileTypeSettingsTest extends TestCase
         self::assertEqualsCanonicalizing(FileTypeSettings::defaultTypes(), $saved->selected('backup'));
     }
 
+    /** Issues 1410 and 1420. */
+    public function testBackupTreatsSimilarTypesLikeTheirCheckboxAndTheScannerDoesNot(): void
+    {
+        $off = ['site.tgz', 'a.tar.bz2', 'a.tbz2', 'a.txz', 'a.xz', 'a.zst', 'a.7z', 'a.RAR', 'a.wpress', 'a.daf', 'a.jpa', 'a.jps', 'a.j01', 'a.z01', 'a.zip.001',
+            'v.mkv', 'v.m4v', 'p.heic', 'p.heif', 'p.tif', 'p.tiff', 'p.bmp', 'p.psd', 's.m4a', 's.flac', 'f.eot', 'f.otf',
+            'error_log', 'wp-admin/error_log', 'php_errorlog', 'error_log-20261226', 'error_log.1'];
+        $on = ['shell', 'x.unknown', 'my_error_log', 'error_log.php', 'error_log_backup.php7', 'notes.001', 'a.zip01x'];
+        $settings = new FileTypeSettings();
+        foreach ($off as $path) {
+            self::assertFalse($settings->backsUp($path), $path);
+        }
+        foreach ($on as $path) {
+            self::assertTrue($settings->backsUp($path), $path);
+        }
+        $all = new FileTypeSettings(['backup' => array_keys(FileTypeSettings::labels())]);
+        foreach (array_merge($off, $on) as $path) {
+            self::assertTrue($all->backsUp($path), $path);
+            if ($path !== 'f.otf') {
+                // The scanners read exactly the same files as before.
+                self::assertTrue($settings->allowsPath($path, FileTypeSettings::CONTEXT_MALWARE), $path);
+                self::assertTrue($settings->allowsPath($path, FileTypeSettings::CONTEXT_BACKUP), $path);
+            }
+        }
+        self::assertTrue((new FileTypeSettings(['backup' => ['php', 'zip', 'log']]))->backsUp('a.7z'));
+        self::assertFalse((new FileTypeSettings(['backup' => ['php', 'zip', 'log']]))->backsUp('p.heic'));
+    }
+
     public function testNoticeNamesTheKindsOfFilesThatABackupLeavesOut(): void
     {
         $all = array_keys(FileTypeSettings::labels());

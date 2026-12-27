@@ -6,192 +6,128 @@ namespace ShieldX\Maintenance;
 
 defined('ABSPATH') || exit;
 
-// phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close local update and upload lock handles after the private remote backup step.
-
-/** Schedule large staged copies outside the updater request and bind retries to their exact plan. */
+/**
+ * Sends the finished local backup of an update to Google Drive, in small steps after the update.
+ * An update needs only its complete local backup. It never waits for Drive.
+ */
 final class NativeUpdateRemoteBackup
 {
     public const HOOK = 'shieldx_native_update_upload_step';
     private const OPTION_PREFIX = 'shieldx_native_update_upload_';
+    /** All uploads of one request share this time. A server that starts WP-Cron every few minutes would otherwise need hours. */
+    private const RUN_SECONDS = 20;
+    /** @var float */
+    private static $stopAt = 0.0;
 
-    /** Require a verified archive before installing a package with streamed file snapshots. */
-    public static function requireStreamed(BackupStorageManager $remote, string $id, string $captureId): array
+    /** Queue a sealed local restore point. A problem with the queue never changes the update or its local backup. */
+    public static function queue(string $id, string $mode): void
     {
-        $mode = RestorePointManager::PACKAGE_UPDATE;
-        $key = self::streamKey($id, $captureId);
-        $state = SetupRestorePointUpload::fromWordPress($mode)->nativeUpdateStatus($id);
-        if (($state['status'] ?? '') === 'failed') {
-            if ((self::pending($key)['id'] ?? '') === $id) {
-                delete_option($key);
-                wp_clear_scheduled_hook(self::HOOK, [$id, $mode, $key]);
-            }
-            NativePackageCapture::fromWordPress()->release($captureId);
-            $message = (string) ($state['message'] ?? 'The required Google Drive package archive failed.');
-            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The update coordinator displays this as escaped updater feedback.
-            throw new \RuntimeException($message . ' Retry the update to prepare a fresh backup.');
-        }
-        if (($state['status'] ?? '') !== 'completed') {
-            self::queueStreamed($id, $captureId);
-            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The backup and capture identifiers are internal exception fields.
-            throw new NativeUpdateBackupPending('The Google Drive package archive is pending. Retry this update after the remote copy is verified.', $id, $captureId);
-        }
-        $manager = RestorePointManager::fromWordPress();
-        $manifest = $manager->nativeUpdateRemoteManifest($id, $mode);
-        $archive = $manifest['scope_package_update']['archive'] ?? [];
-        $catalog = $remote->verifiedNativeUpdateObjects($id);
-        if (($manifest['scope_package_update']['stream']['job_id'] ?? '') !== $captureId
-            || ($catalog[0]['hash'] ?? '') !== hash_file('sha256', $manager->restoreDirectory() . '/' . $id . '/manifest.json')
-            || ($catalog[1]['hash'] ?? '') !== ($manifest['scope_receipt']['sha256'] ?? null)
-            || ($catalog[2]['hash'] ?? '') !== ($archive['sha256'] ?? null) || ($catalog[2]['size'] ?? 0) !== ($archive['size'] ?? null)) {
-            throw new \RuntimeException('The verified Google Drive archive does not match the package restore point.');
-        }
-        return ['upload_key' => $key];
-    }
-
-    public static function queueStreamed(string $id, string $captureId): void
-    {
-        $key = self::streamKey($id, $captureId);
-        if ((self::pending($key)['id'] ?? '') !== $id && !add_option($key, ['id' => $id, 'claimed' => false], '', false)) {
-            throw new \RuntimeException('The Google Drive package archive could not be queued.');
-        }
-        self::schedule([$id, RestorePointManager::PACKAGE_UPDATE, $key]);
-    }
-
-    private static function streamKey(string $id, string $captureId): string
-    {
-        return self::key(RestorePointManager::PACKAGE_UPDATE, PackageUpdateBackup::COMPONENT, ['capture_id' => $captureId, 'id' => $id], []);
-    }
-
-    public static function prepare(BackupStorageManager $remote, string $mode, string $component, array $before, array $after): array
-    {
-        $key = self::key($mode, $component, $before, $after);
-        $manager = RestorePointManager::fromWordPress();
-        $pending = self::pending($key);
-        $id = $pending['id'] ?? '';
-        if (is_string($id) && self::validId($id) && !is_file($manager->restoreDirectory() . '/' . $id . '/manifest.json')) {
-            delete_option($key);
-            $id = '';
-        }
-        if (is_string($id) && self::validId($id)) {
-            $worker = SetupRestorePointUpload::fromWordPress($mode);
-            $state = $worker->nativeUpdateStatus($id);
-            if (($state['status'] ?? '') === 'failed') {
-                delete_option($key);
-                // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The update coordinator displays this as escaped updater feedback.
-                throw new \RuntimeException((string) ($state['message'] ?? 'The update backup failed. Retry to create a fresh backup.'));
-            }
-            if (($state['status'] ?? '') !== 'completed') {
-                self::schedule([$id, $mode, $key]);
-                // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The backup identifier is an internal exception field.
-                throw new NativeUpdateBackupPending('The required Google Drive backup is pending. Retry the update after the backup has been verified.', $id);
-            }
-            $lock = ScopedChangeBackup::acquireRestorePointUseLock($manager, $id);
-            try {
-                $manifest = $manager->nativeUpdateRemoteManifest($id, $mode);
-                $receipt = SetupScopeJournal::fromWordPress()->read($id)['components'][$component] ?? [];
-                $catalog = $remote->verifiedNativeUpdateObjects($id);
-                $stage = $manager->restoreDirectory() . '/' . $id . '/.pre-write-remote';
-                if (($receipt['status'] ?? '') !== 'attempted' || ($receipt['before'] ?? null) !== $before
-                    || ($receipt['intent'] ?? null) !== $after
-                    || ($catalog[0]['hash'] ?? null) !== hash_file('sha256', $stage . '/manifest.json')
-                    || ($catalog[1]['hash'] ?? null) !== ($manifest['scope_receipt']['sha256'] ?? null)
-                    || ($catalog[1]['hash'] ?? null) !== hash_file('sha256', $stage . '/setup-scope.receipt')) {
-                    throw new \RuntimeException('The verified Google Drive backup no longer matches this update.');
-                }
-                if (empty($pending['claimed']) && !update_option($key, ['id' => $id, 'claimed' => true], false)) {
-                    throw new \RuntimeException('The verified Google Drive backup could not be reserved for the update.');
-                }
-                return ['id' => $id, 'lock' => $lock, 'upload_key' => $key];
-            } catch (\Throwable $error) {
-                fclose($lock);
-                throw $error;
-            }
-        }
-
-        $point = ScopedChangeBackup::prepareSingleHostFile($mode, $component, $before, $after, 0);
-        $id = $point['id'];
         try {
-            $stage = $manager->stageUpdateRemoteCopy($id, $mode, $component);
-            $receiptBytes = $stage['manifest']['scope_receipt']['size'];
-            $manifestBytes = filesize($stage['directory'] . '/manifest.json');
-            if (max($receiptBytes, $manifestBytes) <= GoogleDriveClient::uploadChunkBytes()) {
-                $remote->uploadNativeUpdateCopy($stage['directory'], $stage['manifest']);
-                return $point;
+            if (!self::validId($id) || !BackupStorageSettings::fromWordPress()->usesGoogle()) {
+                return;
             }
-            if (!add_option($key, ['id' => $id, 'claimed' => false], '', false)) {
-                throw new \RuntimeException('The required Google Drive backup job could not be recorded.');
+            $key = self::OPTION_PREFIX . hash('sha256', $mode . '/' . $id);
+            if ((self::pending($key)['id'] ?? '') !== $id && !add_option($key, ['id' => $id], '', false)) {
+                throw new \RuntimeException('The Google Drive copy of an update backup could not be queued.');
             }
-            try {
-                self::schedule([$id, $mode, $key]);
-            } catch (\Throwable $error) {
-                delete_option($key);
-                throw $error;
-            }
+            self::schedule([$id, $mode, $key]);
         } catch (\Throwable $error) {
-            $manager->discardUpdateRemoteStage($id);
-            fclose($point['lock']);
-            throw $error;
+            \ShieldX\Support\ErrorLog::write('[SHIELD-X] The local update backup was kept, but its Google Drive copy was not queued: ' . $error->getMessage());
         }
-        fclose($point['lock']);
-        // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The backup identifier is an internal exception field.
-        throw new NativeUpdateBackupPending('The required Google Drive backup was queued. Retry the update after the backup has been verified.', $id);
     }
 
     public static function advance(string $id, string $mode, string $key): void
     {
         if (!self::validId($id) || preg_match('/^' . self::OPTION_PREFIX . '[a-f0-9]{64}$/D', $key) !== 1
-            || !in_array($mode, [RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE], true)) {
-            return;
-        }
-        $pending = self::pending($key);
-        if (($pending['id'] ?? '') !== $id || !empty($pending['claimed'])) {
+            || !in_array($mode, [RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE], true)
+            || (self::pending($key)['id'] ?? '') !== $id) {
             return;
         }
         $args = [$id, $mode, $key];
-        if (!RestorePointSettings::fromWordPress()->enabled()) {
-            wp_clear_scheduled_hook(self::HOOK, $args);
+        $manager = RestorePointManager::fromWordPress();
+        if (!is_file($manager->restoreDirectory() . '/' . $id . '/manifest.json')) {
+            self::forget($args);
             return;
         }
-        $point = RestorePointManager::fromWordPress()->restoreDirectory() . '/' . $id;
-        if (!is_file($point . '/manifest.json')) {
-            delete_option($key);
-            wp_clear_scheduled_hook(self::HOOK, $args);
+        if (!RestorePointSettings::fromWordPress()->enabled()) {
+            self::retryIn($args, 3600);
             return;
         }
         try {
+            if ($manager->completedSetupManifest($id) === []) {
+                if (($manager->preparedSetupRestorePoint($id, $mode)['scope_status'] ?? '') !== 'prepared') {
+                    throw new \RuntimeException('The local backup cannot be read now.');
+                }
+                // Up to 2.8.0 an update waited for this copy. The update that starts now makes its own backup.
+                SetupRestorePointUpload::fromWordPress($mode)->forgetNativeUpdate($id);
+                $manager->discardUpdateRemoteStage($id);
+                self::forget($args);
+                return;
+            }
             // Publish the next tick first so process termination can resume the upload.
-            self::schedule($args);
-            $result = SetupRestorePointUpload::fromWordPress($mode)->stepNativeUpdate($id);
-            if (($result['status'] ?? '') !== 'running') {
-                wp_clear_scheduled_hook(self::HOOK, $args);
+            // It is due after this run, or a second cron runner would meet the lock of this one.
+            self::retryIn($args, 60);
+            self::$stopAt = self::$stopAt > 0 ? self::$stopAt : microtime(true) + self::RUN_SECONDS;
+            do {
+                // Every step saves its checkpoint and releases its locks.
+                $status = SetupRestorePointUpload::fromWordPress($mode)->stepNativeUpdate($id)['status'] ?? '';
+            } while ($status === 'running' && microtime(true) < self::$stopAt);
+            if (in_array($status, ['completed', 'failed'], true)) {
+                self::forget($args);
+                if ($status === 'failed') {
+                    \ShieldX\Support\ErrorLog::write('[SHIELD-X] The Google Drive copy of update backup ' . $id . ' failed. The local backup was kept.');
+                }
+            } elseif ($status === 'running') {
+                if (isset(self::pending($key)['failures'])) {
+                    update_option($key, ['id' => $id], false);
+                }
+                self::retryIn($args, 2);
+            } else {
+                // Drive is not available now. Try again later, without a request every few seconds.
+                self::retryIn($args, 900);
             }
         } catch (\Throwable $error) {
-            // A competing request may hold the backup lock. The next tick retries it.
+            // Another request can hold the lock for a moment. A lasting problem is logged once and tried less often.
+            $failures = min(100, (int) (self::pending($key)['failures'] ?? 0) + 1);
+            update_option($key, ['id' => $id, 'failures' => $failures], false);
+            if ($failures === 5) {
+                \ShieldX\Support\ErrorLog::write('[SHIELD-X] The Google Drive copy of update backup ' . $id . ' is delayed: ' . $error->getMessage());
+            }
+            self::retryIn($args, $failures < 5 ? 60 : 900);
+        }
+    }
+
+    /** Continue uploads that lost their event, for example while SHIELD-X was not active. */
+    public static function resumePending(): void
+    {
+        global $wpdb;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WordPress has no function that lists options by prefix.
+        $keys = $wpdb->get_col($wpdb->prepare('SELECT option_name FROM %i WHERE option_name LIKE %s LIMIT 100', $wpdb->options, $wpdb->esc_like(self::OPTION_PREFIX) . '%'));
+        foreach (is_array($keys) ? $keys : [] as $key) {
+            $id = (string) (self::pending((string) $key)['id'] ?? '');
+            foreach ([RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE] as $mode) {
+                if ($key === self::OPTION_PREFIX . hash('sha256', $mode . '/' . $id)) {
+                    self::queue($id, $mode);
+                }
+            }
+        }
+    }
+
+    private static function retryIn(array $args, int $seconds): void
+    {
+        try {
+            wp_clear_scheduled_hook(self::HOOK, $args);
+            self::schedule($args, $seconds);
+        } catch (\Throwable $error) {
+            // The hourly maintenance schedules it again.
             return;
         }
     }
 
-    public static function discardStage(array $point): void
+    private static function forget(array $args): void
     {
-        RestorePointManager::fromWordPress()->discardUpdateRemoteStage($point['id']);
-        $key = $point['upload_key'] ?? '';
-        if ($key !== '' && (self::pending($key)['id'] ?? '') === $point['id']) {
-            delete_option($key);
-        }
-    }
-
-    public static function awaitsUpdate(string $id, string $mode, string $component, array $receipt): bool
-    {
-        if (($receipt['status'] ?? '') !== 'attempted' || !is_array($receipt['before'] ?? null) || !is_array($receipt['intent'] ?? null)) {
-            return false;
-        }
-        $pending = self::pending(self::key($mode, $component, $receipt['before'], $receipt['intent']));
-        return ($pending['id'] ?? '') === $id && empty($pending['claimed']);
-    }
-
-    private static function key(string $mode, string $component, array $before, array $after): string
-    {
-        return self::OPTION_PREFIX . hash_hmac('sha256', serialize([$mode, $component, $before, $after]), (string) wp_salt('auth'));
+        delete_option($args[2]);
+        wp_clear_scheduled_hook(self::HOOK, $args);
     }
 
     private static function pending(string $key): array
@@ -205,10 +141,10 @@ final class NativeUpdateRemoteBackup
         return preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) === 1;
     }
 
-    private static function schedule(array $args): void
+    private static function schedule(array $args, int $seconds = 2): void
     {
-        if (!wp_next_scheduled(self::HOOK, $args) && !wp_schedule_single_event(time() + 2, self::HOOK, $args)) {
-            throw new \RuntimeException('The required Google Drive backup job could not be scheduled.');
+        if (!wp_next_scheduled(self::HOOK, $args) && !wp_schedule_single_event(time() + $seconds, self::HOOK, $args)) {
+            throw new \RuntimeException('The Google Drive backup job could not be scheduled.');
         }
     }
 }

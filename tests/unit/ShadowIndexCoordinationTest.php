@@ -95,6 +95,13 @@ final class ShadowIndexCoordinationTest extends TestCase
             self::assertSame(['a.php', 'b.php'], array_keys($kept->getValue($manager)['items']));
             self::assertTrue($manager->hasTrustedCopy('b.php'));
 
+            // The memory is free after a run, and the next run reads the same entries again.
+            $manager->releaseMemory();
+            self::assertNull($kept->getValue($manager));
+            self::assertTrue($manager->hasTrustedCopy('b.php'));
+            $trust($manager, 'b');
+            self::assertSame(['a.php', 'b.php'], array_keys($kept->getValue($manager)['items']));
+
             // A read without the lock sees another worker's change and drops the old copy first.
             $trust(new FileShadowCopyManager($storage, $base . '/site'), 'c');
             $reader = new FileShadowCopyManager($storage, $base . '/site');

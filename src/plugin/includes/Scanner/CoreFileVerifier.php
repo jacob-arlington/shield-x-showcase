@@ -118,7 +118,7 @@ final class CoreFileVerifier
         }
 
         // A scan asks once per file. Do not repeat a failed download for each one.
-        $retryKey = 'shieldx_core_hashes_retry_' . substr(sha1($this->hashManifestPath()), 0, 16);
+        $retryKey = $this->retryKey();
         if ($this->prepareError === '' && $background && function_exists('get_transient')) {
             $this->prepareError = (string) (get_transient($retryKey) ?: '');
         }
@@ -134,6 +134,41 @@ final class CoreFileVerifier
                 set_transient($retryKey, $this->prepareError, 900);
             }
             throw $error;
+        }
+    }
+
+    /** Whether checking this file would start a download of the official WordPress package. */
+    public function needsDownload(string $path): bool
+    {
+        if ($this->preparedSourceDir !== '' || is_array($this->officialHashesCache) || $this->prepareError !== '' || !$this->isCorePath($path)) {
+            return false;
+        }
+        $hashes = $this->readHashManifest();
+        if ($hashes === []) {
+            // An earlier background scan failed a short time ago. Ask again when its retry timer is over.
+            return !(self::isTrustedBackgroundRun() && function_exists('get_transient') && get_transient($this->retryKey()));
+        }
+        $this->officialHashesCache = $hashes;
+
+        return false;
+    }
+
+    /** Name of the installed WordPress package. An update during a scan gives it a new name. */
+    public function packageKey(): string
+    {
+        return 'core:' . $this->version . ':' . $this->locale();
+    }
+
+    private function retryKey(): string
+    {
+        return 'shieldx_core_hashes_retry_' . substr(sha1($this->hashManifestPath()), 0, 16);
+    }
+
+    /** The download already failed for this scan. Do not start it again from a file check. */
+    public function useSavedHashesOnly(): void
+    {
+        if ($this->prepareError === '') {
+            $this->prepareError = 'Official WordPress core files are unavailable.';
         }
     }
 
@@ -493,6 +528,7 @@ final class CoreFileVerifier
     public function replaceFile(string $path, string $nonceAction = 'shieldx_restore_core_file', string $nonce = '', ?int $userId = null): array
     {
         $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $guardError !== '' ? $guardError : \ShieldX\Maintenance\BackupScope::sharedFilesError($userId ?? 0);
         if ($guardError !== '') {
             throw new \RuntimeException($guardError);
         }

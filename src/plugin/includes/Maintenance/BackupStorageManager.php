@@ -104,6 +104,24 @@ final class BackupStorageManager
         return $this;
     }
 
+    /** Changes with every file that an upload finished. A stopped worker that changed nothing can then be recognized. */
+    public function uploadMark(string $restoreId): string
+    {
+        if (!$this->validCatalogRecordId($restoreId)) {
+            return '';
+        }
+        $marks = [];
+        foreach ([
+            $this->storage->sensitiveFile($this->catalogDirectory() . '/checks/upload-' . $restoreId . '.log'),
+            $this->storage->sensitiveFile($this->archiveRecordPath($restoreId)),
+            $this->storage->requiredSensitiveFile($this->restorePointDirectory() . '/' . $restoreId . '/remote-upload.json'),
+        ] as $path) {
+            $marks[] = $path !== '' && is_file($path) && !is_link($path) ? (string) @md5_file($path) : '';
+        }
+
+        return md5(implode('|', $marks));
+    }
+
     private function stepOver(): bool
     {
         if ($this->stepSeconds <= 0) {
@@ -438,11 +456,16 @@ final class BackupStorageManager
         if ($scope !== 'full_site' || !empty($entry['scope_checked'])) {
             return $scope;
         }
+
+        return self::hasFewFiles($entry) || RestorePointManager::foldersOutsideSite() !== [] ? RestorePointManager::IMPORTANT_FILES : $scope;
+    }
+
+    /** WordPress alone has far more files than this. */
+    private static function hasFewFiles(array $entry): bool
+    {
         $indexed = (int) ($entry['indexed_files_count'] ?? 0);
 
-        // WordPress alone has far more files than this.
-        return ($indexed > 0 && $indexed < 500) || RestorePointManager::foldersOutsideSite() !== []
-            ? RestorePointManager::IMPORTANT_FILES : $scope;
+        return $indexed > 0 && $indexed < 500;
     }
 
     /**
@@ -764,46 +787,6 @@ final class BackupStorageManager
             throw new \RuntimeException('The required Google Drive backup is unavailable.');
         }
         return $storage;
-    }
-
-    public function uploadNativeUpdateCopy(string $directory, array $manifest): void
-    {
-        $id = $manifest['restore_id'];
-        $folder = $this->google->ensureBackupFolderPath([$this->siteFolderName(), 'restore-points', $id]);
-        if (empty($folder['ok']) || empty($folder['id'])) {
-            throw new \RuntimeException('The Google Drive update backup folder is unavailable.');
-        }
-        $files = [];
-        $uploaded = [];
-        try {
-            foreach (['manifest.json', 'setup-scope.receipt'] as $name) {
-                $path = $directory . '/' . $name;
-                $size = !is_link($path) && is_file($path) ? filesize($path) : false;
-                $sha = is_int($size) && $size > 0 ? hash_file('sha256', $path) : false;
-                $md5 = is_string($sha) ? md5_file($path) : false;
-                if (!is_string($sha) || !is_string($md5)) {
-                    throw new \RuntimeException('The private update backup files could not be verified.');
-                }
-                $upload = $this->google->uploadFileResumable($path, $name, (string) $folder['id']);
-                $objectId = (string) ($upload['id'] ?? '');
-                if (empty($upload['ok']) || $objectId === '') {
-                    throw new \RuntimeException('The required Google Drive update backup could not be uploaded.');
-                }
-                $uploaded[] = $objectId;
-                $remote = $this->google->fileAvailable($objectId);
-                if (empty($remote['ok']) || ($remote['size'] ?? null) !== $size || ($remote['name'] ?? '') !== $name
-                    || !hash_equals($sha, strtolower((string) ($remote['sha256Checksum'] ?? '')))
-                    || !hash_equals($md5, strtolower((string) ($remote['md5Checksum'] ?? '')))) {
-                    throw new \RuntimeException('Google Drive could not verify the required update backup.');
-                }
-                $files[] = ['relative_path' => $name, 'google_file_id' => $objectId, 'size' => $size, 'sha256' => $sha, 'md5_checksum' => $md5];
-            }
-            $this->commitNativeUpdateUpload($manifest, (string) $folder['id'], $files);
-        } catch (\Throwable $error) {
-            $this->deleteUploadedGoogleFiles($uploaded);
-            $this->googleSettings->recordStatus('upload_failed', $error->getMessage());
-            throw $error;
-        }
     }
 
     public function commitNativeUpdateUpload(array $manifest, string $folder, array $files): void
@@ -1482,7 +1465,20 @@ final class BackupStorageManager
             }
         }
         if ($entry) {
-            $check = $this->verifyScheduledReceipt($id, $entry, $site, $destination);
+            $receipt = function () use ($id, $entry, $site, $destination): array {
+                $check = $this->verifyScheduledReceipt($id, $entry, $site, $destination);
+                if (!empty($check['ok']) && $this->proof !== null) {
+                    $this->proof->clear();
+                }
+                return $check;
+            };
+            // Without a log of the checked files, every step would start again with the first file.
+            $check = $this->stepSeconds > 0 && $this->validCatalogRecordId($id) ? $this->withChecks('upload-' . $id, $receipt, function (): array {
+                return ['ok' => false, 'message' => (string) $this->uploadBusy([])['storage_message']];
+            }) : $receipt();
+            if (!empty($check['step_limit'])) {
+                return $this->pausedUpload($local, $check, (string) $check['message']);
+            }
             if (empty($check['ok'])) {
                 if (!empty($check['receipt_mismatch']) || ($check['status'] ?? '') === 'missing') {
                     $local['transfer_blocked'] = true;
@@ -2227,6 +2223,7 @@ final class BackupStorageManager
             // From the signed manifest. A copied site can upload a point that the original made.
             'site_proof' => is_string($manifest['site_proof'] ?? null) ? $manifest['site_proof'] : '',
             'file_types' => array_values(array_filter((array) ($manifest['file_type_policy']['selected'] ?? []), 'is_string')),
+            'file_notes' => RestorePointManager::fileNotes($manifest),
             'snapshot_mode' => (string) ($manifest['snapshot_mode'] ?? 'full'),
             'base_restore_id' => (string) ($manifest['base_restore_id'] ?? ''),
             'database_backup_id' => $databaseBackupId,
@@ -2710,12 +2707,23 @@ final class BackupStorageManager
      */
     public function recoverySourcesListed(string $restoreId): bool
     {
+        return (bool) $this->recoverySourcesStatus($restoreId, 'remember');
+    }
+
+    /** Like recoverySourcesListed(), but the page does not wait for Drive. Null means that the result is not known yet. */
+    public function recoverySourcesPageStatus(string $restoreId): ?bool
+    {
+        return $this->recoverySourcesStatus($restoreId, 'status');
+    }
+
+    private function recoverySourcesStatus(string $restoreId, string $method): ?bool
+    {
         $entry = $this->restorePointCatalogEntry($restoreId);
         if (empty($entry['database_backup_id']) || empty($entry['recovery_ready']) || self::entryScope($entry) !== 'full_site') {
             return false;
         }
 
-        return RecoveryStatusMemory::remember('drive|' . $restoreId, $this->driveDestination() . '|' . (string) wp_json_encode($entry), function () use ($restoreId): bool {
+        return RecoveryStatusMemory::$method('drive|' . $restoreId, $this->driveDestination() . '|' . (string) wp_json_encode($entry), function () use ($restoreId): bool {
             return $this->driveBaselineIntact($restoreId, 3.0) || $this->recoverySourcesAvailable($restoreId);
         });
     }
@@ -3340,7 +3348,8 @@ final class BackupStorageManager
 
             if (($entry['snapshot_scope'] ?? '') === 'full_site' && self::entryScope($entry) !== 'full_site') {
                 $entry['snapshot_scope'] = self::entryScope($entry);
-                $entry['folders_outside'] = $entry['folders_outside'] ?? RestorePointManager::foldersOutsideSite();
+                // The list says that only these folders are missing, so a point with a few files does not get it.
+                $entry['folders_outside'] = $entry['folders_outside'] ?? (self::hasFewFiles($entry) ? [] : RestorePointManager::foldersOutsideSite());
                 $entry['recovery_ready'] = false;
             }
             $entry['storage_provider'] = 'google';

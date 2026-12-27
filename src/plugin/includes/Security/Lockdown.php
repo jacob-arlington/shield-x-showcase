@@ -8,6 +8,7 @@ defined('ABSPATH') || exit;
 
 // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_chmod,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.AlternativeFunctions.file_system_operations_rmdir,WordPress.WP.AlternativeFunctions.rename_rename,WordPress.WP.AlternativeFunctions.file_system_operations_is_writable,WordPress.WP.AlternativeFunctions.file_system_operations_mkdir,WordPress.Security.EscapeOutput.ExceptionNotEscaped,WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound,WordPress.Security.NonceVerification.Recommended,WordPress.Security.ValidatedSanitizedInput.MissingUnslash,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Lockdown intentionally applies/reverts filesystem protections, probes chmod behavior, reads WordPress constants such as DISALLOW_FILE_MODS, and inspects request context after explicit admin confirmation.
 
+use ShieldX\Maintenance\BackupScope;
 use ShieldX\Maintenance\LockdownActivationBackup;
 use ShieldX\Maintenance\ScopedLocalFile;
 use ShieldX\Storage\FileStorage;
@@ -922,7 +923,7 @@ final class Lockdown
             ];
         }
 
-        $lockdownError = $this->activeLockdownPermissionFixError();
+        $lockdownError = BackupScope::sharedFilesError() ?: $this->activeLockdownPermissionFixError();
         if ($lockdownError !== '') {
             return $this->permissionFixBlockedResult(array_keys($scopes), $lockdownError);
         }
@@ -992,7 +993,7 @@ final class Lockdown
             ];
         }
 
-        $lockdownError = $this->activeLockdownPermissionFixError();
+        $lockdownError = BackupScope::sharedFilesError() ?: $this->activeLockdownPermissionFixError();
         if ($lockdownError !== '') {
             return $this->permissionFixBlockedResult($scopes, $lockdownError);
         }
@@ -1051,6 +1052,10 @@ final class Lockdown
      */
     public function runProgressivePermissionFixBatch(string $jobId, int $batchPaths = self::PERMISSION_FIX_BATCH_PATHS, int $maxSeconds = self::PERMISSION_FIX_BATCH_SECONDS): array
     {
+        $sharedError = BackupScope::sharedFilesError();
+        if ($sharedError !== '') {
+            return $this->permissionFixBlockedResult([], $sharedError);
+        }
         $this->permissionFixJobReadFailure = '';
         $job = $this->readPermissionFixJob($jobId);
         if (empty($job)) {
@@ -3927,7 +3932,7 @@ final class Lockdown
                 $capability = defined('SHIELDX_MANAGE_CAPABILITY') ? (string) SHIELDX_MANAGE_CAPABILITY : 'manage_options';
 
                 return current_user_can($capability)
-                    ? ''
+                    ? BackupScope::sharedFilesError()
                     : 'WP-CLI lockdown changes require an administrator context. Re-run with --user=<admin>.';
             }
 
@@ -3941,6 +3946,10 @@ final class Lockdown
         $capability = defined('SHIELDX_MANAGE_CAPABILITY') ? (string) SHIELDX_MANAGE_CAPABILITY : 'manage_options';
         if (!current_user_can($capability)) {
             return 'Administrator permission is required to apply lockdown.';
+        }
+        $sharedError = BackupScope::sharedFilesError();
+        if ($sharedError !== '') {
+            return $sharedError;
         }
 
         if ($nonceAction === '') {

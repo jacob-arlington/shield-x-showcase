@@ -597,6 +597,10 @@ final class SetupModeJob
             if (!empty($job['mutation_started'])) {
                 $state['status'] = 'uncertain';
                 $state['message'] = __('Setup was interrupted while applying the verified profile. Review its restore point before retrying.', 'xerotact-shield-x-security');
+                if (!empty($job['last_error'])) {
+                    /* translators: %s is the reason why the change stopped. */
+                    $state['message'] .= ' ' . sprintf(__('Reason: %s', 'xerotact-shield-x-security'), (string) $job['last_error']);
+                }
                 $this->save($state);
                 return $state;
             }
@@ -818,7 +822,8 @@ final class SetupModeJob
 
     private function authorized(int $userId): bool
     {
-        return isset($this->callbacks['authorize']) ? (bool) call_user_func($this->callbacks['authorize'], $userId) : ($userId > 0 && function_exists('user_can') && user_can($userId, 'manage_options'));
+        return isset($this->callbacks['authorize']) ? (bool) call_user_func($this->callbacks['authorize'], $userId) : ($userId > 0 && function_exists('user_can') && user_can($userId, 'manage_options')
+            && \ShieldX\Maintenance\BackupScope::sharedFilesError($userId) === '');
     }
 
     /** @param array<int,mixed> $args @return mixed */

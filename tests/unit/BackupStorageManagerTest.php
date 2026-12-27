@@ -691,6 +691,46 @@ namespace ShieldX\Tests {
             self::assertFileExists($directory . '/manifest.json');
         }
 
+        /**
+         * Issue 1423: up to 2.7.16 a point with only a few files was recorded as full. It is not a copy of the site.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testASmallOldDrivePointIsNotACopyWithoutTheOutsideFolders(): void
+        {
+            if (!function_exists('wp_get_upload_dir')) {
+                eval('function wp_get_upload_dir() { return ["basedir" => $GLOBALS["shieldx_test_uploads"]]; }');
+            }
+            $GLOBALS['shieldx_test_uploads'] = $this->baseDir . '-uploads';
+            mkdir($GLOBALS['shieldx_test_uploads'], 0700, true);
+            try {
+                $outside = \ShieldX\Maintenance\RestorePointManager::foldersOutsideSite();
+                self::assertCount(1, $outside);
+                $storage = new FileStorage($this->baseDir);
+                $storage->ensure();
+                $manager = $this->driveManager($storage);
+                $write = new \ReflectionMethod($manager, 'writeCatalog');
+                if (PHP_VERSION_ID < 80100) {
+                    $write->setAccessible(true);
+                }
+                $points = [];
+                foreach (['5' => 5, 'many' => 3000] as $key => $count) {
+                    $id = 'restore-20260628-010203-' . str_repeat($key === 'many' ? 'a' : 'b', 32);
+                    $points[$id] = ['restore_id' => $id, 'snapshot_scope' => 'full_site', 'indexed_files_count' => $count, 'files_count' => $count, 'created_at' => gmdate('c')];
+                }
+                self::assertTrue($write->invoke($manager, ['restore_points' => $points, 'database_backups' => []]));
+                foreach ($manager->mergeRestorePoints([], 8) as $point) {
+                    $few = $point['indexed_files_count'] === 5;
+                    self::assertSame('important_files', $point['snapshot_scope']);
+                    self::assertSame($few ? [] : $outside, $point['folders_outside']);
+                    self::assertSame($few, strpos(\ShieldX\Maintenance\RestorePointManager::coverageNotice($point), 'does not contain all site files') !== false);
+                }
+            } finally {
+                rmdir($GLOBALS['shieldx_test_uploads']);
+            }
+        }
+
         public function testRecoveryRequiresCompleteDistinctRestorePartsAndAManifest(): void
         {
             $storage = new FileStorage($this->baseDir);

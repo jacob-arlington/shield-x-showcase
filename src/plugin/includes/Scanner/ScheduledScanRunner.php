@@ -78,7 +78,81 @@ final class ScheduledScanRunner
 
             $ready = self::ensureRecurrence($type, $settings->recurrence($type), $force) && $ready;
         }
+        if (!$inactive) {
+            self::spaceRecurringScans();
+        }
         return $ready;
+    }
+
+    /**
+     * Scans that start together run one after another in the same cron process and add up their load.
+     * Move a timer that shares its start with an earlier type. Unfinished scans have timers of their own and stay as they are.
+     */
+    public static function spaceRecurringScans(): void
+    {
+        if (!function_exists('wp_schedule_event') || !function_exists('wp_get_scheduled_event') || !function_exists('wp_unschedule_event')) {
+            return;
+        }
+        $placed = [];
+        foreach (ScheduledScanSettings::types() as $type) {
+            $events = self::recurringEvents($type);
+            if (count($events) !== 1) {
+                continue;
+            }
+            $event = reset($events);
+            $time = (int) $event->timestamp;
+            $interval = (int) ($event->interval ?? 0);
+            $target = self::spacedTime($time, $interval, $placed);
+            if ($target !== $time && wp_schedule_event($target, (string) $event->schedule, self::HOOK, [$type]) === true) {
+                $moved = wp_get_scheduled_event(self::HOOK, [$type], $target);
+                // Confirm the new timer before the exact old one is retired.
+                if ($moved && (int) ($moved->timestamp ?? 0) === $target && $moved->schedule === $event->schedule
+                    && (int) ($moved->interval ?? 0) === $interval) {
+                    wp_unschedule_event($time, self::HOOK, [$type]);
+                    $time = $target;
+                }
+            }
+            $placed[] = [$time, $interval];
+        }
+    }
+
+    /**
+     * @param array<int,array{0:int,1:int}> $placed Start time and interval of the scans that keep their place.
+     */
+    private static function spacedTime(int $time, int $interval, array $placed): int
+    {
+        $now = time();
+        // A scan that is due now must not be put off.
+        if ($interval < 900 || $time <= $now + 60 || !self::sharesStart($time, $interval, $placed)) {
+            return $time;
+        }
+        $step = min(1200, intdiv(min(array_merge([$interval], array_column($placed, 1))), 3));
+        foreach ([-$step, $step, -2 * $step, 2 * $step] as $shift) {
+            $target = $time + $shift;
+            // Timers further away than one interval are treated as broken and replaced.
+            if ($target > $now + 60 && $target <= $now + $interval && !self::sharesStart($target, $interval, $placed)) {
+                return $target;
+            }
+        }
+
+        return $time;
+    }
+
+    /** @param array<int,array{0:int,1:int}> $placed */
+    private static function sharesStart(int $time, int $interval, array $placed): bool
+    {
+        foreach ($placed as [$other, $otherInterval]) {
+            $period = min($interval, $otherInterval);
+            if ($period < 900) {
+                continue;
+            }
+            $distance = abs($time - $other) % $period;
+            if (min($distance, $period - $distance) < 300) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** A legacy one-off batch can share the type argument with a recurring timer. */
@@ -222,6 +296,8 @@ final class ScheduledScanRunner
     {
         $type = ScheduledScanSettings::sanitizeType($type);
         $lockAcquired = false;
+        $runStarted = microtime(true);
+        $memoryAtStart = memory_get_usage(true);
 
         try {
             if (!$force && !$this->settings->enabled($type)) {
@@ -285,7 +361,7 @@ final class ScheduledScanRunner
                     'scan_type' => $type,
                     'scan_id' => (string) ($result['scan_id'] ?? ''),
                     'percent' => (int) ($result['percent'] ?? 0),
-                ]);
+                ] + self::runCost($runStarted, $memoryAtStart));
 
                 return $result;
             }
@@ -306,9 +382,7 @@ final class ScheduledScanRunner
 
             $notified = $this->safeSendNotification($result);
             $this->safeRecordRun($result, $notified, $type);
-            if (!SchedulerBridge::controlsTask('core.scan.' . $type)) {
-                $this->safeEnsureScheduled($type);
-            }
+            $this->safeEnsureScheduled($type);
 
             $failed = in_array($result['status'] ?? '', ['partial', 'failed'], true);
             $this->safeLog($failed || (int) ($result['issues_found'] ?? 0) > 0 ? 'warning' : 'info', $failed ? 'scan.scheduled_failed' : 'scan.scheduled_completed', [
@@ -319,7 +393,7 @@ final class ScheduledScanRunner
                 'issues_found' => (int) ($result['issues_found'] ?? 0),
                 'severity' => self::findingSeverity($result),
                 'notified' => $notified,
-            ]);
+            ] + self::runCost($runStarted, $memoryAtStart));
 
             return $result;
         } catch (\Throwable $error) {
@@ -342,8 +416,23 @@ final class ScheduledScanRunner
         } finally {
             if ($lockAcquired) {
                 $this->safeReleaseOwnedLock($type);
+                $this->scanner->releaseMemory();
             }
         }
+    }
+
+    /**
+     * Cost of this run for the activity log. The peak belongs to the whole process, so the memory at the start is logged with it.
+     *
+     * @return array<string,int|float>
+     */
+    private static function runCost(float $started, int $memoryAtStart): array
+    {
+        return [
+            'seconds' => round(max(0.0, microtime(true) - $started), 1),
+            'memory_start_mb' => (int) round($memoryAtStart / 1048576),
+            'memory_peak_mb' => (int) round(memory_get_peak_usage(true) / 1048576),
+        ];
     }
 
     /**
@@ -407,7 +496,12 @@ final class ScheduledScanRunner
     private function safeEnsureScheduled(string $type): void
     {
         try {
-            self::ensureScheduled(ScheduledScanSettings::fromWordPress());
+            if (SchedulerBridge::controlsTask('core.scan.' . $type)) {
+                // The Scheduler owns the timers. Its hourly repair can run just before the scans, when all of them are due.
+                self::spaceRecurringScans();
+            } else {
+                self::ensureScheduled(ScheduledScanSettings::fromWordPress());
+            }
         } catch (\Throwable $error) {
             $this->safeLog('warning', 'scan.reschedule_failed', [
                 'scan_type' => $type,
@@ -586,8 +680,13 @@ final class ScheduledScanRunner
         ];
         $batches = 0;
 
-        while ($batches < self::PROGRESS_MAX_BATCHES_PER_RUN && (microtime(true) - $started) < self::PROGRESS_MAX_SECONDS_PER_RUN) {
-            $result = $this->scanner->runProgressiveScanBatch($scanId);
+        while ($batches < self::PROGRESS_MAX_BATCHES_PER_RUN) {
+            // The last batch gets only the time that is left. Below two seconds it could not do useful work.
+            $left = (int) floor(self::PROGRESS_MAX_SECONDS_PER_RUN - (microtime(true) - $started));
+            if ($left < 2) {
+                break;
+            }
+            $result = $this->scanner->runProgressiveScanBatch($scanId, LocalScanner::PROGRESSIVE_BATCH_FILES, min(LocalScanner::PROGRESSIVE_BATCH_SECONDS, $left), LocalScanner::DATABASE_BATCH_SECONDS);
             $batches++;
             if ((string) ($result['status'] ?? '') !== 'running') {
                 break;

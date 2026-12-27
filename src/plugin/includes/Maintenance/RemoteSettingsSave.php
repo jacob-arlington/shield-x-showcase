@@ -355,6 +355,10 @@ final class RemoteSettingsSave
 
     private static function recordJob(string $id, int $userId, string $mode, array $extra = [], ?callable $prepare = null): void
     {
+        $sharedError = self::sharedFilesError($mode, $extra, $userId);
+        if ($sharedError !== '') {
+            throw new \RuntimeException(esc_html($sharedError));
+        }
         $jobs = self::jobs();
         if ($jobs->start(self::TYPE, $id, $extra + ['phase' => 'upload', 'user_id' => $userId, 'mode' => $mode]) === []) {
             throw new \RuntimeException('The backup job could not be recorded.');
@@ -469,6 +473,10 @@ final class RemoteSettingsSave
             }
             if (!self::authorized((int) $state['user_id']) || !RestorePointSettings::fromWordPress()->enabled()) {
                 throw new \RuntimeException('The queued change was cancelled because its authorization or backup policy changed.');
+            }
+            $sharedError = self::sharedFilesError($mode, $state, (int) $state['user_id']);
+            if ($sharedError !== '') {
+                throw new \RuntimeException(esc_html($sharedError));
             }
             $remote = BackupStorageManager::requiredNativeUpdateStorage();
             if (!empty($state['file_stream'])) {
@@ -1293,6 +1301,19 @@ final class RemoteSettingsSave
     {
         $capability = defined('SHIELDX_MANAGE_CAPABILITY') ? (string) SHIELDX_MANAGE_CAPABILITY : 'manage_options';
         return $userId > 0 && user_can($userId, $capability);
+    }
+
+    /** A queued job can be older than this check, so it runs again before every step. */
+    private static function sharedFilesError(string $mode, array $context, int $userId): string
+    {
+        // These change only the options or tables of one site. Database repairs check their own table.
+        $siteOnly = $mode === self::MODE || $mode === RestorePointManager::DATABASE_REPAIR
+            || ($mode === RestorePointManager::HARDENING_FILES && ($context['file_kinds'] ?? null) === [])
+            || ($mode === RestorePointManager::SETTINGS_IMPORT && ($context['file_kinds'] ?? null) === [] && !empty($context['modules'])
+                && array_intersect((array) $context['modules'], SettingsPortability::SHARED_MODULES) === [])
+            || ($mode === self::TRUST_BATCH && !empty($context['refresh_review']));
+
+        return $siteOnly ? '' : BackupScope::sharedFilesError($userId);
     }
 
     private static function schedule(string $id): void

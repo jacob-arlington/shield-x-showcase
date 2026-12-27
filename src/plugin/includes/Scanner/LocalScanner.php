@@ -21,8 +21,13 @@ final class LocalScanner
 {
     private const MAX_CONTENT_BYTES = 262144;
     private const MAX_CONTENT_BYTES_PER_RUN = 16777216;
-    private const PROGRESSIVE_BATCH_FILES = 400;
-    private const PROGRESSIVE_BATCH_SECONDS = 8;
+    public const PROGRESSIVE_BATCH_FILES = 400;
+    public const PROGRESSIVE_BATCH_SECONDS = 8;
+    /** Database pages are cheap, so one scheduled batch reads several. The limit keeps each burst short for visitors. */
+    public const DATABASE_BATCH_SECONDS = 4.0;
+    /** Time kept for saving the checkpoint. */
+    private const CHECKPOINT_RESERVE_SECONDS = 0.35;
+    private const PACKAGE_ATTEMPTS = 2;
     private const PROGRESSIVE_SHADOW_BATCH_FILES = 5000;
     private const PROGRESSIVE_CHUNK_FILES = 50;
     private const PROGRESSIVE_SHADOW_CHUNK_FILES = 1000;
@@ -82,6 +87,12 @@ final class LocalScanner
 
     /** @var PluginFileVerifier|null */
     private $pluginVerifier;
+
+    /** @var array<string,int>|null Official packages this scan already tried to download. Null: download when a file needs it. */
+    private $packageAttempts;
+
+    /** @var array{key:string,path:string}|null Package that the next batch must download before it checks this file. */
+    private $wantedPackage;
 
     /** @var FileTypeSettings */
     private $fileTypes;
@@ -460,7 +471,7 @@ final class LocalScanner
     /**
      * @return array<string,mixed>
      */
-    public function runProgressiveScanBatch(string $scanId, int $batchFiles = self::PROGRESSIVE_BATCH_FILES, int $maxSeconds = self::PROGRESSIVE_BATCH_SECONDS): array
+    public function runProgressiveScanBatch(string $scanId, int $batchFiles = self::PROGRESSIVE_BATCH_FILES, int $maxSeconds = self::PROGRESSIVE_BATCH_SECONDS, float $databaseSeconds = 0.0): array
     {
         $wouldBlock = 0;
         $lock = $this->lockScanJob($scanId, $wouldBlock);
@@ -472,8 +483,9 @@ final class LocalScanner
         }
 
         try {
-            return $this->runLockedProgressiveScanBatch($scanId, $batchFiles, $maxSeconds);
+            return $this->runLockedProgressiveScanBatch($scanId, $batchFiles, $maxSeconds, $databaseSeconds);
         } finally {
+            $this->packageAttempts = null;
             $this->scanResults = null;
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -481,7 +493,7 @@ final class LocalScanner
     }
 
     /** @return array<string,mixed> */
-    private function runLockedProgressiveScanBatch(string $scanId, int $batchFiles, int $maxSeconds): array
+    private function runLockedProgressiveScanBatch(string $scanId, int $batchFiles, int $maxSeconds, float $databaseSeconds): array
     {
         // Progressive authenticated workers stream every text file. The
         // invocation budget protects responsiveness and is not a total-work
@@ -547,6 +559,15 @@ final class LocalScanner
                 }
             }
 
+            $this->wantedPackage = null;
+            $this->packageAttempts = $shadowMode ? null : array_map('intval', (array) ($job['package_attempts'] ?? []));
+            if (!$shadowMode && !empty($job['wanted_package']) && is_array($job['wanted_package'])) {
+                return $this->publicProgressiveState($this->downloadWantedPackage($job));
+            }
+            if ($this->coreVerifier && ($this->packageAttempts[$this->coreVerifier->packageKey()] ?? 0) >= self::PACKAGE_ATTEMPTS) {
+                $this->coreVerifier->useSavedHashesOnly();
+            }
+
             $files = !empty($job['files_durable'])
                 ? $this->readDurableProgressiveJobFiles((string) ($job['scan_id'] ?? ''))
                 : (isset($job['files']) && is_array($job['files']) ? array_values(array_map('strval', $job['files'])) : []);
@@ -606,6 +627,13 @@ final class LocalScanner
                     if ($streamPending === null && $inputProcessed >= count($chunk)) {
                         unset($job['stream_resume']);
                     }
+                    if ($this->wantedPackage !== null) {
+                        $job['wanted_package'] = $this->wantedPackage;
+                        // A file that was partly read continues at the same place after the download.
+                        if (isset($streamOffsets[$this->wantedPackage['path']])) {
+                            $job['stream_resume'] = $streamOffsets[$this->wantedPackage['path']];
+                        }
+                    }
                     break;
                 }
 
@@ -641,37 +669,43 @@ final class LocalScanner
                     $databaseState = !empty($job['database_state']) && is_array($job['database_state'])
                         ? $job['database_state']
                         : $databaseEngine->start($depth);
-                    $databaseStep = $databaseEngine->step($databaseState, ProgressiveDatabaseScanner::BATCH_SIZE, $started + $maxSeconds);
-                    $job['database_state'] = $databaseStep['state'];
-                    $aggregate = $this->mergeProgressiveDatabaseBatch($aggregate, $databaseStep['batch'], $depth);
-                    $job['aggregate'] = $aggregate;
+                    // Without a database budget one page is read, so that the screen can show progress.
+                    $databaseDeadline = $databaseSeconds > 0
+                        ? min($started + $maxSeconds, microtime(true) + $databaseSeconds) - self::CHECKPOINT_RESERVE_SECONDS
+                        : $started + $maxSeconds;
+                    while (true) {
+                        $databaseStep = $databaseEngine->step($databaseState, ProgressiveDatabaseScanner::BATCH_SIZE, $databaseDeadline);
+                        $databaseState = $databaseStep['state'];
+                        $databaseStatus = (string) ($databaseState['status'] ?? 'failed');
+                        if ($databaseStatus === 'failed') {
+                            // The failed step is not in the checkpoint, so a retry repeats only this step.
+                            throw new TemporaryScanFailure((string) ($databaseState['error'] ?? 'Database scan failed.'));
+                        }
+                        $job['database_state'] = $databaseState;
+                        $aggregate = $this->mergeProgressiveDatabaseBatch($aggregate, $databaseStep['batch'], $depth);
+                        $job['aggregate'] = $aggregate;
 
-                    $completedPhase = (string) ($databaseStep['completed_phase'] ?? '');
-                    if ($completedPhase !== '' && $depth === 'deep') {
-                        $job['completed_database_prefixes'] = array_values(array_unique(array_merge(
-                            (array) ($job['completed_database_prefixes'] ?? []),
-                            $this->databasePhasePrefixes($completedPhase)
-                        )));
+                        $completedPhase = (string) ($databaseStep['completed_phase'] ?? '');
+                        if ($completedPhase !== '' && $depth === 'deep') {
+                            $job['completed_database_prefixes'] = array_values(array_unique(array_merge(
+                                (array) ($job['completed_database_prefixes'] ?? []),
+                                $this->databasePhasePrefixes($completedPhase)
+                            )));
+                        }
+                        $job['database_done'] = in_array($databaseStatus, ['completed', 'partial'], true);
+                        if ($job['database_done'] || $databaseSeconds <= 0 || microtime(true) >= $databaseDeadline) {
+                            break;
+                        }
+                        // Save each page before the next one is read: a stopped request or a failed page loses nothing.
+                        $this->noteUnsavedWork($job);
+                        $this->writeScanJob($job);
                     }
-
-                    $databaseStatus = (string) ($job['database_state']['status'] ?? 'failed');
-                    if ($databaseStatus === 'failed') {
-                        // The failed step is not in the checkpoint, so a retry repeats it.
-                        throw new TemporaryScanFailure((string) ($job['database_state']['error'] ?? 'Database scan failed.'));
-                    }
-                    $job['database_done'] = in_array($databaseStatus, ['completed', 'partial'], true);
                 } else {
                     $job['database_done'] = true;
                 }
             }
 
-            if ($this->unsavedFindings > 0) {
-                $job['unsaved_findings'] = $this->unsavedFindings;
-                $job['unsaved_path'] = $this->unsavedPath;
-            }
-            if ($this->shadowCopiesSkipped) {
-                $job['shadow_copies_skipped'] = true;
-            }
+            $this->noteUnsavedWork($job);
 
             if ($cursor >= $total && !empty($job['database_done'])) {
                 $resolution = $this->repository->resolveScannerIssuesFromResults(
@@ -780,6 +814,99 @@ final class LocalScanner
             $this->resumableJobs->fail('scan', $scanId, (string) ($job['error'] ?? 'Scan failed.'));
 
             return $this->publicProgressiveState($job);
+        }
+    }
+
+    /** @param array<string,mixed> $job */
+    private function noteUnsavedWork(array &$job): void
+    {
+        if ($this->unsavedFindings > 0) {
+            $job['unsaved_findings'] = $this->unsavedFindings;
+            $job['unsaved_path'] = $this->unsavedPath;
+        }
+        if ($this->shadowCopiesSkipped) {
+            $job['shadow_copies_skipped'] = true;
+        }
+    }
+
+    /**
+     * Download one official package in a batch of its own, so that a slow download never holds up checked files.
+     * The attempt is saved first: a server that stops the download must not stop every later batch in the same way.
+     *
+     * @param array<string,mixed> $job
+     * @return array<string,mixed>
+     */
+    private function downloadWantedPackage(array $job): array
+    {
+        $key = (string) ($job['wanted_package']['key'] ?? '');
+        $path = (string) ($job['wanted_package']['path'] ?? '');
+        $core = strpos($key, 'core:') === 0;
+        if ($core && (!$this->coreVerifier || $key !== $this->coreVerifier->packageKey())) {
+            // WordPress was updated since the last batch. The file check asks for the new package.
+            unset($job['wanted_package']);
+            $job['updated_at'] = gmdate('c');
+            $this->writeScanJob($job);
+            $this->checkpointResumableScan($job);
+
+            return $job;
+        }
+        $job['package_attempts'] = (array) ($job['package_attempts'] ?? []);
+        $job['package_attempts'][$key] = (int) ($job['package_attempts'][$key] ?? 0) + 1;
+        unset($job['wanted_package']);
+        $job['batches'] = (int) ($job['batches'] ?? 0) + 1;
+        $job['updated_at'] = gmdate('c');
+        $this->writeScanJob($job);
+        try {
+            if ($core) {
+                $this->coreVerifier->prepareRelease();
+            } elseif ($this->pluginVerifier) {
+                $this->pluginVerifier->refreshHashesFor($path);
+            }
+        } catch (\Throwable $error) {
+            // Without the package its files are scanned by content and reported as not verified.
+            unset($error);
+        }
+        // An answer, good or bad, is final for this scan. Only a stopped request may try once more.
+        $job['package_attempts'][$key] = self::PACKAGE_ATTEMPTS;
+        $job['updated_at'] = gmdate('c');
+        $this->writeScanJob($job);
+        $this->checkpointResumableScan($job);
+
+        return $job;
+    }
+
+    /** Whether this file has to wait until the next batch has downloaded its official package. */
+    private function waitsForPackage(string $path): bool
+    {
+        if ($this->packageAttempts === null) {
+            return false;
+        }
+        $key = '';
+        try {
+            if ($this->coreVerifier && $this->coreVerifier->needsDownload($path)) {
+                $key = $this->coreVerifier->packageKey();
+            } elseif ($this->pluginVerifier) {
+                $key = $this->pluginVerifier->downloadNeededFor($path);
+            }
+        } catch (\Throwable $error) {
+            return false;
+        }
+        if ($key === '' || ($this->packageAttempts[$key] ?? 0) >= self::PACKAGE_ATTEMPTS) {
+            return false;
+        }
+        $this->wantedPackage = ['key' => $key, 'path' => $path];
+
+        return true;
+    }
+
+    /** Free the shadow index after the last batch of a scheduled run. Later jobs of the same process need the memory. */
+    public function releaseMemory(): void
+    {
+        if ($this->shadowCopies) {
+            $this->shadowCopies->releaseMemory();
+        }
+        if (function_exists('gc_mem_caches')) {
+            gc_mem_caches();
         }
     }
 
@@ -2413,6 +2540,11 @@ final class LocalScanner
                 $addFileBytes($file);
                 $inputProcessed = $fileIndex + 1;
                 continue;
+            }
+
+            if ($this->waitsForPackage($path)) {
+                $timeLimited = true;
+                break;
             }
 
             if (is_array($known) && $knownHash !== '') {

@@ -21,6 +21,9 @@ final class ScannerRemediationTest extends TestCase
 
     protected function setUp(): void
     {
+        if (!function_exists('get_userdata')) {
+            eval('function get_userdata($id) { return (object) ["ID" => $id, "allcaps" => ["edit_plugins" => true, "edit_themes" => true]]; }');
+        }
         $_REQUEST['_wpnonce'] = 'valid-scanner-nonce';
         $GLOBALS['shieldx_test_current_user_can'] = true;
         $GLOBALS['shieldx_test_valid_nonces'] = [

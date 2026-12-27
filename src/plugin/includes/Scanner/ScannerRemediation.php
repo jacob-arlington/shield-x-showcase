@@ -9,6 +9,7 @@ defined('ABSPATH') || exit;
 // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_mkdir,WordPress.WP.AlternativeFunctions.rename_rename,WordPress.WP.AlternativeFunctions.unlink_unlink,WordPress.WP.I18n.NonSingularStringLiteralText -- Malware remediation needs controlled quarantine/restore filesystem moves under SHIELD-X storage after admin approval.
 
 use ShieldX\Maintenance\FileShadowCopyManager;
+use ShieldX\Maintenance\BackupScope;
 use ShieldX\Maintenance\BackupStorageManager;
 use ShieldX\Maintenance\ConfigCleanupBackup;
 use ShieldX\Maintenance\QuarantineBackup;
@@ -179,7 +180,7 @@ final class ScannerRemediation
      */
     public function quarantine(string $threatId, int $userId = 0, string $nonceAction = 'shieldx_quarantine_scan_issue', string $nonce = '', string $expectedHash = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError);
         }
@@ -330,7 +331,7 @@ final class ScannerRemediation
      */
     public function restore(string $threatId, int $userId = 0, string $nonceAction = 'shieldx_restore_quarantined_issue', string $nonce = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError);
         }
@@ -520,7 +521,7 @@ final class ScannerRemediation
      */
     public function repairHtaccess(int $userId = 0, string $nonceAction = 'shieldx_repair_htaccess', string $nonce = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError, '.htaccess');
         }
@@ -604,7 +605,7 @@ final class ScannerRemediation
      */
     public function trustCurrentFile(string $path, int $userId = 0, string $nonceAction = 'shieldx_trust_scanner_file', string $nonce = '', string $expectedHash = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError, $path);
         }
@@ -646,7 +647,7 @@ final class ScannerRemediation
      */
     public function acknowledgeMissingFile(string $path, int $userId = 0, string $nonceAction = 'shieldx_confirm_shadow_copy', string $nonce = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError, $path);
         }
@@ -672,7 +673,7 @@ final class ScannerRemediation
      */
     public function trustCurrentFiles(array $paths, int $userId = 0, string $nonceAction = 'shieldx_confirm_shadow_session', string $nonce = '', bool $acknowledgeMissing = false, array $reviewedHashes = [], string $scanId = '', array $reviewedStates = []): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError, '', [
                 'confirmed_count' => 0,
@@ -942,7 +943,7 @@ final class ScannerRemediation
      */
     public function cleanupProtectedConfig(string $path, array $selectedLines, int $userId = 0, string $nonceAction = 'shieldx_cleanup_config_file', string $nonce = '', string $expectedHash = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError, $path);
         }
@@ -1045,7 +1046,7 @@ final class ScannerRemediation
      */
     public function replaceCurrentTextFile(string $path, string $expectedHash, string $replacement, int $userId = 0, string $nonceAction = 'shieldx_save_compared_plugin_file', string $nonce = ''): array
     {
-        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+        $guardError = $this->sharedFilesGuard($nonceAction, $nonce);
         if ($guardError !== '') {
             return $this->result(false, $guardError, $path);
         }
@@ -1058,6 +1059,10 @@ final class ScannerRemediation
         $source = $this->existingFilePath($path);
         if ($path === '' || $source === '') {
             return $this->result(false, $this->text('The selected file could not be found for editing.'), $path);
+        }
+        $editError = self::fileEditError($path, $userId);
+        if ($editError !== '') {
+            return $this->result(false, $editError, $path);
         }
 
         $expectedHash = strtolower(trim($expectedHash));
@@ -1338,6 +1343,42 @@ final class ScannerRemediation
         return current_user_can($capability)
             ? ''
             : $this->text('Administrator permission is required for scanner remediation.');
+    }
+
+    /** Plugins, themes, WordPress and server files are shared by every site of a network. */
+    private function sharedFilesGuard(string $nonceAction, string $nonce = ''): string
+    {
+        $guardError = $this->adminWriteGuard($nonceAction, $nonce);
+
+        return $guardError !== '' ? $guardError : BackupScope::sharedFilesError();
+    }
+
+    /**
+     * Why a user may not write edited or AI-made text into this file. Empty when it is allowed. Without a user id this
+     * checks the current user. Quarantine and official restores do not need this.
+     *
+     * SHIELD-X turns the WordPress file editor off by default with DISALLOW_FILE_EDIT. That takes edit_plugins away from
+     * everyone in current_user_can(), so this reads the rights of the role instead: the reviewed editor makes a backup and
+     * checks the exact file, and it stays available.
+     */
+    public static function fileEditError(string $path, int $userId = 0): string
+    {
+        if ($userId <= 0 && function_exists('get_current_user_id')) {
+            $userId = (int) get_current_user_id();
+        }
+        $shared = BackupScope::sharedFilesError($userId);
+        if ($shared !== '') {
+            return $shared;
+        }
+        if ($userId > 0 && BackupScope::multisite()) {
+            return '';
+        }
+        $user = $userId > 0 && function_exists('get_userdata') ? get_userdata($userId) : null;
+        $theme = strpos(WordPressPaths::corePath($path), 'wp-content/themes/') === 0;
+
+        return is_object($user) && !empty($user->allcaps[$theme ? 'edit_themes' : 'edit_plugins'])
+            ? ''
+            : __('Your user role does not have permission to edit plugin and theme files, so the file was not changed.', 'xerotact-shield-x-security');
     }
 
     private function adminWriteGuard(string $nonceAction, string $nonce = ''): string

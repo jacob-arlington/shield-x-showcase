@@ -46,7 +46,24 @@
         while (Math.abs(n) >= 1024 && unit < 4) { n /= 1024; unit++; }
         return n.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['B','KB','MB','GB','TB'][unit];
     }
-    const when = n => n ? new Date(n * 1000).toLocaleString() : '—';
+    // Every time on this page is in the time zone of the site, like the times that PHP prints.
+    let zone = 'UTC';
+    function siteDate(n) {
+        const offset = zone.match(/^([+-])(\d\d):(\d\d)$/);
+        const shift = offset ? (offset[1] === '-' ? -1 : 1) * (offset[2] * 60 + Number(offset[3])) * 60 : 0;
+        const format = timeZone => Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+            timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit'
+        }).formatToParts(new Date((n + shift) * 1000)).map(p => [p.type, p.value]));
+        let p;
+        try { p = format(offset ? 'UTC' : zone); } catch (e) { p = format('UTC'); }
+        return p.year.padStart(4, '0') + '-' + p.month + '-' + p.day + ' ' + p.hour + ':' + p.minute + ':' + p.second;
+    }
+    const when = n => n ? siteDate(Number(n)) : '—';
+    // Dates of database records arrive as UTC text.
+    function whenRecord(text) {
+        const stamp = Date.parse(String(text || '').replace(' ', 'T') + 'Z');
+        return Number.isNaN(stamp) ? (text || '—') : siteDate(stamp / 1000);
+    }
     const el = (tag, text, cls) => {
         const node = document.createElement(tag);
         if (text !== undefined) node.textContent = text;
@@ -105,6 +122,7 @@
     function init(root) {
         if (root.dataset.loaded) return;
         root.dataset.loaded = '1';
+        zone = root.dataset.timezone || 'UTC';
         const files = root.parentNode.querySelector('[data-sx-clean-files]');
         let filesEdited = false;
         if (files) {
@@ -113,7 +131,7 @@
         }
         const hash = location.hash.slice(1);
         let tab = Object.hasOwnProperty.call(tabs, hash) ? hash :
-            (/shieldx_(log|temp|rotation)/.test(location.search) ? 'files' : 'overview');
+            (/shieldx_(log|temp|rotation|settings)/.test(location.search) ? 'files' : 'overview');
         let status, job, report, preview, running = false, error = '', message = '', recordPage = null;
         let search = '', historyFilter = '', detailPart = 0, previousParts = [];
         let draft = null, fromDate = '', toDate = '', recordsOpen = false, staleTimer;
@@ -246,7 +264,20 @@
                 await advance('start', {...rules,scope:tab==='overview'?'all':'database'});
             });
         }
+        const focusable = 'button, a[href], input, select, textarea, summary';
+        const focusName = node => [node.tagName, node.type || '', node.name || '', node.getAttribute('aria-label') || (node.closest('label') || node).textContent].join('|');
+        // Drawing the page again removes the control that has the focus. Put the focus on its new copy.
         function render() {
+            const focused = root.contains(document.activeElement) ? document.activeElement : null;
+            const name = focused && focusName(focused);
+            const same = () => [...root.querySelectorAll(focusable)].filter(node => focusName(node) === name);
+            const position = focused ? same().indexOf(focused) : -1;
+            draw();
+            if (!focused || root.contains(document.activeElement)) return;
+            const target = same()[position];
+            (target && !target.disabled ? target : nav.querySelector('[aria-current]') || nav.querySelector('button'))?.focus({preventScroll: true});
+        }
+        function draw() {
             clearTimeout(staleTimer);
             header.replaceChildren();
             notices.replaceChildren();
@@ -509,11 +540,11 @@
                     preview=null;render();
                 },!!preview || !canClean() || !p.eligible || groups.has(group)),
                 p.type, builder && p.count>=50 ? add(el('div'),num(p.count),badge('review',__('Long history', 'xerotact-shield-x-security'))) : num(p.count),num(p.count-p.eligible),num(p.eligible),bytes(p.bytes),bytes(p.meta),
-                bytes(p.saving),p.modified||'—',p.oldest||'—'
+                bytes(p.saving),whenRecord(p.modified),whenRecord(p.oldest)
             ]);
             body.append(panel(builder?__('Elementor history', 'xerotact-shield-x-security'):__('Post and page history', 'xerotact-shield-x-security'),controls,
                 builder && rows.some(p=>p.count>=50) ? note(__('For pages with 50 or more revisions, sort by largest savings and review eligible versions. Protected history stays in place.', 'xerotact-shield-x-security')) : '',
-                note(__('Select pages individually or uncheck the whole category in Overview. Dates are UTC.', 'xerotact-shield-x-security')),
+                note(__('Select pages individually or uncheck the whole category in Overview. Dates are in the time zone of this site.', 'xerotact-shield-x-security')),
                 data.length ? table([__('Page', 'xerotact-shield-x-security'),__('Type', 'xerotact-shield-x-security'),__('Revisions', 'xerotact-shield-x-security'),__('Protected', 'xerotact-shield-x-security'),__('Eligible', 'xerotact-shield-x-security'),__('Size', 'xerotact-shield-x-security'),__('Metadata', 'xerotact-shield-x-security'),__('Saving', 'xerotact-shield-x-security'),__('Modified', 'xerotact-shield-x-security'),__('Oldest eligible', 'xerotact-shield-x-security')],data) : note(__('No matching pages.', 'xerotact-shield-x-security'))));
         }
         function sizeWarning(count,saving) {
@@ -581,14 +612,14 @@
             const selectedPages = report.pages.filter(p=>p.eligible && (groups.has(p.group)||pages.has(p.id)));
             const list = el('details');
             list.append(el('summary',__('Pages in the original selection', 'xerotact-shield-x-security')+' · '+num(selectedPages.length)));
-            if(selectedPages.length) list.append(table([__('Page', 'xerotact-shield-x-security'),__('Eligible', 'xerotact-shield-x-security'),__('Oldest eligible UTC', 'xerotact-shield-x-security'),__('Saving', 'xerotact-shield-x-security')],
-                selectedPages.map(p=>[p.title+' #'+p.id,num(p.eligible),p.oldest,bytes(p.saving)])));
+            if(selectedPages.length) list.append(table([__('Page', 'xerotact-shield-x-security'),__('Eligible', 'xerotact-shield-x-security'),__('Oldest eligible', 'xerotact-shield-x-security'),__('Saving', 'xerotact-shield-x-security')],
+                selectedPages.map(p=>[p.title+' #'+p.id,num(p.eligible),whenRecord(p.oldest),bytes(p.saving)])));
             const records = el('details');
             records.append(el('summary', __('Inspect selected records', 'xerotact-shield-x-security')),
                 note(__('Uncheck records to keep them, or clear all batches and check just the records to remove. Every change resets approval.', 'xerotact-shield-x-security')),
                 line(button(__('Clear all records', 'xerotact-shield-x-security'),()=>refine('clear'))),detailNav,
-                preview.details?.length ? table([__('Record', 'xerotact-shield-x-security'),__('Page', 'xerotact-shield-x-security'),__('Date UTC', 'xerotact-shield-x-security'),__('Logical size', 'xerotact-shield-x-security')],
-                    preview.details.map(r=>[checkbox(labels[r.group]+' #'+r.id,r.selected,()=>refine(r.key),running),r.parent ? r.title+' #'+r.parent : '—',r.date||'—',bytes(r.bytes)])) :
+                preview.details?.length ? table([__('Record', 'xerotact-shield-x-security'),__('Page', 'xerotact-shield-x-security'),__('Date', 'xerotact-shield-x-security'),__('Logical size', 'xerotact-shield-x-security')],
+                    preview.details.map(r=>[checkbox(labels[r.group]+' #'+r.id,r.selected,()=>refine(r.key),running),r.parent ? r.title+' #'+r.parent : '—',whenRecord(r.date),bytes(r.bytes)])) :
                     note(__('No selection in this scan batch.', 'xerotact-shield-x-security')));
             records.open=recordsOpen || previousParts.length>0;
             const selected=Object.values(preview.selection);
@@ -764,7 +795,7 @@
         function insights() {
             const {tables,autoload,largest,counts,drafts,sessions,actions} = report.info;
             const link = (text,url)=>{const a=el('a',text);a.href=url;return a;};
-            const stats = data => num(data.items)+' · '+bytes(data.bytes)+' · '+__('Oldest UTC', 'xerotact-shield-x-security')+' '+(data.oldest||'—');
+            const stats = data => num(data.items)+' · '+bytes(data.bytes)+' · '+__('Oldest', 'xerotact-shield-x-security')+' '+whenRecord(data.oldest);
             body.append(panel(__('Autoloaded options', 'xerotact-shield-x-security'),line(el('strong',bytes(autoload.bytes)),note(__('Site Health threshold', 'xerotact-shield-x-security')+' '+bytes(autoload.threshold)),link(__('Site Health', 'xerotact-shield-x-security'),status.health)),
                 note(Number(autoload.bytes)>=autoload.threshold?__('Review large settings with the plugin owner.', 'xerotact-shield-x-security'):__('Within the Site Health threshold.', 'xerotact-shield-x-security')),
                 table([__('Largest options', 'xerotact-shield-x-security'),__('Likely owner', 'xerotact-shield-x-security'),__('Size', 'xerotact-shield-x-security')],largest.map(o=>[o.name,o.owner,bytes(o.bytes)]))),
@@ -957,8 +988,7 @@
                 const filters={...entry,scheduled:s.scheduled,failed:s.results?.failed || s.deletedResults?.failed || errors[s.health],
                     quarantined:s.phase==='quarantined'};
                 if ((historyFilter && !filters[historyFilter]) || ![s.job_id,when(s.started),labels[s.phase]].join(' ').toLowerCase().includes(search)) return;
-                const date=new Date(s.started*1000);
-                const local=new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,10);
+                const local=when(s.started).slice(0,10);
                 if ((fromDate && local<fromDate) || (toDate && local>toDate)) return;
                 rows.push(s);
                 matches++;
@@ -1001,8 +1031,8 @@
                     (s.health==='checking' ? num(s.healthPart)+' / '+num(s.packets) : when(s.healthAt))));
                 if (recoverable && !errors[s.health] && recordPage?.job_id === s.job_id) {
                     const p=recordPage;
-                    card.append(table([__('Record', 'xerotact-shield-x-security'),__('Parent', 'xerotact-shield-x-security'),__('Date UTC', 'xerotact-shield-x-security'),__('Action', 'xerotact-shield-x-security')],p.records.map(r=>[
-                        labels[r.group]+' #'+r.id, r.parent, r.date,button(__('Restore', 'xerotact-shield-x-security'),()=>restore(s,r.key))
+                    card.append(table([__('Record', 'xerotact-shield-x-security'),__('Parent', 'xerotact-shield-x-security'),__('Date', 'xerotact-shield-x-security'),__('Action', 'xerotact-shield-x-security')],p.records.map(r=>[
+                        labels[r.group]+' #'+r.id, r.parent, whenRecord(r.date),button(__('Restore', 'xerotact-shield-x-security'),()=>restore(s,r.key))
                     ])));
                     if (!p.records.length) card.append(note(__('No recoverable records in this batch.', 'xerotact-shield-x-security')));
                     if (p.number) card.append(button(__('Previous', 'xerotact-shield-x-security'),()=>records(p.number-1)));

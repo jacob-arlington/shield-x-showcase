@@ -479,6 +479,11 @@ final class AdminPageLoader
         $this->page()->ajaxAdminPageContent();
     }
 
+    public function ajaxCheckSettingsRevision(): void
+    {
+        $this->page()->ajaxCheckSettingsRevision();
+    }
+
     public function ajaxOverviewCardVisibility(): void
     {
         $this->page()->ajaxOverviewCardVisibility();

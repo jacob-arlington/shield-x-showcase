@@ -233,14 +233,9 @@ final class NativePackageCapture
                     throw new \RuntimeException('The package backup checkpoint could not be saved.');
                 }
             }
-            if (($state['status'] ?? '') === 'completed') {
-                if ($zip) {
-                    if ($service->discardZipWorkspace($id, $end)) {
-                        delete_option($state['binding']);
-                    }
-                } elseif (BackupStorageSettings::fromWordPress()->usesGoogle()) {
-                    NativeUpdateRemoteBackup::queueStreamed(NativePackageRestore::publish($id), $id);
-                }
+            if (($state['status'] ?? '') === 'completed' && $zip && $service->discardZipWorkspace($id, $end)) {
+                NativeUpdateRemoteBackup::queue(NativePackageRestore::linkedPoint($id), RestorePointManager::PACKAGE_UPDATE);
+                delete_option($state['binding']);
             }
         } catch (\Throwable $error) {
             $service->jobs->fail(self::TYPE, $id, $error->getMessage());

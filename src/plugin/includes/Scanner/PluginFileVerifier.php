@@ -504,23 +504,11 @@ final class PluginFileVerifier
      */
     private function currentEntry(array $entry, array $plugin): array
     {
-        $file = (string) ($plugin['plugin_file'] ?? '');
-        $version = (string) ($plugin['version'] ?? '');
-        if (($entry['source'] ?? '') !== 'wordpress.org' || empty($entry['hashes']) || $version === ''
-            || (string) ($entry['version'] ?? '') === $version || isset($this->refreshedPlugins[$file])) {
+        $retryKey = $this->refreshKey($entry, $plugin);
+        if ($retryKey === '') {
             return $entry;
         }
-        // Scheduled and command-line scans have no signed-in administrator.
-        $background = (defined('WP_CLI') && WP_CLI) || (function_exists('wp_doing_cron') && wp_doing_cron());
-        if (!$background && $this->adminReadGuard() !== '') {
-            return $entry;
-        }
-        $this->refreshedPlugins[$file] = true;
-        // A scan runs in many requests. Do not repeat a failed download in each one.
-        $retryKey = 'shieldx_plugin_hashes_retry_' . substr(sha1($file . '|' . $version), 0, 16);
-        if (function_exists('get_transient') && get_transient($retryKey)) {
-            return $entry;
-        }
+        $this->refreshedPlugins[(string) ($plugin['plugin_file'] ?? '')] = true;
         // Set before the download: a server that stops the request must not stop every later scan step in the same way.
         if (function_exists('set_transient')) {
             set_transient($retryKey, 1, 900);
@@ -529,6 +517,56 @@ final class PluginFileVerifier
             return $this->prepareOfficialHashes((string) $plugin['slug'], false);
         } catch (\Throwable $error) {
             return $entry;
+        }
+    }
+
+    /**
+     * Name of the retry timer when an update made the saved hashes useless and a download may start now.
+     *
+     * @param array<string,mixed> $entry
+     * @param array<string,mixed> $plugin
+     */
+    private function refreshKey(array $entry, array $plugin): string
+    {
+        $file = (string) ($plugin['plugin_file'] ?? '');
+        $version = (string) ($plugin['version'] ?? '');
+        if (($entry['source'] ?? '') !== 'wordpress.org' || empty($entry['hashes']) || $version === ''
+            || (string) ($entry['version'] ?? '') === $version || isset($this->refreshedPlugins[$file])) {
+            return '';
+        }
+        // Scheduled and command-line scans have no signed-in administrator.
+        $background = (defined('WP_CLI') && WP_CLI) || (function_exists('wp_doing_cron') && wp_doing_cron());
+        if (!$background && $this->adminReadGuard() !== '') {
+            return '';
+        }
+        // A scan runs in many requests. Do not repeat a failed download in each one.
+        $retryKey = 'shieldx_plugin_hashes_retry_' . substr(sha1($file . '|' . $version), 0, 16);
+
+        return function_exists('get_transient') && get_transient($retryKey) ? '' : $retryKey;
+    }
+
+    /** Key of the plugin package that checking this file would download, or an empty string. */
+    public function downloadNeededFor(string $path): string
+    {
+        $path = $this->sanitizeRelativePath($path);
+        if (!$this->isPluginPath($path)) {
+            return '';
+        }
+        $plugin = $this->installedPluginForPath($this->pluginPath($path));
+        if ($plugin === []) {
+            return '';
+        }
+        $entry = $this->recordFor((array) ($this->readState()['plugins'] ?? []), $plugin);
+
+        return $this->refreshKey($entry, $plugin) === '' ? '' : 'plugin:' . (string) ($plugin['plugin_file'] ?? '') . ':' . (string) ($plugin['version'] ?? '');
+    }
+
+    /** Download the official package for the plugin that owns this file, when its saved hashes are out of date. */
+    public function refreshHashesFor(string $path): void
+    {
+        $plugin = $this->installedPluginForPath($this->pluginPath($this->sanitizeRelativePath($path)));
+        if ($plugin !== []) {
+            $this->currentEntry($this->recordFor((array) ($this->readState()['plugins'] ?? []), $plugin), $plugin);
         }
     }
 
@@ -637,6 +675,7 @@ final class PluginFileVerifier
         $guardError = $nonceAction !== ''
             ? $this->adminWriteGuard($nonceAction, $nonce)
             : $this->adminReadGuard();
+        $guardError = $guardError !== '' ? $guardError : \ShieldX\Maintenance\BackupScope::sharedFilesError();
         if ($guardError !== '') {
             throw new \RuntimeException($guardError);
         }
@@ -732,6 +771,7 @@ final class PluginFileVerifier
         $guardError = $nonceAction !== ''
             ? $this->adminWriteGuard($nonceAction, $nonce)
             : $this->adminReadGuard();
+        $guardError = $guardError !== '' ? $guardError : \ShieldX\Maintenance\BackupScope::sharedFilesError();
         if ($guardError !== '') {
             throw new \RuntimeException($guardError);
         }

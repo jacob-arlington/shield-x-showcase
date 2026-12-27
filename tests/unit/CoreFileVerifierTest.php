@@ -164,6 +164,21 @@ final class CoreFileVerifierTest extends TestCase
             }
         }
         self::assertCount(1, $GLOBALS['shieldx_core_http'], 'One scan must not repeat a failed download for each file.');
+
+        // A new background scan waits for the retry timer instead of using up its own attempts.
+        if (!function_exists('wp_doing_cron')) {
+            eval('function wp_doing_cron() { return !empty($GLOBALS["shieldx_core_cron"]); }');
+        }
+        $GLOBALS['shieldx_core_cron'] = true;
+        self::assertTrue($this->downloadingVerifier()->needsDownload('wp-includes/f1.php'));
+        try {
+            $this->downloadingVerifier()->prepareRelease();
+            self::fail('The download must fail.');
+        } catch (\RuntimeException $error) {
+            self::assertFalse($this->downloadingVerifier()->needsDownload('wp-includes/f1.php'));
+        }
+        $GLOBALS['shieldx_test_transients'] = [];
+        self::assertTrue($this->downloadingVerifier()->needsDownload('wp-includes/f1.php'));
     }
 
     /**

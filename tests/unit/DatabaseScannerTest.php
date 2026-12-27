@@ -704,6 +704,22 @@ final class DatabaseScannerTest extends TestCase
         self::assertStringContainsString('autoload IN', $wpdb->optionSql);
     }
 
+    public function testDeepPageYieldsAtDeadlineAndResumesWithoutLosingRows(): void
+    {
+        $wpdb = new DatabaseScannerFakeWpdb();
+        foreach ([1, 2, 3] as $number) {
+            $wpdb->optionRows[] = ['option_name' => 'widget_' . $number, 'option_value' => 'text', 'autoload' => 'yes'];
+        }
+        $engine = new ProgressiveDatabaseScanner(new DatabaseScanner($wpdb, [1]));
+        $first = $engine->step($engine->start('deep'), 250, microtime(true) - 1);
+        self::assertSame(1, $first['state']['items_scanned']);
+        self::assertSame('widget_1', $first['state']['cursor']);
+        self::assertSame('', $first['completed_phase']);
+        $next = $engine->step($first['state'], 250, microtime(true) + 60);
+        self::assertSame('options', $next['completed_phase']);
+        self::assertSame(3, $next['state']['items_scanned']);
+    }
+
     public function testDeepScannerKeepsErrorAndCancelState(): void
     {
         $wpdb = new DatabaseScannerFakeWpdb();

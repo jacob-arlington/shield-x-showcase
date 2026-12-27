@@ -6,10 +6,14 @@ const adminPassword = process.env.WORDPRESS_ADMIN_PASSWORD || 'password';
 async function loginAsAdmin(page, targetPath) {
   await page.goto('/wp-login.php', { waitUntil: 'domcontentloaded' });
   if (await page.locator('#user_login').count()) {
+    // WordPress moves the cursor to the user name or password shortly after loading. Typing earlier can lose the password.
+    await expect(page.locator('#user_login:focus, #user_pass:focus')).toHaveCount(1);
     await page.locator('#user_login').fill(adminUser);
     await page.locator('#user_pass').fill(adminPassword);
+    await expect(page.locator('#user_pass')).toHaveValue(adminPassword);
     await Promise.all([
-      page.waitForLoadState('domcontentloaded'),
+      // The login page itself is already loaded, so wait until the login has left it.
+      page.waitForURL(url => !url.pathname.endsWith('/wp-login.php'), { waitUntil: 'domcontentloaded' }),
       page.locator('#wp-submit').click(),
     ]);
   }

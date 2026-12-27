@@ -13,6 +13,7 @@ use ShieldX\Security\RateLimitRecoveryMetadata;
 use ShieldX\Security\RateLimitSettings;
 use ShieldX\Core\RequestCache;
 use ShieldX\Security\AuditLogger;
+use ShieldX\Maintenance\BackupScope;
 use ShieldX\Maintenance\BackupStorageSettings;
 use ShieldX\Maintenance\RemoteSettingsSave;
 use ShieldX\Maintenance\RestorePointManager;
@@ -193,6 +194,10 @@ final class DatabaseRemediation
         }
 
         $action = $this->normalizeAction($action);
+        $sharedError = $this->sharedTableError($action);
+        if ($sharedError !== '') {
+            return $this->result(false, $sharedError, (string) ($issue['affected_path'] ?? ''));
+        }
         $allowed = array_column($this->availableActions($issue, $target), 'id');
         if (!in_array($action, $allowed, true)) {
             return $this->result(false, $this->text('This action is not available for that database finding.'), (string) ($issue['affected_path'] ?? ''));
@@ -918,6 +923,10 @@ final class DatabaseRemediation
         if (!$backup) {
             return $this->result(false, $this->text('Database backup was not found or failed integrity verification.'));
         }
+        $sharedError = $this->sharedTableError((string) ($backup['action'] ?? ''));
+        if ($sharedError !== '') {
+            return $this->result(false, $sharedError, (string) ($backup['path'] ?? ''));
+        }
         if (($backup['format'] ?? '') === self::AUTOLOAD_BACKUP_FORMAT) {
             return $this->restoreAutoload($backup, $userId);
         }
@@ -1262,6 +1271,26 @@ final class DatabaseRemediation
      * @return array<int,array{id:string,label:string,tone:string}>
      */
     private function availableActions(array $issue, array $target): array
+    {
+        return array_values(array_filter($this->targetActions($issue, $target), function (array $item): bool {
+            return $this->sharedTableError($item['id']) === '';
+        }));
+    }
+
+    /** All sites of a network share the user tables, so a site administrator must not write there. */
+    private function sharedTableError(string $action): string
+    {
+        return $action === 'flag_admin'
+            ? BackupScope::sharedFilesError(function_exists('get_current_user_id') ? (int) get_current_user_id() : 0)
+            : '';
+    }
+
+    /**
+     * @param array<string,mixed> $issue
+     * @param array<string,string> $target
+     * @return array<int,array{id:string,label:string,tone:string}>
+     */
+    private function targetActions(array $issue, array $target): array
     {
         $ruleId = (string) ($issue['rule_id'] ?? '');
 

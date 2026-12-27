@@ -15,6 +15,7 @@ final class AddonPackageVerifier
     private const MAX_SIGNATURE_BYTES = 2097152;
     private const MAX_PACKAGE_FILES = 10000;
     private const MAX_LEGACY_PACKAGE_BYTES = 268435456;
+    private const MAX_OPENSSL_DIGEST_BYTES = 4194304;
 
     /** @var string */
     private $publicKey;
@@ -22,8 +23,17 @@ final class AddonPackageVerifier
     /** @var array<string,array<string,string>|false> */
     private $verifiedPackages = [];
 
+    /** @var array<string,string> */
+    private $packageErrors = [];
+
+    /** @var array<string,array{0:string,1:string}> File state and digest of the files hashed in this request. */
+    private $fileHashes = [];
+
     /** @var string */
     private $lastError = '';
+
+    /** @var string */
+    private $lastErrorFile = '';
 
     public function __construct(string $publicKey)
     {
@@ -55,9 +65,60 @@ final class AddonPackageVerifier
         return $this->lastError;
     }
 
+    /** The package file the last failed check was about, relative to the package, or an empty string. */
+    public function lastErrorFile(): string
+    {
+        return $this->lastErrorFile;
+    }
+
     public function verifyFile(string $packageDir, string $file): bool
     {
         return $this->checkFile($packageDir, $file, null);
+    }
+
+    /**
+     * Check every file of the signed list, so that an add-on with one damaged or missing file
+     * is not started at all. Files outside the signed list are not looked at: they are never loaded.
+     */
+    public function verifyPackageFiles(string $packageDir): bool
+    {
+        if (!$this->checkFile($packageDir, rtrim($packageDir, '/\\') . '/addon.php', null)) {
+            return false;
+        }
+
+        $package = rtrim(str_replace('\\', '/', (string) realpath($packageDir)), '/');
+        $entries = $this->verifiedPackages['full:' . $package] ?? false;
+        if (!is_array($entries)) {
+            return $this->fail('package_manifest_invalid');
+        }
+
+        $prefix = strlen(basename($package)) + 1;
+        foreach ($entries as $name => $hash) {
+            $relative = substr((string) $name, $prefix);
+            $path = $package . '/' . $relative;
+            if (!is_file($path)) {
+                return $this->fail('package_file_missing', $relative);
+            }
+            if (!$this->checkFile($package, $path, null)) {
+                $this->lastErrorFile = $relative;
+
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Read the signature of a package again, for a package that was replaced while this request ran. */
+    public function forgetPackage(string $packageDir): void
+    {
+        $package = rtrim(str_replace('\\', '/', (string) realpath($packageDir)), '/');
+        unset(
+            $this->verifiedPackages['full:' . $package],
+            $this->verifiedPackages['indexed:' . $package],
+            $this->packageErrors['full:' . $package],
+            $this->packageErrors['indexed:' . $package]
+        );
     }
 
     /** Match a stable scan digest against a signed file list without walking legacy packages. */
@@ -69,6 +130,7 @@ final class AddonPackageVerifier
     private function checkFile(string $packageDir, string $file, ?string $scanHash): bool
     {
         $this->lastError = '';
+        $this->lastErrorFile = '';
         $packageReal = realpath($packageDir);
         $fileReal = realpath($file);
         if (
@@ -103,23 +165,62 @@ final class AddonPackageVerifier
         $cacheKey = ($scanHash === null ? 'full:' : 'indexed:') . $package;
         if (!array_key_exists($cacheKey, $this->verifiedPackages)) {
             $this->verifiedPackages[$cacheKey] = $this->verifyPackage($package, $id, $scanHash === null);
+            $this->packageErrors[$cacheKey] = $this->lastError;
         }
         $entries = $this->verifiedPackages[$cacheKey];
         if (!is_array($entries)) {
-            return false;
+            // Name the reason on every check, not only on the first one of the request.
+            return $this->fail($this->packageErrors[$cacheKey] ?? '');
         }
 
         $entryName = $id . '/' . $relative;
         $expected = (string) ($entries[$entryName] ?? '');
         if ($expected === '') {
-            return $this->fail('package_file_not_signed');
+            return $this->fail('package_file_not_signed', $relative);
         }
-        $actual = $scanHash ?? hash_file('sha256', $fileReal);
+        $actual = $scanHash ?? $this->fileHash($fileReal);
         if (!is_string($actual) || !hash_equals($expected, strtolower($actual))) {
-            return $this->fail('package_file_hash_mismatch');
+            return $this->fail('package_file_hash_mismatch', $relative);
         }
 
         return true;
+    }
+
+    /**
+     * Hash a file once per request. The digest is used again only while the file is provably the same:
+     * same device, inode, size, change time and modification time, read fresh from the disk. A file written
+     * in the last seconds is hashed every time, because a second write could leave these values unchanged.
+     *
+     * @return string|false
+     */
+    private function fileHash(string $path)
+    {
+        $path = str_replace('\\', '/', $path);
+        clearstatcache();
+        $stat = is_file($path) ? stat($path) : false;
+        $state = is_array($stat)
+            ? $stat['dev'] . ':' . $stat['ino'] . ':' . $stat['size'] . ':' . $stat['mtime'] . ':' . $stat['ctime']
+            : '';
+        if ($state !== '' && isset($this->fileHashes[$path]) && $this->fileHashes[$path][0] === $state) {
+            return $this->fileHashes[$path][1];
+        }
+
+        unset($this->fileHashes[$path]);
+        $hash = false;
+        // PHP before 8.4 computes SHA-256 without CPU support. OpenSSL gives the same digest about five times faster there.
+        if (PHP_VERSION_ID < 80400 && is_array($stat) && $stat['size'] <= self::MAX_OPENSSL_DIGEST_BYTES && function_exists('openssl_digest')) {
+            $bytes = file_get_contents($path);
+            $hash = is_string($bytes) ? openssl_digest($bytes, 'sha256') : false;
+            unset($bytes);
+        }
+        if (!is_string($hash) || preg_match('/^[a-f0-9]{64}$/', $hash) !== 1) {
+            $hash = hash_file('sha256', $path);
+        }
+        if (is_string($hash) && is_array($stat) && max((int) $stat['mtime'], (int) $stat['ctime']) < time() - 2) {
+            $this->fileHashes[$path] = [$state, $hash];
+        }
+
+        return $hash;
     }
 
     /** @return array<string,string>|false */
@@ -235,7 +336,7 @@ final class AddonPackageVerifier
                 if ($totalBytes > self::MAX_LEGACY_PACKAGE_BYTES) {
                     return false;
                 }
-                $hash = hash_file('sha256', $fileInfo->getPathname());
+                $hash = $this->fileHash($path);
                 if (!is_string($hash) || $hash === '') {
                     return false;
                 }
@@ -283,9 +384,10 @@ final class AddonPackageVerifier
         return true;
     }
 
-    private function fail(string $error): bool
+    private function fail(string $error, string $file = ''): bool
     {
         $this->lastError = $error;
+        $this->lastErrorFile = $file;
 
         return false;
     }

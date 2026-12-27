@@ -633,7 +633,8 @@ if (!function_exists('wp_mkdir_p')) {
             return (bool) $GLOBALS['shieldx_test_wp_mkdir_p_callback']((string) $target);
         }
 
-        return is_dir($target) || mkdir((string) $target, 0755, true);
+        // Like WordPress: another process may create the folder at the same moment.
+        return is_dir($target) || @mkdir((string) $target, 0755, true) || is_dir($target);
     }
 }
 

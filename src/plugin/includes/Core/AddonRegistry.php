@@ -11,6 +11,7 @@ defined('ABSPATH') || exit;
 use ShieldX\Licensing\LicenseManager;
 use ShieldX\Licensing\LicenseSettings;
 use ShieldX\Storage\FileStorage;
+use ShieldX\Support\ErrorLog;
 use ShieldX\Support\Json;
 
 final class AddonRegistry
@@ -82,6 +83,21 @@ final class AddonRegistry
 
     /** @var AddonPackageVerifier|null */
     private static $packageVerifier;
+
+    /** @var array<string,bool> Signed packages of which every file passed the check in this request. */
+    private static $wholePackages = [];
+
+    /** @var array<string,array{error:string,file:string}> Signed add-ons that were not started, by ID. */
+    private static $packageProblems = [];
+
+    /** @var bool */
+    private static $packageProblemLogPlanned = false;
+
+    /** @var bool The plugin files are being deleted: add-on files load one by one, each checked on its own. */
+    private static $deleting = false;
+
+    /** @var array<string,array{error:string,file:string}> Damaged add-ons that could not be started to clean up, by ID. */
+    private static $notStartedForDeletion = [];
 
     public static function fromWordPress(): self
     {
@@ -255,11 +271,36 @@ final class AddonRegistry
     private function uninstallManifests(): array
     {
         $this->rejected = [];
+        // An add-on with a damaged file must still remove what it installed outside the plugin folders.
+        // From here on its files load one by one, each still checked against the signature on its own.
+        self::$deleting = true;
         // Include disabled modules too: a disabled Recovery module can still
         // leave an installed Early WAF layer that must be removed on uninstall.
         $this->discoverLocalAddons(true);
+        $manifests = $this->registeredManifests();
+        self::$notStartedForDeletion = array_diff_key(self::$packageProblems, $manifests);
 
-        return $this->registeredManifests();
+        return $manifests;
+    }
+
+    /**
+     * Damaged add-ons that could not be started for the deletion, so that they did not clean up.
+     *
+     * @return array<string,array{error:string,file:string}>
+     */
+    public static function notStartedForDeletion(): array
+    {
+        return self::$notStartedForDeletion;
+    }
+
+    /**
+     * Why a signed add-on was not started in this request, or an empty list.
+     *
+     * @return array{error?:string,file?:string}
+     */
+    public static function packageProblem(string $id): array
+    {
+        return self::$packageProblems[$id] ?? [];
     }
 
     /**
@@ -324,6 +365,7 @@ final class AddonRegistry
         }
 
         $manifests = $this->manifests();
+        $rejected = $this->rejected();
         $definitions = $this->moduleDefinitions();
         $disabled = array_fill_keys($this->disabledIds(), true);
         $items = [];
@@ -340,8 +382,40 @@ final class AddonRegistry
                 'updated_at' => $this->fileModifiedAt((string) ($definition['file'] ?? '')),
                 'enabled' => !isset($disabled[$id]),
                 'loaded' => isset($manifests[$id]),
+                'error' => isset($manifests[$id]) || isset($disabled[$id]) ? '' : (string) ($rejected[$id]['error'] ?? ''),
+                'error_file' => isset($manifests[$id]) || isset($disabled[$id]) ? '' : (string) ($rejected[$id]['file'] ?? ''),
                 'path' => '',
                 'can_disable' => isset($disabled[$id]) || $this->canDisableModule($id, $definition),
+                'can_uninstall' => false,
+                'source' => 'private_extension',
+                'source_label' => __('Private extension', 'xerotact-shield-x-security'),
+                'plugin_file' => '',
+            ];
+            $seen[$id] = true;
+        }
+
+        // A signed folder that nobody starts has no entry file to read a name from, or is not in the list.
+        foreach ($rejected as $id => $entry) {
+            $error = (string) ($entry['error'] ?? '');
+            if (isset($seen[$id]) || isset($manifests[$id]) || isset($disabled[$id]) || !in_array($error, ['package_not_listed', 'package_file_missing'], true)) {
+                continue;
+            }
+
+            $file = rtrim($this->companionAddonBaseDir(), '/\\') . '/' . $id . '/addon.php';
+            $headers = $error === 'package_not_listed' ? $this->addonFileHeaders($file) : [];
+            $items[] = [
+                'id' => (string) $id,
+                'name' => (string) ($headers['name'] ?? str_replace('Shieldx ', 'SHIELD-X ', $this->humanizeId((string) $id))),
+                'version' => (string) ($headers['version'] ?? ''),
+                'admin_page' => '',
+                'icon' => (string) ($headers['icon'] ?? 'activity'),
+                'updated_at' => '',
+                'enabled' => true,
+                'loaded' => false,
+                'error' => $error,
+                'error_file' => (string) ($entry['file'] ?? ''),
+                'path' => '',
+                'can_disable' => false,
                 'can_uninstall' => false,
                 'source' => 'private_extension',
                 'source_label' => __('Private extension', 'xerotact-shield-x-security'),
@@ -379,6 +453,73 @@ final class AddonRegistry
         });
 
         return $items;
+    }
+
+    /**
+     * One sentence for each enabled add-on that was not started, for the notices in wp-admin.
+     *
+     * @return array<int,string>
+     */
+    public function problemTexts(): array
+    {
+        if ($this->rejected() === []) {
+            return [];
+        }
+
+        $texts = [];
+        foreach ($this->moduleItems() as $module) {
+            $text = $this->problemText($module);
+            if ($text !== '') {
+                $texts[] = $text;
+            }
+        }
+
+        return $texts;
+    }
+
+    /**
+     * Say in one sentence why an enabled extension was not started.
+     *
+     * @param array<string,mixed> $module
+     */
+    public function problemText(array $module): string
+    {
+        $error = (string) ($module['error'] ?? '');
+        if ($error === '' || empty($module['enabled']) || !empty($module['loaded'])) {
+            return '';
+        }
+
+        $name = (string) ($module['name'] ?? $module['id'] ?? '');
+        $file = (string) ($module['error_file'] ?? '');
+        if ($error === 'requires_newer_shieldx') {
+            /* translators: %s: extension name. */
+            return sprintf(__('%s is switched off: it needs a newer SHIELD-X version. Update SHIELD-X to use it.', 'xerotact-shield-x-security'), $name);
+        }
+        if ($error === 'package_signing_key_unavailable') {
+            /* translators: %s: extension name. */
+            return sprintf(__('%s is switched off: this server cannot check its signature. PHP needs the OpenSSL extension for that.', 'xerotact-shield-x-security'), $name);
+        }
+
+        $repair = __('Install the extension again to repair it. SHIELD-X then starts it again by itself.', 'xerotact-shield-x-security');
+        if ($error === 'package_not_listed') {
+            /* translators: %s: extension name. */
+            return sprintf(__('%s is switched off: it is missing from the list of installed extensions.', 'xerotact-shield-x-security'), $name) . ' ' . $repair;
+        }
+        if ($error === 'package_file_missing' && $file !== '') {
+            /* translators: 1: extension name, 2: file path inside the extension. */
+            return sprintf(__('%1$s is switched off: its file %2$s is missing.', 'xerotact-shield-x-security'), $name, $file) . ' ' . $repair;
+        }
+        if ($file !== '') {
+            /* translators: 1: extension name, 2: file path inside the extension. */
+            return sprintf(__('%1$s is switched off: its file %2$s was changed after the extension was signed.', 'xerotact-shield-x-security'), $name, $file) . ' ' . $repair;
+        }
+        if (strpos($error, 'package_') === 0) {
+            /* translators: %s: extension name. */
+            return sprintf(__('%s is switched off: its signature file is missing or not valid.', 'xerotact-shield-x-security'), $name) . ' ' . $repair;
+        }
+
+        /* translators: 1: extension name, 2: technical reason code. */
+        return sprintf(__('%1$s is switched off: it did not pass the safety check (%2$s).', 'xerotact-shield-x-security'), $name, $error);
     }
 
     private function fileModifiedAt(string $file): string
@@ -574,8 +715,15 @@ final class AddonRegistry
     public function rejected(): array
     {
         $this->manifests();
+        $rejected = $this->rejected;
+        if ($this->runtimeEnabled()) {
+            // The companion loads the add-ons before this registry looks for them.
+            foreach (self::$packageProblems as $id => $problem) {
+                $rejected[$id] = ['id' => '', 'error' => $problem['error'], 'file' => $problem['file']];
+            }
+        }
 
-        return $this->rejected;
+        return $rejected;
     }
 
     /**
@@ -876,18 +1024,68 @@ final class AddonRegistry
             return;
         }
 
+        $disabled = array_fill_keys($this->disabledIds(), true);
         if (!$includeDisabled) {
             self::$discovered = true;
+            $this->reportSignedFoldersThatNobodyStarts($disabled);
         }
-        $disabled = array_fill_keys($this->disabledIds(), true);
         foreach ($this->moduleDefinitions(false) as $id => $definition) {
             if (!$includeDisabled && isset($disabled[$id])) {
                 continue;
             }
 
             $file = (string) ($definition['file'] ?? '');
-            if ($file !== '' && $this->requireModuleFile($file, (string) ($definition['source'] ?? 'bundled_module'), $includeDisabled)) {
-                self::$loadedSources[$id] = (string) ($definition['source'] ?? 'bundled_module');
+            try {
+                if ($file !== '' && $this->requireModuleFile($file, (string) ($definition['source'] ?? 'bundled_module'), $includeDisabled)) {
+                    self::$loadedSources[$id] = (string) ($definition['source'] ?? 'bundled_module');
+                }
+            } catch (\Throwable $error) {
+                // An add-on from 2.8.0 or older starts without looking whether its classes could be loaded. During
+                // deletion its damaged file must not stop the deletion; notStartedForDeletion() names it.
+                if (!self::$deleting || !isset(self::$packageProblems[$id])) {
+                    throw $error;
+                }
+            }
+        }
+    }
+
+    /**
+     * A signed add-on folder whose entry file is gone, or that the list of installed add-ons leaves out, is
+     * started by nobody. Neither is a listed add-on whose folder is gone. Report it like a damaged add-on instead of letting it vanish without a word.
+     * Nothing on the disk is changed.
+     *
+     * @param array<string,bool> $disabled
+     */
+    private function reportSignedFoldersThatNobodyStarts(array $disabled): void
+    {
+        // Only where the owner or the log can see it. A public page view does not pay for this.
+        $watched = (defined('WP_CLI') && WP_CLI)
+            || (function_exists('is_admin') && is_admin())
+            || (function_exists('wp_doing_cron') && wp_doing_cron());
+        if (!$watched || !defined('SHIELDX_EXTENSIONS_PACKAGE_SIGNATURES_REQUIRED') || !SHIELDX_EXTENSIONS_PACKAGE_SIGNATURES_REQUIRED) {
+            return;
+        }
+
+        $base = self::realAddonRoot($this->companionAddonBaseDir());
+        $folders = $base !== '' ? scandir($base) : false;
+        if (!is_array($folders)) {
+            return;
+        }
+
+        $started = $this->moduleDefinitions(false);
+        $listed = array_fill_keys($this->companionAddonIds($base), true);
+        foreach (array_unique(array_merge($folders, array_map('strval', array_keys($listed)))) as $folder) {
+            $id = $this->sanitizeIdentifier((string) $folder);
+            if ($id === '' || $id !== (string) $folder || isset($disabled[$id]) || isset($started[$id])
+                || (!isset($listed[$id]) && !is_file($base . '/' . $id . '/' . 'shieldx-signature.json'))) {
+                continue;
+            }
+
+            $entry = $base . '/' . $id . '/addon.php';
+            if (is_file($entry) && is_readable($entry)) {
+                self::reportPackageProblem($id, 'package_not_listed', '');
+            } else {
+                self::reportPackageProblem($id, 'package_file_missing', 'addon.php');
             }
         }
     }
@@ -1405,6 +1603,7 @@ final class AddonRegistry
             $this->rejected[$id] = [
                 'id' => '',
                 'error' => $source === 'private_extension' ? self::packageVerifier()->lastError() : 'addon_file_untrusted',
+                'file' => $source === 'private_extension' ? self::packageVerifier()->lastErrorFile() : '',
             ];
 
             return false;
@@ -1472,8 +1671,28 @@ final class AddonRegistry
 
         if (defined('SHIELDX_EXTENSIONS_PACKAGE_SIGNATURES_REQUIRED') && SHIELDX_EXTENSIONS_PACKAGE_SIGNATURES_REQUIRED) {
             $verifier = self::packageVerifier();
-            if (!$verifier->verifyFile($package, $target)) {
-                return false;
+            if (!isset(self::$wholePackages[$package])) {
+                // Load a file of an add-on only when its whole signed package is intact. An add-on that
+                // starts with one refused class file ends every request of the site with "class not found".
+                if ($verifier->verifyPackageFiles($package)) {
+                    self::$wholePackages[$package] = true;
+                    unset(self::$packageProblems[basename($package)]);
+                } else {
+                    self::reportPackageProblem(basename($package), $verifier->lastError(), $verifier->lastErrorFile());
+                    // During deletion a damaged file that the cleanup does not need must not keep the
+                    // Recovery bridge, gateway and secret key on the site. This one file still has to match
+                    // the signature; a file that does not match is refused as always.
+                    if (!self::$deleting || !$verifier->verifyFile($package, $target)) {
+                        return false;
+                    }
+                }
+            } elseif (!$verifier->verifyFile($package, $target)) {
+                // The file changed after the add-on started: a signed update replaced the package while
+                // this request ran. Read the new signature and check the file against it, once more.
+                $verifier->forgetPackage($package);
+                if (!$verifier->verifyFile($package, $target)) {
+                    return false;
+                }
             }
             // A signed update or a full restore can replace Pulse on disk while this
             // request still owns its shutdown callbacks, including callbacks from older releases.
@@ -1491,6 +1710,35 @@ final class AddonRegistry
         require_once $fileReal;
 
         return true;
+    }
+
+    /** Remember why a signed add-on was not started and say so in the error log, in one line per request. */
+    private static function reportPackageProblem(string $id, string $error, string $file): void
+    {
+        $id = preg_match('/^[a-z0-9][a-z0-9_-]{1,80}$/', $id) === 1 ? $id : 'invalid-addon';
+        self::$packageProblems[$id] = ['error' => $error !== '' ? $error : 'package_path_invalid', 'file' => $file];
+        if (self::$packageProblemLogPlanned) {
+            return;
+        }
+
+        self::$packageProblemLogPlanned = true;
+        $write = static function (): void {
+            $problems = [];
+            foreach (self::$packageProblems as $addonId => $problem) {
+                $problems[] = $addonId . ' (' . $problem['error'] . ($problem['file'] !== '' ? ': ' . $problem['file'] : '') . ')';
+            }
+            if ($problems !== []) {
+                ErrorLog::write('SHIELD-X did not start extensions whose signed files are not intact: ' . implode(', ', $problems));
+            }
+        };
+        // The companion loads all add-ons on init. Wait for the end of that, to name them in one line.
+        if (function_exists('add_action') && !(function_exists('did_action') && did_action('wp_loaded'))) {
+            add_action('wp_loaded', $write);
+
+            return;
+        }
+
+        $write();
     }
 
     private static function packageVerifier(): AddonPackageVerifier

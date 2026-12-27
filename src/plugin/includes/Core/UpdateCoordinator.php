@@ -7,7 +7,6 @@ namespace ShieldX\Core;
 defined('ABSPATH') || exit;
 
 use ShieldX\Maintenance\PackageUpdateBackup;
-use ShieldX\Maintenance\BackupStorageSettings;
 use ShieldX\Maintenance\NativeUpdateBackupPending;
 use ShieldX\Maintenance\NativeUpdateRemoteBackup;
 use ShieldX\Maintenance\NativePackageCapture;
@@ -16,7 +15,6 @@ use ShieldX\Maintenance\NativeCoreUpdateBackup;
 use ShieldX\Maintenance\RestorePointManager;
 use ShieldX\Maintenance\RestorePointSettings;
 use ShieldX\Maintenance\ScopedChangeBackup;
-use ShieldX\Maintenance\SetupRestorePointUpload;
 use ShieldX\Maintenance\TranslationUpdateBackup;
 use ShieldX\Security\AuditLogger;
 use ShieldX\Security\Lockdown;
@@ -77,6 +75,7 @@ final class UpdateCoordinator
             });
             add_action('admin_post_shieldx_save_plugin_backup_policy', [$this, 'savePluginBackupPolicy']);
             add_action(NativeUpdateRemoteBackup::HOOK, [NativeUpdateRemoteBackup::class, 'advance'], 10, 3);
+            add_action('shieldx_hourly_maintenance', [NativeUpdateRemoteBackup::class, 'resumePending']);
             add_action(NativePackageCapture::HOOK, [NativePackageCapture::class, 'run']);
             add_action(NativeCoreUpdateBackup::HOOK, [NativeCoreUpdateBackup::class, 'run']);
             add_action('admin_notices', [$this, 'showUpdateBackupNotice']);
@@ -332,9 +331,6 @@ final class UpdateCoordinator
             $completed = false;
             $message = $error->getMessage();
         } finally {
-            if (!empty($point['remote'])) {
-                NativeUpdateRemoteBackup::discardStage($point);
-            }
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local handle once WordPress finishes the protected update.
             fclose($point['lock']);
             // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local handle once WordPress finishes the protected update.
@@ -342,6 +338,9 @@ final class UpdateCoordinator
             foreach ($point['component_locks'] ?? [] as $lock) {
                 // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local handle once WordPress finishes the protected update.
                 fclose($lock);
+            }
+            if ($completed || isset($point['stream'])) {
+                NativeUpdateRemoteBackup::queue($point['id'], RestorePointManager::PACKAGE_UPDATE);
             }
         }
         $status = $completed ? 'created' : (isset($point['stream']) ? 'interrupted' : 'verification_required');
@@ -375,15 +374,13 @@ final class UpdateCoordinator
         } catch (\Throwable $error) {
             $this->recordTranslation('verification_required', $backup['id'], $error->getMessage());
         } finally {
-            if (!empty($backup['remote'])) {
-                NativeUpdateRemoteBackup::discardStage($backup);
-            }
             foreach (['lock', 'target_lock'] as $key) {
                 if (is_resource($backup[$key])) {
                     // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local handle once WordPress finishes the protected update.
                     fclose($backup[$key]);
                 }
             }
+            NativeUpdateRemoteBackup::queue($backup['id'], isset($backup['stream']) ? RestorePointManager::PACKAGE_UPDATE : RestorePointManager::TRANSLATION_UPDATE);
         }
     }
 
@@ -602,30 +599,10 @@ final class UpdateCoordinator
             return;
         }
         $captureId = (string) ($pending['capture_id'] ?? '');
-        $id = (string) ($pending['restore_id'] ?? '');
-        $remoteRequired = BackupStorageSettings::fromWordPress()->usesGoogle();
-        if ($id === '' && $captureId !== '' && $remoteRequired) {
-            $id = NativePackageRestore::linkedPoint($captureId);
-        }
-        if ($remoteRequired && preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/D', $id) === 1) {
-            $mode = ($pending['operation'] ?? '') === 'update:translation'
-                ? RestorePointManager::TRANSLATION_UPDATE : RestorePointManager::PACKAGE_UPDATE;
-            $upload = SetupRestorePointUpload::fromWordPress($mode)->nativeUpdateStatus($id);
-            $messages = [
-                'completed' => __('SHIELD-X verified the required Google Drive backup. Retry the same update to continue.', 'xerotact-shield-x-security'),
-                'paused' => __('The Google Drive backup paused. Retry the same update to resume the backup.', 'xerotact-shield-x-security'),
-                'failed' => __('The required Google Drive backup failed. Review the backup before trying the update again.', 'xerotact-shield-x-security'),
-            ];
-            $running = ($upload['phase'] ?? '') === 'pack'
-                ? __('SHIELD-X is preparing the encrypted package archive for Google Drive.', 'xerotact-shield-x-security')
-                : __('SHIELD-X is preparing the required Google Drive backup. The update is waiting.', 'xerotact-shield-x-security');
-            echo '<div class="notice notice-info"><p>' . esc_html($messages[$upload['status'] ?? ''] ?? $running) . '</p></div>';
-        } elseif ($captureId !== '') {
+        if ($captureId !== '') {
             $capture = NativePackageCapture::fromWordPress()->status($captureId);
             $messages = [
-                'completed' => $remoteRequired
-                    ? __('The local package capture is verified. Retry this update to queue the required Google Drive copy.', 'xerotact-shield-x-security')
-                    : __('SHIELD-X verified the package backup. Retry the same package to revalidate it and continue the update.', 'xerotact-shield-x-security'),
+                'completed' => __('SHIELD-X verified the package backup. Retry the same package to revalidate it and continue the update.', 'xerotact-shield-x-security'),
                 'failed' => __('SHIELD-X could not capture the package backup. Review the failed update before retrying.', 'xerotact-shield-x-security'),
             ];
             echo '<div class="notice notice-info"><p>' . esc_html($messages[$capture['status'] ?? ''] ?? __('SHIELD-X is capturing the required package backup. The update is waiting.', 'xerotact-shield-x-security')) . '</p></div>';

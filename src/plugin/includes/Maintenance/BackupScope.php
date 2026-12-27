@@ -19,6 +19,33 @@ final class BackupScope
         return !self::multisite() || (function_exists('is_super_admin') && is_super_admin());
     }
 
+    /**
+     * Plugins, themes, WordPress and the server configuration are shared by every site of a network,
+     * so only a network administrator may change them. Empty when the change is allowed.
+     * Without a user id this checks the request: its user, or the server itself for cron and WP-CLI.
+     */
+    public static function sharedFilesError(int $userId = 0): string
+    {
+        if (!self::multisite()) {
+            return '';
+        }
+        if ($userId <= 0) {
+            // A due task belongs to the site, not to the visitor or user whose request started it.
+            if (function_exists('wp_doing_cron') && wp_doing_cron()) {
+                return '';
+            }
+            $userId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+            if ($userId <= 0 && defined('WP_CLI') && WP_CLI) {
+                return '';
+            }
+        }
+        if ($userId > 0 && function_exists('is_super_admin') && is_super_admin($userId)) {
+            return '';
+        }
+
+        return __('Only a network administrator can do this, because all sites of this network share these files and server settings.', 'xerotact-shield-x-security');
+    }
+
     public static function binding(): string
     {
         if (!self::multisite()) {

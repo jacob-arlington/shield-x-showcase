@@ -53,7 +53,6 @@ final class NativeCoreUpdateBackup
                 throw new \RuntimeException('The selected WordPress release must use a verified local file or HTTPS address.');
             }
         }
-        $remote = BackupStorageManager::requiredNativeUpdateStorage();
         $this->storage->ensure();
         $key = 'shieldx_native_core_' . hash_hmac('sha256', serialize([$source, $runtime]), (string) wp_salt('auth'));
         $root = ScopedLocalFile::stagingDirectory();
@@ -98,21 +97,7 @@ final class NativeCoreUpdateBackup
                 throw new \RuntimeException('WordPress core is waiting for site maintenance or a restore to finish.');
             }
             $pointId = NativePackageRestore::publish($state['capture']);
-            $pointLock = ScopedChangeBackup::acquireRestorePointUseLock(RestorePointManager::fromWordPress(), $pointId);
-            $upload = [];
-            if ($remote !== null) {
-                try {
-                    $upload = NativeUpdateRemoteBackup::requireStreamed($remote, $pointId, $state['capture']);
-                } catch (NativeUpdateBackupPending $pending) {
-                    throw new NativeUpdateBackupPending($pending->getMessage(), $pointId, $id);
-                } catch (\Throwable $error) {
-                    $uploadStatus = SetupRestorePointUpload::fromWordPress(RestorePointManager::PACKAGE_UPDATE)->nativeUpdateStatus($pointId);
-                    if (($uploadStatus['status'] ?? '') === 'failed') {
-                        $this->beginCleanup($state);
-                    }
-                    throw $error;
-                }
-            }
+            $pointLock = ScopedChangeBackup::acquireRestorePointUseLock(RestorePointManager::fromWordPress(), $pointId, true);
             try {
                 if (self::archiveDigest($zip) !== $state['sha256'] || ($local && self::archiveDigest($source) !== $state['sha256'])) {
                     throw new \RuntimeException('The WordPress core package changed after the backup was prepared.');
@@ -123,8 +108,8 @@ final class NativeCoreUpdateBackup
                 $this->beginCleanup($state);
                 throw $error;
             }
-            return ['id' => $pointId, 'lock' => $pointLock, 'target_lock' => $targetLock, 'stream' => $reference, 'remote' => $remote !== null,
-                'zip' => $zip, 'core_job' => $id, 'component_locks' => $componentLocks] + $upload;
+            return ['id' => $pointId, 'lock' => $pointLock, 'target_lock' => $targetLock, 'stream' => $reference,
+                'zip' => $zip, 'core_job' => $id, 'component_locks' => $componentLocks];
         } catch (\Throwable $error) {
             if (is_resource($pointLock)) {
                 fclose($pointLock);

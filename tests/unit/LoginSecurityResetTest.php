@@ -394,6 +394,21 @@ namespace ShieldX\Tests {
             self::assertSame(['current-token'], array_keys($GLOBALS['shieldx_test_sessions'][7]));
         }
 
+        public function testEndingTheSessionsOfAnotherUserNeedsThePermissionToEditThatUser(): void
+        {
+            $GLOBALS['shieldx_test_current_user_id'] = 7;
+            $GLOBALS['shieldx_test_sessions'][1] = ['network-admin' => ['login' => time()]];
+            $security = new LoginSecurity(new LoginSecuritySettings());
+            // On a network WordPress does not give edit_user to the administrator of one site.
+            $GLOBALS['shieldx_test_current_user_can'] = ['manage_shieldx' => true, 'edit_user' => false];
+            self::assertFalse($security->revokeAllSessionsForUser(1));
+            self::assertSame(['network-admin'], array_keys($GLOBALS['shieldx_test_sessions'][1]));
+
+            $GLOBALS['shieldx_test_current_user_can']['edit_user'] = true;
+            self::assertTrue($security->revokeAllSessionsForUser(1));
+            self::assertSame([], $GLOBALS['shieldx_test_sessions'][1]);
+        }
+
         public function testEmailResetCodeDisablesTwoFactorOnlyAfterMatchingCode(): void
         {
             $security = new LoginSecurity(new LoginSecuritySettings([

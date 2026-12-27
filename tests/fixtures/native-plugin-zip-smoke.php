@@ -2,11 +2,14 @@
 
 use ShieldX\Core\UpdateCoordinator;
 use ShieldX\Maintenance\BackupStorageSettings;
+use ShieldX\Maintenance\GoogleDriveSettings;
 use ShieldX\Maintenance\NativePackageCapture;
 use ShieldX\Maintenance\NativePackageRestore;
+use ShieldX\Maintenance\NativeUpdateRemoteBackup;
 use ShieldX\Maintenance\RestorePointManager;
 use ShieldX\Maintenance\RestorePointSettings;
 use ShieldX\Maintenance\ScopedLocalFile;
+use ShieldX\Maintenance\SetupRestorePointUpload;
 use ShieldX\Maintenance\SetupScopeRestore;
 use ShieldX\Security\Lockdown;
 use ShieldX\Storage\FileStorage;
@@ -216,6 +219,74 @@ $status = $undo($freshId);
 assertPluginZipFixture($status['status'] === 'completed' && !is_dir(WP_PLUGIN_DIR . '/zip-fresh'),
     'ZIP-first fresh install rollback failed. ' . ($status['message'] ?? ''));
 echo "Theme, single-file plugin, and fresh installation used deferred ZIP verification and passed rollback.\n";
+
+// With Drive selected the update still needs only the local ZIP. The Drive copy follows and is enough for a rollback.
+require_once __DIR__ . '/native-update-fake-drive.php';
+$googleSettings = GoogleDriveSettings::fromWordPress();
+assertPluginZipFixture($googleSettings->saveOAuthCredentials('synthetic-client', 'synthetic-secret'), 'Could not initialize the offline Drive fixture.');
+$googleSettings->saveConnected('synthetic-refresh', 'fixture@example.test', 'fixture-root');
+$drive = new ShieldXNativeUpdateFakeDrive();
+add_filter('pre_http_request', [$drive, 'respond'], 99, 3);
+add_action(NativeUpdateRemoteBackup::HOOK, [NativeUpdateRemoteBackup::class, 'advance'], 10, 3);
+foreach (['both', 'google'] as $mode) {
+    update_option(BackupStorageSettings::OPTION_NAME, ['mode' => $mode], false);
+    \ShieldX\Core\RequestCache::clear();
+    $slug = 'zip-drive-' . $mode;
+    $archive($root . '/' . $slug . '-old.zip', $slug, ['main.php' => $old, '.removed' => 'old bytes', 'empty' => null]);
+    $archive($root . '/' . $slug . '-new.zip', $slug, ['main.php' => $new, 'added.txt' => 'new bytes']);
+    assertPluginZipFixture(unzip_file($root . '/' . $slug . '-old.zip', WP_PLUGIN_DIR) === true, 'Cannot seed the Drive test plugin.');
+    $drive->chunks = [];
+    [$driveCapture] = $update($slug . '/main.php', $root . '/' . $slug . '-new.zip', '2.0');
+    $installed = WP_PLUGIN_DIR . '/' . $slug;
+    assertPluginZipFixture($drive->chunks === [] && file_get_contents($installed . '/main.php') === $new, 'The update waited for Google Drive.');
+    for ($i = 0; $i < 20 && NativePackageRestore::linkedPoint($driveCapture) === ''; $i++) {
+        NativePackageCapture::run($driveCapture);
+    }
+    $point = NativePackageRestore::linkedPoint($driveCapture);
+    $args = [];
+    foreach (_get_cron_array() as $events) {
+        foreach ($events[NativeUpdateRemoteBackup::HOOK] ?? [] as $event) {
+            $args = ($event['args'][0] ?? '') === $point ? $event['args'] : $args;
+        }
+    }
+    assertPluginZipFixture($point !== '' && $args !== [], 'The verified ZIP backup was not queued for Drive.');
+    for ($i = 0; $i < 300 && ($when = wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args)) !== false; $i++) {
+        wp_unschedule_event($when, NativeUpdateRemoteBackup::HOOK, $args);
+        do_action_ref_array(NativeUpdateRemoteBackup::HOOK, $args);
+    }
+    $sent = SetupRestorePointUpload::fromWordPress(RestorePointManager::PACKAGE_UPDATE)->nativeUpdateStatus($point);
+    assertPluginZipFixture(($sent['status'] ?? '') === 'completed' && get_option($args[2], false) === false,
+        'The queued ZIP backup did not reach Drive. ' . ($sent['message'] ?? ''));
+    // Hide everything local that belongs to this backup.
+    $local = RestorePointManager::fromWordPress()->restoreDirectory() . '/' . $point;
+    assertPluginZipFixture(is_dir($local), 'The upload removed the local copy of an update backup.');
+    $capture = NativePackageCapture::fromWordPress();
+    $held = array_filter([$local, $root . '/jobs-v2/native-package/' . hash('sha256', $driveCapture)], 'is_dir');
+    if (is_dir($root . '/jobs-v2/native-package/' . hash('sha256', $driveCapture))) {
+        $reference = $capture->reference($driveCapture);
+        $snapshots = [(string) ($reference['rollback_zip']['snapshot'] ?? '')];
+        for ($i = 0; $i < $reference['entries']; $i++) {
+            $snapshots[] = (string) ($capture->record($driveCapture, $i)['snapshot'] ?? '');
+        }
+        foreach (array_filter(array_unique($snapshots)) as $snapshot) {
+            $held[] = dirname($local) . '/targeted-files/' . $snapshot;
+        }
+    }
+    foreach (array_filter($held, 'is_dir') as $path) {
+        assertPluginZipFixture(rename($path, $path . '.fixture-held'), 'Could not hide the local backup.');
+    }
+    $restore = new SetupScopeRestore();
+    $status = $restore->start($point, 'google', 1);
+    for ($step = 0; $step < 300 && $status['status'] === 'running'; $step++) {
+        $status = $restore->step();
+    }
+    assertPluginZipFixture($status['status'] === 'completed' && file_get_contents($installed . '/main.php') === $old
+        && file_get_contents($installed . '/.removed') === 'old bytes' && is_dir($installed . '/empty') && !file_exists($installed . '/added.txt'),
+        'The Drive copy alone could not restore the ZIP backup. ' . ($status['message'] ?? ''));
+}
+remove_filter('pre_http_request', [$drive, 'respond'], 99);
+update_option(BackupStorageSettings::OPTION_NAME, ['mode' => 'local'], false);
+echo "Updates with Google Drive used the local ZIP, uploaded it afterwards, and restored from Drive alone.\n";
 
 if (is_file('/archives/woocommerce.11.3.1.zip') && is_file('/archives/woocommerce.11.3.2.zip')) {
     assertPluginZipFixture(unzip_file('/archives/woocommerce.11.3.1.zip', WP_PLUGIN_DIR) === true, 'Cannot seed WooCommerce 11.3.1.');

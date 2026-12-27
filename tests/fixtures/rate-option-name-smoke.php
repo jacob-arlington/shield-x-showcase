@@ -16,6 +16,13 @@ function shieldx_fixture_form(string $method, string $action): string {
     $page = new \ShieldX\Admin\AdminPage(\ShieldX\Core\Plugin::instance());
     wp_set_current_user((int) get_user_by('login', 'admin')->ID);
     $_POST = ['_wpnonce' => wp_create_nonce($action), 'waf_mode' => 'log_only', 'backup_storage_mode' => 'local'];
+    if ($method === 'saveWafSettings') {
+        $revision = new ReflectionMethod($page, 'settingsRevision');
+        if (PHP_VERSION_ID < 80100) {
+            $revision->setAccessible(true);
+        }
+        $_POST['shieldx_settings_revision'] = $revision->invoke(null, 'waf');
+    }
     $_REQUEST = $_POST;
     $redirect = static function ($url) { throw new ShieldXFixtureRedirect($url); };
     add_filter('wp_redirect', $redirect);

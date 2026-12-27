@@ -600,6 +600,10 @@ final class LogRotator
      */
     public function rotateFileNow(string $name): array
     {
+        $refused = BackupScope::sharedFilesError();
+        if ($refused !== '') {
+            return $this->individualRotationResult('failed', '', 0, 0, $refused);
+        }
         $this->storage->ensure();
         $settings = $this->settings ? $this->settings->all() : $this->defaultSettings();
         if (!empty($settings['invalid_targets'])) {
@@ -660,6 +664,10 @@ final class LogRotator
      */
     public function startProgressiveLogRotation(): array
     {
+        $refused = BackupScope::sharedFilesError();
+        if ($refused !== '') {
+            return ['status' => 'failed', 'job_id' => '', 'message' => $refused];
+        }
         $this->storage->ensure();
         $settings = $this->settings ? $this->settings->all() : $this->defaultSettings();
         if (!empty($settings['invalid_targets'])) {
@@ -722,6 +730,10 @@ final class LogRotator
                 'job_id' => $jobId,
                 'message' => __('The SHIELD-X log rotation session is invalid.', 'xerotact-shield-x-security'),
             ];
+        }
+        $refused = BackupScope::sharedFilesError();
+        if ($refused !== '') {
+            return ['status' => 'failed', 'job_id' => $jobId, 'message' => $refused];
         }
 
         $state = $this->resumableJobs->read('log_rotation', $jobId);
@@ -1419,7 +1431,8 @@ final class LogRotator
         $this->storage->ensure();
         $root = $this->wordpressRoot();
         $started = gmdate('Y-m-d H:i:s');
-        if ($root === '' || !is_dir($root)) {
+        $refused = $manual ? BackupScope::sharedFilesError() : '';
+        if ($refused !== '' || $root === '' || !is_dir($root)) {
             $result = [
                 'status' => 'skipped',
                 'manual' => $manual,
@@ -1433,7 +1446,7 @@ final class LogRotator
                 'failed_directories' => 0,
                 'truncated' => false,
                 'deleted' => [],
-                'message' => 'WordPress root was not available for temp cleanup.',
+                'message' => $refused !== '' ? $refused : 'WordPress root was not available for temp cleanup.',
             ];
             $this->recordTempCleanup($result);
 

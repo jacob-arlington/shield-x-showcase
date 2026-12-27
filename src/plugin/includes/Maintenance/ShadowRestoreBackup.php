@@ -15,6 +15,10 @@ final class ShadowRestoreBackup
 
     public static function apply(string $relative, int $userId): array
     {
+        $sharedError = BackupScope::sharedFilesError($userId);
+        if ($sharedError !== '') {
+            throw new \RuntimeException(esc_html($sharedError));
+        }
         $target = ScopedLocalFile::target($relative);
         $parent = ScopedLocalFile::parentIdentity($target);
         $storage = ScopedLocalFile::stagingDirectory();

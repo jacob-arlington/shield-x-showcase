@@ -726,6 +726,100 @@ namespace ShieldX\Tests {
             });
         }
 
+        /** Issue 1415: the scheduled upload works in short steps, survives a stopped worker, and does not hold back new backups for good. */
+        public function testScheduledUploadContinuesInStepsAndAfterAStoppedWorker(): void
+        {
+            $this->withDriveSite('both', function (FakeDrive $drive, $storage, string $root, callable $manager): void {
+                for ($i = 0; $i < 8; ++$i) {
+                    file_put_contents($root . '/demo/f' . $i . '.php', 'file ' . $i);
+                }
+                $runner = \ShieldX\Maintenance\ScheduledRestorePointRunner::class;
+                $args = [$runner::PROGRESS_CONTINUATION_ARG];
+                $lock = 'shieldx_scheduled_restore_point_lock';
+                $options = [$runner::PROGRESS_OPTION, $runner::HOOK . '_transfers', $lock];
+                $clear = static function () use ($options, $runner, $args): void {
+                    array_map('delete_option', $options);
+                    wp_clear_scheduled_hook($runner::HOOK, $args);
+                };
+                $clear();
+                $run = static function (bool $continuation, float $seconds = 0.000001) use ($manager, $runner): array {
+                    return (new $runner($manager(), new \ShieldX\Maintenance\ScheduledRestorePointSettings(['enabled' => true, 'include_database' => false]), null, 8, $seconds))
+                        ->run(!$continuation, $continuation);
+                };
+                try {
+                    self::assertSame('running', $run(false)['status']);
+                    // A large backup is sent file by file. Its record does the same for this small one.
+                    file_put_contents($storage->baseDir() . '/restore-points/' . get_option($runner::PROGRESS_OPTION)['restore_id'] . '/remote-upload.json', '{}');
+                    $steps = 0;
+                    do {
+                        // WordPress removes the event before it runs.
+                        wp_clear_scheduled_hook($runner::HOOK, $args);
+                        $sent = count($drive->uploaded);
+                        $result = $run(true);
+                        if ($steps === 1) {
+                            // The server stops the worker in the next step: the lease stays, and so does the planned event.
+                            wp_clear_scheduled_hook($runner::HOOK, $args);
+                            $lease = [];
+                            $drive->fail = static function (string $method, string $path) use ($lock, &$lease, $runner, $args) {
+                                if (strpos($path, '/upload/') === 0 && $lease === []) {
+                                    $lease = ['lease' => get_option($lock), 'event' => wp_next_scheduled($runner::HOOK, $args), 'locked' => $runner::isLocked()];
+                                }
+                                return null;
+                            };
+                            $run(true);
+                            $drive->fail = null;
+                            self::assertTrue($lease['locked']);
+                            self::assertNotFalse($lease['event'], 'The next step is planned before the upload starts.');
+                            update_option($lock, $lease['lease']);
+                            self::assertFalse($runner::isLocked(), 'The worker is gone, so nothing runs.');
+                        }
+                        if ($result['status'] === 'running') {
+                            self::assertSame('scheduled_restore_point_continuing', $result['reason']);
+                            self::assertLessThanOrEqual(2, count($drive->uploaded) - $sent - ($steps === 1 ? 1 : 0));
+                            self::assertNotFalse(wp_next_scheduled($runner::HOOK, $args));
+                        }
+                    } while ($result['status'] === 'running' && ++$steps < 40);
+                    self::assertSame('completed', $result['status'], $result['error']);
+                    self::assertGreaterThan(4, $steps);
+                    self::assertSame(array_values(array_unique($drive->uploaded)), $drive->uploaded, 'No file is sent twice.');
+                    self::assertFalse(wp_next_scheduled($runner::HOOK, $args));
+                    self::assertFalse(get_option($lock));
+
+                    // A retry of a finished upload checks every copy in Drive. Short steps must reach the end of that check too.
+                    $local = $manager()->localRestorePointResult($result['restore_id']);
+                    $sent = count($drive->uploaded);
+                    $checks = 0;
+                    do {
+                        $check = BackupStorageManager::fromWordPress()->limitStep(0.000001)
+                            ->deliverScheduled($result['restore_id'], $local, \ShieldX\Maintenance\ScheduledTransferQueue::destination());
+                    } while (!empty($check['upload_continues']) && ++$checks < 40);
+                    self::assertSame('uploaded', $check['remote_status'], (string) ($check['storage_message'] ?? ''));
+                    self::assertGreaterThan(1, $checks);
+                    self::assertCount($sent, $drive->uploaded);
+                    self::waitForNextSecond();
+
+                    // A server that always stops the worker before one file is finished.
+                    file_put_contents($root . '/demo/f1.php', 'new');
+                    self::assertSame('running', $run(false)['status']);
+                    $id = get_option($runner::PROGRESS_OPTION)['restore_id'];
+                    // What five killed workers leave: the count, and no newly finished file.
+                    $state = ['upload_tries' => 5, 'upload_mark' => BackupStorageManager::fromWordPress()->uploadMark($id)] + get_option($runner::PROGRESS_OPTION);
+                    self::assertTrue($manager()->saveScheduledCheckpoint($state));
+                    update_option($runner::PROGRESS_OPTION, $state);
+                    $sent = count($drive->uploaded);
+                    $given = $run(true);
+                    self::assertSame('paused', $given['status']);
+                    self::assertStringContainsString('stopped the Google Drive upload several times', $given['error']);
+                    self::assertCount($sent, $drive->uploaded);
+                    self::assertSame([$id], array_keys(\ShieldX\Maintenance\ScheduledTransferQueue::pending($runner::HOOK)));
+                    self::assertSame([], $manager()->scheduledCheckpoint(), 'The next backup can start.');
+                } finally {
+                    $drive->fail = null;
+                    $clear();
+                }
+            });
+        }
+
         /** Issue 1391: a copied site also has the record of an unfinished upload. Its files belong to the original. */
         public function testCopiedSiteKeepsTheDriveFilesOfAnUnfinishedUpload(): void
         {

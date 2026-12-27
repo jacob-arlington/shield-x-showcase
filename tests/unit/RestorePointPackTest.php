@@ -134,4 +134,148 @@ final class RestorePointPackTest extends TestCase
         self::assertTrue(RecoveryStatusMemory::remember($key, 'two', $check));
         self::assertSame(4, $runs);
     }
+
+    /** One request checks. The others do not wait for it and do not repeat it. */
+    public function testPageStatusRunsOneCheckAtATime(): void
+    {
+        $GLOBALS['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? [];
+        $before = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['wpdb'] = new class {
+            /** @var string */
+            public $options = 'wp_options';
+            /** @var string */
+            public $last_error = '';
+            /** @var string */
+            public $free = '1';
+            /** @var array<int,string> */
+            public $calls = [];
+            public function prepare(string $sql, string $name): string
+            {
+                return str_replace('%s', $name, $sql);
+            }
+            public function get_var(string $sql): string
+            {
+                $this->calls[] = $sql;
+                return $this->free;
+            }
+        };
+        $runs = 0;
+        $check = static function () use (&$runs): bool {
+            ++$runs;
+            return true;
+        };
+        $key = 'local|' . bin2hex(random_bytes(6));
+        $id = hash('sha256', $key);
+        $age = static function (string $field, int $seconds) use ($id): void {
+            $records = get_option(RecoveryStatusMemory::OPTION);
+            $records[$id][$field] = time() - $seconds;
+            update_option(RecoveryStatusMemory::OPTION, $records);
+        };
+        try {
+            self::assertFalse(RecoveryStatusMemory::status($key, '', $check));
+            $GLOBALS['wpdb']->free = '0';
+            self::assertNull(RecoveryStatusMemory::status($key, 'one', $check));
+            self::assertSame(0, $runs);
+            $GLOBALS['wpdb']->free = '1';
+            $GLOBALS['wpdb']->calls = [];
+            self::assertTrue(RecoveryStatusMemory::status($key, 'one', $check));
+            self::assertTrue(RecoveryStatusMemory::status($key, 'one', $check));
+            self::assertSame(1, $runs);
+            self::assertCount(2, $GLOBALS['wpdb']->calls);
+            self::assertStringContainsString('GET_LOCK(shieldx_check_', $GLOBALS['wpdb']->calls[0]);
+            self::assertStringContainsString('RELEASE_LOCK(shieldx_check_', $GLOBALS['wpdb']->calls[1]);
+            // An expired result stays visible while another request checks again.
+            $age('time', 12 * 3600 + 1);
+            $GLOBALS['wpdb']->free = '0';
+            self::assertTrue(RecoveryStatusMemory::status($key, 'one', $check));
+            $age('time', 7 * 86400 + 1);
+            self::assertNull(RecoveryStatusMemory::status($key, 'one', $check));
+            // Another state never shows the old result.
+            self::assertNull(RecoveryStatusMemory::status($key, 'two', $check));
+            // The server stopped a check. The next page does not start it again at once.
+            $GLOBALS['wpdb']->free = '1';
+            $age('started', 5);
+            self::assertNull(RecoveryStatusMemory::status($key, 'one', $check));
+            self::assertSame(1, $runs);
+            $age('started', 601);
+            self::assertTrue(RecoveryStatusMemory::status($key, 'one', $check));
+            self::assertSame(2, $runs);
+        } finally {
+            $GLOBALS['wpdb'] = $before;
+        }
+    }
+
+    /** A check that the server always stops must not say "checking" for days, and must not run with every page. */
+    public function testPageStatusGivesUpAfterThreeStoppedChecks(): void
+    {
+        $GLOBALS['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? [];
+        $key = 'local|' . bin2hex(random_bytes(6));
+        $id = hash('sha256', $key);
+        $started = 0;
+        $stopped = static function () use (&$started): bool {
+            ++$started;
+            throw new \RuntimeException('The server stopped the check.');
+        };
+        $later = static function (int $seconds) use ($id): void {
+            $records = get_option(RecoveryStatusMemory::OPTION);
+            $records[$id]['started'] = time() - $seconds;
+            update_option(RecoveryStatusMemory::OPTION, $records);
+        };
+        for ($attempt = 1; $attempt <= 3; $attempt++) {
+            try {
+                RecoveryStatusMemory::status($key, 'one', $stopped);
+                self::fail('The check did not run.');
+            } catch (\RuntimeException $error) {
+                self::assertSame('The server stopped the check.', $error->getMessage());
+            }
+            self::assertNull(RecoveryStatusMemory::status($key, 'one', $stopped));
+            $later(601);
+        }
+        self::assertFalse(RecoveryStatusMemory::status($key, 'one', $stopped));
+        self::assertSame(3, $started);
+        // It still tries again later, and one complete check ends this state.
+        $later(12 * 3600 + 1);
+        self::assertTrue(RecoveryStatusMemory::status($key, 'one', static function (): bool { return true; }));
+        self::assertArrayNotHasKey('attempts', get_option(RecoveryStatusMemory::OPTION)[$id]);
+    }
+
+    /** A slow check must not replace the result of a complete check that finished in the meantime. */
+    public function testSlowCheckKeepsANewerResult(): void
+    {
+        $GLOBALS['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? [];
+        $key = 'local|' . bin2hex(random_bytes(6));
+        $result = RecoveryStatusMemory::checkOnce($key, 'one', static function () use ($key): bool {
+            RecoveryStatusMemory::store($key, 'one', false);
+            return true;
+        });
+        self::assertFalse($result);
+        self::assertFalse(RecoveryStatusMemory::status($key, 'one', static function (): bool { return true; }));
+    }
+
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testPageStatusChecksAfterTheResponse(): void
+    {
+        $GLOBALS['shieldx_test_options'] = $GLOBALS['shieldx_test_options'] ?? [];
+        $GLOBALS['shieldx_test_order'] = [];
+        if (!function_exists('wp_ob_end_flush_all')) {
+            eval('function wp_ob_end_flush_all() { $GLOBALS["shieldx_test_order"][] = "flush"; }');
+        }
+        eval('function fastcgi_finish_request() { $GLOBALS["shieldx_test_order"][] = "sent"; return true; }');
+        $check = static function (): bool {
+            $GLOBALS['shieldx_test_order'][] = 'check';
+            return true;
+        };
+        self::assertNull(RecoveryStatusMemory::status('local|a', 'one', $check));
+        self::assertNull(RecoveryStatusMemory::status('local|a', 'one', $check));
+        self::assertSame([], $GLOBALS['shieldx_test_order']);
+        RecoveryStatusMemory::runQueue();
+        self::assertSame(['flush', 'sent', 'check'], $GLOBALS['shieldx_test_order']);
+        self::assertTrue(RecoveryStatusMemory::status('local|a', 'one', $check));
+        RecoveryStatusMemory::runQueue();
+        self::assertCount(3, $GLOBALS['shieldx_test_order']);
+    }
 }

@@ -247,11 +247,47 @@ namespace ShieldX\Tests {
             }
         }
 
+        private function settingsRevision(string $form): string
+        {
+            RequestCache::clear();
+            $method = new \ReflectionMethod(AdminPage::class, 'settingsRevision');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+
+            return (string) $method->invoke(null, $form);
+        }
+
+        /** Issue 1419: an old log or file type page must not remove what was added after it was opened. */
+        public function testIssue1419OldListPagesSaveNothing(): void
+        {
+            $logs = \ShieldX\Maintenance\LogRotationSettings::OPTION_NAME;
+            $types = \ShieldX\Core\FileTypeSettings::OPTION_NAME;
+            update_option($logs, ['enabled' => true, 'excluded_file_logs' => []]);
+            update_option($types, ['backup' => ['jpg']]);
+            $old = ['log' => $this->settingsRevision('log_rotation'), 'types' => $this->settingsRevision('file_types')];
+            update_option($logs, ['enabled' => true, 'excluded_file_logs' => ['wp-content/keep.log']]);
+            update_option($types, ['backup' => ['jpg', 'pdf']]);
+            foreach ([$old, ['log' => '', 'types' => '']] as $revision) {
+                foreach ([[], ['rotate_now' => '1']] as $button) {
+                    $url = $this->submitRotation(['shieldx_settings_revision' => $revision['log']] + $button);
+                    self::assertStringContainsString('shieldx_settings_changed', $url);
+                    self::assertStringNotContainsString('shieldx_log_rotation_saved', $url);
+                    self::assertSame(['wp-content/keep.log'], get_option($logs)['excluded_file_logs']);
+                }
+                $url = $this->submitForm('saveFileTypeSettings', 'shieldx_save_file_type_settings', ['malware_file_types' => ['php'], 'backup_file_types' => ['jpg'], 'shieldx_settings_revision' => $revision['types']]);
+                self::assertStringContainsString('shieldx_settings_changed', $url);
+                self::assertSame(['jpg', 'pdf'], get_option($types)['backup']);
+            }
+            self::assertStringContainsString('shieldx_log_rotation_saved', $this->submitRotation(['log_excluded_file_logs' => 'wp-content/keep.log']));
+        }
+
         private function submitRotation(array $post): string
         {
             return $this->submitForm('saveLogRotationSettings', 'shieldx_save_log_rotation', $post + [
                 'log_rotation_enabled' => '1', 'log_retention_days' => '90', 'log_max_files' => '90',
                 'log_rotation_targets' => ['file_daily_logs'], 'log_excluded_file_logs' => '',
+                'shieldx_settings_revision' => $this->settingsRevision('log_rotation'),
             ]);
         }
 
@@ -513,7 +549,7 @@ namespace ShieldX\Tests {
             $key = \ShieldX\Core\FileTypeSettings::OPTION_NAME;
             foreach ([['backup_file_types' => 'jpg'], []] as $data) {
                 update_option($key, ['backup' => ['jpg']]);
-                $this->submitForm('saveFileTypeSettings', 'shieldx_save_file_type_settings', ['malware_file_types' => ['php']] + $data);
+                $this->submitForm('saveFileTypeSettings', 'shieldx_save_file_type_settings', ['malware_file_types' => ['php'], 'shieldx_settings_revision' => $this->settingsRevision('file_types')] + $data);
                 self::assertSame(['jpg'], get_option($key)['backup']);
             }
         }

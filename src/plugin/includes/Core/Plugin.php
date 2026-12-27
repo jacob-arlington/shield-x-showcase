@@ -13,6 +13,7 @@ use ShieldX\Database\SchemaInstaller;
 use ShieldX\Licensing\LicenseManager;
 use ShieldX\Licensing\LicenseSettings;
 use ShieldX\Maintenance\AdminChangeShadowScanner;
+use ShieldX\Maintenance\BackupScope;
 use ShieldX\Maintenance\BackupStorageManager;
 use ShieldX\Maintenance\DatabaseBackupManager;
 use ShieldX\Maintenance\DatabaseTableReporter;
@@ -351,6 +352,7 @@ final class Plugin
             add_action('wp_ajax_shieldx_dashboard_overview', [$adminPage, 'ajaxDashboardOverview']);
             add_action('wp_ajax_shieldx_admin_page_content', [$adminPage, 'ajaxAdminPageContent']);
             add_action('wp_ajax_shieldx_overview_card_visibility', [$adminPage, 'ajaxOverviewCardVisibility']);
+            add_action('wp_ajax_shieldx_check_settings_revision', [$adminPage, 'ajaxCheckSettingsRevision']);
             add_action('wp_ajax_shieldx_prepare_hardening_preflight', [$adminPage, 'ajaxPrepareHardeningPreflight']);
             add_action('wp_ajax_shieldx_guarded_remote_rate_step', [$adminPage, 'ajaxGuardedRemoteRateStep']);
             add_action('wp_ajax_shieldx_rate_save_step', [$adminPage, 'ajaxRateSaveStep']);
@@ -472,6 +474,9 @@ final class Plugin
         add_action('admin_notices', [$this, 'renderPluginFilesystemNotice']);
         add_action('admin_notices', [Activator::class, 'renderSetupNotice']);
         add_action('admin_notices', [$this, 'renderWafConfigurationNotice']);
+        add_action('admin_notices', [$this, 'renderExtensionProblemNotice']);
+        add_action('network_admin_notices', [$this, 'renderExtensionProblemNotice']);
+        add_action('user_admin_notices', [$this, 'renderExtensionProblemNotice']);
         add_action('shieldx_hourly_maintenance', [SchedulerBridge::class, 'selfHeal'], 1);
         add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledScanRunner::class, 'retryContinuation']);
         add_action(SchedulerBridge::SELF_HEAL_ACTION, [ScheduledBackupRunner::class, 'retryContinuation']);
@@ -770,6 +775,22 @@ final class Plugin
         if ($screen && $screen->id === 'dashboard' && self::currentUserCanManageShieldX()
             && !empty(SetupModeManager::lastApplied()['applied_at']) && $this->wafSettings()->mode() === 'log_only') {
             echo '<div class="notice notice-warning is-dismissible"><p>' . esc_html__('SHIELD-X is logging firewall matches. Enable enforcement in Firewall settings to block matching requests.', 'xerotact-shield-x-security') . '</p></div>';
+        }
+    }
+
+    /**
+     * An extension that SHIELD-X switched off must not go unnoticed: say so on every admin screen until it runs again.
+     * There is no button to dismiss it, and an extension that the owner disabled is not named.
+     */
+    public function renderExtensionProblemNotice(): void
+    {
+        // The Extensions page names them itself, beside the list.
+        if (!self::currentUserCanManageShieldX() || $this->currentShieldXAdminPage() === 'shield-x-addons') {
+            return;
+        }
+
+        foreach (AddonRegistry::fromWordPress()->problemTexts() as $text) {
+            echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($text) . '</p></div>';
         }
     }
 
@@ -4400,6 +4421,10 @@ final class Plugin
      */
     public function saveLockdownPolicy(array $policy): array
     {
+        $sharedError = BackupScope::sharedFilesError();
+        if ($sharedError !== '') {
+            return ['ok' => false, 'status' => 'security_check_failed', 'message' => $sharedError];
+        }
         $settings = $this->lockdownSettings();
         $desired = $settings->all();
         $desired['policy'] = LockdownSettings::normalizePolicy(array_replace($settings->policy(), $policy));
@@ -4487,6 +4512,10 @@ final class Plugin
      */
     public function revertLockdown(bool $createRestorePoint = false): array
     {
+        $sharedError = BackupScope::sharedFilesError();
+        if ($sharedError !== '') {
+            return ['ok' => false, 'status' => 'security_check_failed', 'message' => $sharedError];
+        }
         if ($createRestorePoint && RestorePointSettings::fromWordPress()->enabled()) {
             try {
                 $result = LockdownChangeBackup::apply($this->lockdown(), $this->lockdownSettings(), (int) get_current_user_id());
@@ -4552,6 +4581,10 @@ final class Plugin
      */
     public function reapplyLockdown(bool $createRestorePoint = false): array
     {
+        $sharedError = BackupScope::sharedFilesError();
+        if ($sharedError !== '') {
+            return ['ok' => false, 'status' => 'security_check_failed', 'message' => $sharedError];
+        }
         if ($createRestorePoint && RestorePointSettings::fromWordPress()->enabled()) {
             try {
                 $result = LockdownChangeBackup::apply($this->lockdown(), $this->lockdownSettings(), (int) get_current_user_id(), true);
@@ -4685,6 +4718,15 @@ final class Plugin
         $selected = array_fill_keys($selection, true);
         $wafRecovery = null;
         $rateRecovery = null;
+        $lockdownSkip = '';
+        // The link belongs to one site of a network. Nobody is logged in here, so check the user that passed 2FA.
+        $sharedError = BackupScope::multisite() && $userId <= 0
+            ? __('This action needs a network administrator.', 'xerotact-shield-x-security')
+            : BackupScope::sharedFilesError($userId);
+        if ($sharedError !== '' && !empty($selected['revert_lockdown'])) {
+            unset($selected['revert_lockdown']);
+            $lockdownSkip = $sharedError;
+        }
 
         if (!empty($selected['revert_lockdown'])) {
             $lockdownResult = $this->lockdown()->revert(true, 'emergency_recovery');
@@ -4694,7 +4736,7 @@ final class Plugin
                 'detail' => (string) ($lockdownResult['message'] ?? ''),
             ];
         } else {
-            $actions[] = $this->skippedRecoveryAction(__('Lockdown rollback', 'xerotact-shield-x-security'));
+            $actions[] = $this->skippedRecoveryAction(__('Lockdown rollback', 'xerotact-shield-x-security'), $lockdownSkip);
         }
 
         $hardening = HardeningSettings::fromWordPress();
@@ -4747,7 +4789,12 @@ final class Plugin
         }
 
         if (!empty($selected['disable_hardening_rules'])) {
-            $disableFileEdit = false;
+            // A site administrator of a network turns off only the settings of the own site.
+            $serverSwitches = ['direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection'];
+            $serverRules = $sharedError !== ''
+                ? array_intersect_key($hardening->all(), array_flip($serverSwitches))
+                : array_fill_keys($serverSwitches, false);
+            $disableFileEdit = $sharedError !== '' && $disableFileEdit;
             foreach (HardeningSettings::defaultResponseHeaders() as $header => $enabledByDefault) {
                 if ($enabledByDefault) {
                     $responseHeaders[$header] = false;
@@ -4765,13 +4812,12 @@ final class Plugin
                 'disable_admin_scripts_concatenation' => false,
                 'block_author_scans' => false,
                 'bot_protection_enabled' => false,
-                'direct_core_access_protection' => false,
-                'sensitive_file_protection' => false,
-                'directory_browsing_protection' => false,
-                'data_php_execution_protection' => false,
-            ]);
-            $ruleResult = Hardening::removeWebServerRulesForEmergencyRecovery($disabledRules);
-            Hardening::removeFileEditConfigForEmergencyRecovery();
+            ] + $serverRules);
+            $ruleResult = [];
+            if ($sharedError === '') {
+                $ruleResult = Hardening::removeWebServerRulesForEmergencyRecovery($disabledRules);
+                Hardening::removeFileEditConfigForEmergencyRecovery();
+            }
             $hardening->save(
                 $hideSignature,
                 $adminGate,
@@ -4785,13 +4831,13 @@ final class Plugin
                     'disable_admin_scripts_concatenation' => false,
                     'block_author_scans' => false,
                     'bot_protection_enabled' => false,
-                    'direct_core_access_protection' => false,
-                    'sensitive_file_protection' => false,
-                    'directory_browsing_protection' => false,
-                    'data_php_execution_protection' => false,
-                ]
+                ] + $serverRules
             );
-            $actions[] = [
+            $actions[] = $sharedError !== '' ? [
+                'label' => __('Hardening server rules', 'xerotact-shield-x-security'),
+                'status' => __('Site settings turned off', 'xerotact-shield-x-security'),
+                'detail' => __('The Hardening settings of this site were turned off. The rules in .htaccess and wp-config.php were not removed, because all sites of this network share them. Ask a network administrator to remove them.', 'xerotact-shield-x-security'),
+            ] : [
                 'label' => __('Hardening server rules', 'xerotact-shield-x-security'),
                 'status' => empty($ruleResult['ok']) ? __('Partially removed', 'xerotact-shield-x-security') : __('Removed', 'xerotact-shield-x-security'),
                 'detail' => __('Removed SHIELD-X managed hardening blocks from .htaccess/data directories and removed the managed DISALLOW_FILE_EDIT block when present.', 'xerotact-shield-x-security'),
@@ -4944,12 +4990,12 @@ final class Plugin
     /**
      * @return array{label:string,status:string,detail:string}
      */
-    private function skippedRecoveryAction(string $label): array
+    private function skippedRecoveryAction(string $label, string $reason = ''): array
     {
         return [
             'label' => $label,
             'status' => __('Skipped', 'xerotact-shield-x-security'),
-            'detail' => __('This action was not selected.', 'xerotact-shield-x-security'),
+            'detail' => $reason !== '' ? $reason : __('This action was not selected.', 'xerotact-shield-x-security'),
         ];
     }
 

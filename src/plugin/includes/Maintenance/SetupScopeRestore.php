@@ -1333,7 +1333,8 @@ final class SetupScopeRestore
 
     private function authorized(int $userId): bool
     {
-        return $userId > 0 && function_exists('user_can') && user_can($userId, 'manage_options');
+        return $userId > 0 && function_exists('user_can') && user_can($userId, 'manage_options')
+            && BackupScope::sharedFilesError($userId) === '';
     }
 
     private static function saveRetry(array $retry): bool

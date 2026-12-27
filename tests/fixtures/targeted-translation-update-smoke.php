@@ -20,6 +20,7 @@ use ShieldX\Maintenance\DatabaseBackupManager;
 use ShieldX\Maintenance\GoogleDriveSettings;
 use ShieldX\Maintenance\NativePackageCapture;
 use ShieldX\Maintenance\NativePackageRestore;
+use ShieldX\Maintenance\NativeUpdateRemoteBackup;
 use ShieldX\Maintenance\RestorePointManager;
 use ShieldX\Maintenance\RestorePointSettings;
 use ShieldX\Maintenance\SetupScopeJournal;
@@ -99,9 +100,12 @@ try {
     $initial = $points();
     $set(true, 'google');
     $blocked = $upgrade('plugin', $plugin, $next);
-    $assert(is_wp_error($blocked[0]) && $blocked[0]->get_error_code() === 'shieldx_translation_backup_failed'
-        && $points() === $initial && file_get_contents($destination . '/' . $base . '.mo') === $old[$base . '.mo'],
-        (string) (is_wp_error($blocked[0]) ? $blocked[0]->get_error_message() : 'Required remote backup did not stop the native updater.'));
+    $created = array_values(array_diff($points(), $initial));
+    $assert(is_array($blocked[0]) && count($created) === 1 && file_get_contents($destination . '/' . $base . '.mo') === $next[$base . '.mo'],
+        is_wp_error($blocked[0]) ? $blocked[0]->get_error_message() : 'An unavailable Drive stopped an update that had a complete local backup.');
+    $assert($undo(basename(dirname($created[0])))['status'] === 'completed'
+        && file_get_contents($destination . '/' . $base . '.mo') === $old[$base . '.mo'], 'The local backup of an update without Drive could not be restored.');
+    $initial = $points();
     $set(true, 'local');
     $rejected = $upgrade('plugin', $plugin, $next + ['unsupported.txt' => 'Unsupported fixture extension']);
     $assert(is_wp_error($rejected[0]) && $rejected[0]->get_error_code() === 'shieldx_translation_backup_failed'
@@ -203,17 +207,30 @@ try {
     $assert($googleSettings->saveOAuthCredentials('synthetic-translation-client', 'synthetic-secret'), 'Could not initialize offline Drive fixture.');
     $googleSettings->saveConnected('synthetic-translation-refresh', 'fixture@example.test', 'fixture-root');
     $drive = new ShieldXNativeUpdateFakeDrive();
-    $drive->duringVerification = static function () use ($assert, $destination, $base, $next): void {
-        $assert(file_get_contents($destination . '/' . $base . '.mo') === $next[$base . '.mo'], 'WordPress changed translations before backup verification.');
+    $upload = static function (string $id) use ($assert): void {
+        foreach (_get_cron_array() as $events) {
+            foreach ($events[NativeUpdateRemoteBackup::HOOK] ?? [] as $event) {
+                $args = ($event['args'][0] ?? '') === $id ? $event['args'] : ($args ?? []);
+            }
+        }
+        $assert(!empty($args), 'The language-pack backup was not queued for Drive.');
+        for ($i = 0; $i < 300 && ($when = wp_next_scheduled(NativeUpdateRemoteBackup::HOOK, $args)) !== false; $i++) {
+            wp_unschedule_event($when, NativeUpdateRemoteBackup::HOOK, $args);
+            do_action_ref_array(NativeUpdateRemoteBackup::HOOK, $args);
+        }
+        $status = SetupRestorePointUpload::fromWordPress($args[1])->nativeUpdateStatus($id);
+        $assert(($status['status'] ?? '') === 'completed' && get_option($args[2], false) === false,
+            'The queued language-pack upload did not finish. ' . ($status['message'] ?? ''));
     };
     add_filter('pre_http_request', [$drive, 'respond'], 99, 3);
     $initial = $points();
     $remote = $upgrade('plugin', $plugin, [$base . '.mo' => 'Cloud-protected translation', $base . '.po' => 'Translation text']);
-    $drive->duringVerification = null;
     $newPoints = array_values(array_diff($points(), $initial));
-    $assert(is_array($remote[0]) && count($newPoints) === 1 && $drive->verified === ['manifest.json', 'setup-scope.receipt'],
-        is_wp_error($remote[0]) ? $remote[0]->get_error_message() : 'The language pack had no verified remote scope.');
+    $assert(is_array($remote[0]) && count($newPoints) === 1 && $drive->verified === [],
+        is_wp_error($remote[0]) ? $remote[0]->get_error_message() : 'The language pack waited for Drive.');
     $remoteId = basename(dirname($newPoints[0]));
+    $upload($remoteId);
+    $assert(array_values(array_unique($drive->verified)) === ['manifest.json', 'setup-scope.receipt'], 'The language pack had no verified remote scope.');
     $assert(count(BackupStorageManager::fromWordPress()->scopedSetupDownloadPlan($remoteId)) === 2 && $undo($remoteId, 'google')['status'] === 'completed'
         && file_get_contents($destination . '/' . $base . '.mo') === $next[$base . '.mo']
         && file_get_contents($destination . '/' . $unrelated) === 'Later unrelated language edit',
@@ -240,19 +257,12 @@ try {
         $captureState = $capture->status($jobId);
         $assert(($captureState['status'] ?? '') === 'completed', 'The large language pack capture failed. ' . ($captureState['message'] ?? ''));
         $largeId = NativePackageRestore::publish($jobId);
-        if ($mode === 'google') {
-            $upload = SetupRestorePointUpload::fromWordPress(RestorePointManager::PACKAGE_UPDATE);
-            for ($i = 0; $i < 220; $i++) {
-                $send = $upload->stepNativeUpdate($largeId);
-                if ($send['status'] !== 'running') {
-                    break;
-                }
-            }
-            $assert(($send['status'] ?? '') === 'completed', 'The large language-pack archive upload failed. ' . ($send['message'] ?? ''));
-        }
         [$installed] = $upgrade('plugin', $plugin, $languagePackage);
         $assert(is_array($installed) && hash_file('sha256', $destination . '/' . $largeName) === hash('sha256', $largeNew),
             is_wp_error($installed) ? $installed->get_error_message() : 'The approved large language pack was not installed.');
+        if ($mode === 'google') {
+            $upload($largeId);
+        }
         $state = $undo($largeId, $mode);
         $assert($state['status'] === 'completed' && hash_file('sha256', $destination . '/' . $largeName) === $largeOldHash
             && file_get_contents($destination . '/' . $unrelated) === 'Later unrelated language edit',

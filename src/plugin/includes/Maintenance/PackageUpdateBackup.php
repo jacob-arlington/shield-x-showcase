@@ -57,7 +57,6 @@ final class PackageUpdateBackup
         // The preceding ZIP verifier can hold the shared plugins lock for a four-second slice.
         // Only plugin update preparation waits. Workers and restores still fail fast.
         $lock = self::lock($storage, $context, $type === 'plugin' && !$install ? 5000 : 0);
-        $remote = null;
         try {
             // A different updater may have replaced files while we waited.
             clearstatcache(true);
@@ -84,10 +83,9 @@ final class PackageUpdateBackup
                 }
             }
             self::assertNoPendingRestore($prefix, [$old, $new]);
-            $remote = BackupStorageManager::requiredNativeUpdateStorage();
             $expectedType = $standalone ? 0100000 : 0040000;
             $zipTarget = $currentTarget === null ? $install : ($currentTarget['mode'] & 0170000) === $expectedType;
-            if ($zipTarget && $remote === null && extension_loaded('zip') && function_exists('fsync')) {
+            if ($zipTarget && extension_loaded('zip') && function_exists('fsync')) {
                 $capture = NativePackageCapture::fromWordPress()->queueZip($installed, $source, $context, $old, $new, $currentTarget !== null);
                 return ['id' => $capture, 'zip_capture' => true, 'target_lock' => $lock];
             }
@@ -137,9 +135,7 @@ final class PackageUpdateBackup
                 // Allow for plaintext, encryption, encoding and authenticated readback.
                 self::checkMemory($memoryCeiling, 6 * $receiptBytes);
             }
-            $point = $remote === null
-                ? ScopedChangeBackup::prepareSingleHostFile(RestorePointManager::PACKAGE_UPDATE, self::COMPONENT, $before, $after, 0)
-                : NativeUpdateRemoteBackup::prepare($remote, RestorePointManager::PACKAGE_UPDATE, self::COMPONENT, $before, $after);
+            $point = ScopedChangeBackup::prepareSingleHostFile(RestorePointManager::PACKAGE_UPDATE, self::COMPONENT, $before, $after, 0);
             $receipt = SetupScopeJournal::fromWordPress()->read($point['id'])['components'][self::COMPONENT] ?? [];
             if (($receipt['status'] ?? '') !== 'attempted' || ($receipt['before'] ?? null) !== $before || ($receipt['intent'] ?? null) !== $after) {
                 throw new \RuntimeException('The encrypted package backup failed readback.');
@@ -152,7 +148,7 @@ final class PackageUpdateBackup
                 || ($standalone && self::entry($base . '/' . $new) !== null)) {
                 throw new \RuntimeException('The package or installed files changed while preparing the backup.');
             }
-            return $point + ['target_lock' => $lock, 'after' => $after, 'remote' => $remote !== null];
+            return $point + ['target_lock' => $lock, 'after' => $after];
         } catch (PackageCaptureRequired $large) {
             // The grouped receipt is optional. Keep the target locked and switch to disk-backed capture.
             unset($before, $after, $prior, $package, $beforeFiles, $afterFiles, $beforeDirs, $afterDirs);
@@ -161,10 +157,9 @@ final class PackageUpdateBackup
                 $capture = NativePackageCapture::fromWordPress();
                 $job = $capture->queue($source, $context, $old, $new, $offer);
                 if ($job['status'] === 'completed' && $job['restore_id'] !== '') {
-                    $pointLock = ScopedChangeBackup::acquireRestorePointUseLock(RestorePointManager::fromWordPress(), $job['restore_id']);
-                    $upload = $remote === null ? [] : NativeUpdateRemoteBackup::requireStreamed($remote, $job['restore_id'], $job['id']);
+                    $pointLock = ScopedChangeBackup::acquireRestorePointUseLock(RestorePointManager::fromWordPress(), $job['restore_id'], true);
                     $reference = $capture->authorize($job['id'], $source);
-                    return ['id' => $job['restore_id'], 'lock' => $pointLock, 'target_lock' => $lock, 'stream' => $reference, 'remote' => $remote !== null] + $upload;
+                    return ['id' => $job['restore_id'], 'lock' => $pointLock, 'target_lock' => $lock, 'stream' => $reference];
                 }
                 throw new NativeUpdateBackupPending('The package requires a resumable file backup. SHIELD-X has queued its capture before the update can start.',
                     $job['restore_id'], $job['id']);
@@ -177,9 +172,6 @@ final class PackageUpdateBackup
             }
         } catch (\Throwable $error) {
             if (isset($point) && is_resource($point['lock'])) {
-                if ($remote !== null) {
-                    NativeUpdateRemoteBackup::discardStage($point);
-                }
                 fclose($point['lock']);
             }
             fclose($lock);

@@ -72,6 +72,9 @@ final class DatabaseBackupManager
     /** @var array<int,string> Tables that failed the last locked comparison. */
     private $changedRestoreTables = [];
 
+    /** @var string Why the last archive check refused a table, or empty for any other reason. */
+    private $restoreRefusal = '';
+
     public function __construct($wpdb, FileStorage $storage, ?DurableJobStore $durableJobs = null, ?ResumableJobStore $resumableJobs = null)
     {
         $this->wpdb = $wpdb;
@@ -1046,7 +1049,10 @@ final class DatabaseBackupManager
             $job['paused_reason'] = $pause ? $this->safeProgressMessage($error->getMessage()) : '';
             $job['message'] = $pause
                 ? 'Database backup paused and can resume after storage becomes available.'
-                : ($unstable ? $this->safeProgressMessage($error->getMessage()) : 'Database backup failed during batch processing.');
+                : ($unstable ? $this->safeProgressMessage($error->getMessage()) : (isset($tables[$tableIndex])
+                    /* translators: %s: database table name. */
+                    ? sprintf(__('Database backup failed while copying table %s.', 'xerotact-shield-x-security'), $tables[$tableIndex])
+                    : 'Database backup failed during batch processing.'));
             $job['updated_at'] = gmdate('c');
             if (!$this->writeBackupJob((string) ($job['backup_id'] ?? $backupId), $job)) {
                 $job['message'] = $pause
@@ -1430,7 +1436,7 @@ final class DatabaseBackupManager
         $equal = [];
         $after = [];
         $order = [];
-        foreach (array_keys($keyColumns) as $position => $name) {
+        foreach (array_map('strval', array_keys($keyColumns)) as $position => $name) {
             $hex = $values[$position] ?? null;
             if (!is_string($hex) || preg_match('/^(?:[0-9a-f]{2})*$/D', $hex) !== 1) {
                 return '';
@@ -2738,16 +2744,109 @@ final class DatabaseBackupManager
                 $error = $this->restoreTableError(__('Table %s has a database trigger that can change other tables. No tables were changed.', 'xerotact-shield-x-security'), $name);
                 throw $error;
             }
-            $schema = static function (string $sql): string {
-                return (string) preg_replace('/\sAUTO_INCREMENT=\d+\b/i', '', $sql);
-            };
             $current = $this->createSql($name);
-            if ($current === '' || $schema($current) !== $schema((string) ($table['create_sql'] ?? ''))) {
+            if ($current === '' || self::comparableStructure($current) !== self::comparableStructure((string) ($table['create_sql'] ?? ''))) {
                 /* translators: %s: database table name. */
                 $error = $this->restoreTableError(__('The structure of table %s is different from the backup. No tables were changed.', 'xerotact-shield-x-security'), $name);
                 throw $error;
             }
         }
+    }
+
+    /**
+     * The structure that a table definition describes, without the spelling of one server version.
+     *
+     * Left out: constraint names, index order, integer display widths, the next automatic number, words that repeat a default,
+     * and utf8mb3 for utf8. Types, lengths, null rules, defaults, collations, keys and expressions stay.
+     */
+    private static function comparableStructure(string $sql): string
+    {
+        // Names, literals and comments keep their exact bytes behind a number, so only the grammar changes below.
+        $kept = [];
+        $text = (string) preg_replace_callback(
+            '~`(?:``|[^`])*+`|\'(?:\'\'|\\\\.|[^\'\\\\])*+\'|"(?:""|\\\\.|[^"\\\\])*+"~s',
+            static function (array $match) use (&$kept): string {
+                $kept[] = $match[0];
+
+                return "\x01" . (count($kept) - 1) . "\x02";
+            },
+            $sql
+        );
+        $text = strtolower((string) preg_replace('~/\*M?!\d*|\*/~', ' ', $text));
+        $text = (string) preg_replace(
+            ['/\butf8mb3(?![a-z0-9])/', '/\b_utf8(?:mb4)?\s*(?=\x01)/', '/\bcurrent_timestamp\(\s*\)/', '/\s+/'],
+            ['utf8', '', 'current_timestamp', ' '],
+            $text
+        );
+        $restore = static function (string $part) use (&$kept): string {
+            return (string) preg_replace_callback('/\x01(\d+)\x02/', static function (array $match) use (&$kept): string {
+                return $kept[(int) $match[1]];
+            }, $part);
+        };
+
+        $members = [];
+        $start = $depth = 0;
+        $end = strlen($text);
+        for ($at = 0; $at < $end; $at++) {
+            if ($text[$at] === '(' && ++$depth === 1 && $start === 0) {
+                $members[] = substr($text, 0, $at);
+                $start = $at + 1;
+            } elseif (($text[$at] === ',' && $depth === 1) || ($text[$at] === ')' && --$depth === 0)) {
+                $members[] = trim(substr($text, $start, $at - $start));
+                $start = $at + 1;
+                if ($depth === 0) {
+                    break;
+                }
+            }
+        }
+        $head = trim((string) array_shift($members));
+        $options = substr($text, $start);
+        $charset = preg_match('/\bcharset=(\w+)/', $options, $match) === 1 ? $match[1] : '';
+        $collation = preg_match('/\bcollate=(\w+)/', $options, $match) === 1 ? $match[1] : self::serverCollation($charset);
+        $options = (string) preg_replace('/\bauto_increment=\d+|(?:\bdefault )?\b(?:charset|collate)=\w+/', ' ', $options);
+        // MySQL 8 states that a table is not encrypted. Older servers leave that out.
+        $options = (string) preg_replace("/\\bdefault encryption='n'/i", ' ', $restore($options));
+
+        $columns = $others = [];
+        foreach ($members as $member) {
+            if (preg_match('/^(\x01\d+\x02) ([a-z]+(?: ?\([^)]*\))?)(?: character set (\w+))?(?: collate (\w+))?(.*)$/', $member, $match) !== 1) {
+                $member = (string) preg_replace(
+                    ['/^constraint \x01\d+\x02 (?=foreign key\b|check\b)/', '/ on (?:delete|update) (?:no action|restrict)\b/', '/ using btree\b/'],
+                    '',
+                    $member
+                );
+                $others[] = $restore($member);
+                continue;
+            }
+            [, $name, $type, $set, $collate, $rest] = $match;
+            if (preg_match('/^ (?:unsigned )?zerofill\b/', $rest) !== 1) {
+                // The width of an ordinary number changes nothing. With ZEROFILL it changes the value that is read.
+                $type = (string) preg_replace('/^((?:tiny|small|medium|big)?int|year) ?\(\d+\)$/', '$1', $type);
+            }
+            if (preg_match('/^(?:(?:var)?char|(?:tiny|medium|long)?text|enum|set)\b/', $type) === 1) {
+                $type .= ' collate ' . ($collate !== '' ? $collate : ($set !== '' ? self::serverCollation($set) : $collation));
+            }
+            $rest = (string) preg_replace(
+                ['/ default null\b/', '/ default (-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?= |$)/', '/\) persistent\b/'],
+                ['', " default '$1'", ') stored'],
+                $rest
+            );
+            $columns[] = $restore($name . ' ' . $type . $rest);
+        }
+        sort($others, SORT_STRING);
+
+        return $restore($head) . "\n" . implode("\n", array_merge($columns, $others)) . "\n"
+            . $collation . trim((string) preg_replace('/\s+/', ' ', $options));
+    }
+
+    /** The collation that a server means when it writes only the character set. Newer servers always write their newer defaults. */
+    private static function serverCollation(string $charset): string
+    {
+        $other = ['latin1' => 'swedish', 'swe7' => 'swedish', 'dec8' => 'swedish', 'latin5' => 'turkish', 'hp8' => 'english',
+            'big5' => 'chinese', 'gbk' => 'chinese', 'gb2312' => 'chinese', 'gb18030' => 'chinese', 'sjis' => 'japanese',
+            'ujis' => 'japanese', 'cp932' => 'japanese', 'eucjpms' => 'japanese', 'euckr' => 'korean', 'tis620' => 'thai'];
+
+        return $charset === '' || $charset === 'binary' ? $charset : $charset . '_' . ($other[$charset] ?? 'general') . '_ci';
     }
 
     private function restoreTableError(string $message, string $table): \RuntimeException
@@ -2924,7 +3023,9 @@ final class DatabaseBackupManager
                 $query = $cursorColumn !== '' && $cursor !== ''
                     ? $this->prepareTableRowsKeysetQuery($name, $cursorColumn, $cursor, $limit)
                     : $this->prepareTableRowsQuery($name, $limit, $offset);
-                $rows = $query === '' ? null : $this->wpdb->get_results($query . ' FOR UPDATE', ARRAY_A);
+                $rows = $query === '' ? null : $this->withoutCharsetGuess($query, function () use ($query) {
+                    return $this->wpdb->get_results($query . ' FOR UPDATE', ARRAY_A);
+                });
                 if (!is_array($rows) || $this->wpdb->hasFailedQuery()) {
                     throw new \RuntimeException('A database restore table could not be locked and verified.');
                 }
@@ -3017,22 +3118,30 @@ final class DatabaseBackupManager
         return empty($selectedMap) ? $tablesToRestore : [];
     }
 
-    /** Verify page bytes and row totals before any DDL or table clear, one page at a time. */
-    private function archiveRowsValid(array $backup, array $tables, ?\ZipArchive $zip): bool
+    /**
+     * Verify page bytes and row totals before any DDL or table clear, one page at a time.
+     *
+     * @param bool $forRestore Also check that the tables of this site can take every saved column.
+     */
+    private function archiveRowsValid(array $backup, array $tables, ?\ZipArchive $zip, bool $forRestore = false): bool
     {
+        $this->restoreRefusal = '';
         try {
             foreach ($tables as $table) {
                 $rows = 0;
+                $columns = $forRestore ? $this->restoreTargetColumns($table) : [];
                 $required = $this->invisibleArchiveFields((string) ($table['create_sql'] ?? ''));
                 if ($zip !== null && !empty($table['pages'])) {
                     foreach ($table['pages'] as $page) {
                         $batch = $this->readRestorePage($backup, $zip, $page);
                         $this->requireInvisibleFields($batch, $required);
+                        $this->requireTargetColumns($table, $batch, $columns);
                         $rows += count($batch);
                         unset($batch);
                     }
                 } elseif (isset($table['rows']) && is_array($table['rows'])) {
                     $this->requireInvisibleFields($table['rows'], $required);
+                    $this->requireTargetColumns($table, $table['rows'], $columns);
                     $rows = count($table['rows']);
                 } elseif ($zip === null || ($table['pages'] ?? null) !== []) {
                     return false;
@@ -3042,9 +3151,106 @@ final class DatabaseBackupManager
                 }
             }
         } catch (\Throwable $error) {
+            if ($error->getCode() === self::RESTORE_TABLE_REFUSED) {
+                $this->restoreRefusal = $error->getMessage();
+            }
             return false;
         }
         return true;
+    }
+
+    /** @return array<string,bool> Every column of the table that the restore writes to, true when the server fills it. */
+    private function restoreTargetColumns(array $table): array
+    {
+        $name = (string) ($table['name'] ?? '');
+        $columns = [];
+        if (!$this->validTableName($name)) {
+            return $columns;
+        }
+        if ($this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A)) {
+            foreach ($this->columnMetadata($name) as $column) {
+                $columns[(string) $column['Field']] = self::isGeneratedColumn($column);
+            }
+            return $columns;
+        }
+        foreach ($this->archiveColumns((string) ($table['create_sql'] ?? '')) as $column => $definition) {
+            $columns[$column] = self::definesGeneratedColumn($definition);
+        }
+        return $columns;
+    }
+
+    /** @return array<string,string> Column name => definition, as SHOW CREATE TABLE wrote them. */
+    private function archiveColumns(string $sql): array
+    {
+        $columns = [];
+        if (preg_match_all('/^\s*`((?:``|[^`])+)`\s+(.+)$/m', $sql, $matches, PREG_SET_ORDER)) {
+            foreach ($matches as $match) {
+                $columns[str_replace('``', '`', $match[1])] = $match[2];
+            }
+        }
+        return $columns;
+    }
+
+    private static function definesGeneratedColumn(string $definition): bool
+    {
+        return preg_match('/\bAS\s*\(/i', $definition) === 1;
+    }
+
+    private static function isGeneratedColumn(array $column): bool
+    {
+        return preg_match('/\b(?:VIRTUAL|STORED|PERSISTENT)\s+GENERATED\b/i', (string) ($column['Extra'] ?? '')) === 1;
+    }
+
+    /**
+     * A saved value without a place in the table would be lost, so refuse it before anything changes.
+     *
+     * @param array<string,bool> $columns
+     */
+    private function requireTargetColumns(array $table, array $rows, array $columns): void
+    {
+        if ($columns === []) {
+            return;
+        }
+        $saved = [];
+        foreach ($rows as $row) {
+            $saved += is_array($row) ? $row : [];
+        }
+        $source = null;
+        foreach (array_keys($saved) as $column) {
+            $target = self::targetColumn((string) $column, $columns);
+            if ($target !== null && $columns[$target]) {
+                // The server fills this column. The saved value may only be left out when it was computed before, too.
+                $source = $source ?? $this->archiveColumns((string) ($table['create_sql'] ?? ''));
+                $target = isset($source[$column]) && !self::definesGeneratedColumn($source[$column]) ? null : $target;
+            }
+            if ($target === null) {
+                $error = $this->unknownColumn((string) $table['name']);
+                throw $error;
+            }
+        }
+    }
+
+    private function unknownColumn(string $table): \RuntimeException
+    {
+        return $this->restoreTableError(
+            /* translators: %s: database table name. */
+            __('The backup of table %s contains a column that the table on this site cannot store. No tables were changed.', 'xerotact-shield-x-security'),
+            $table
+        );
+    }
+
+    /** Only a name that the server reported is used in a statement. Like the server, ignore the case of plain letters. */
+    private static function targetColumn(string $column, array $columns): ?string
+    {
+        if (isset($columns[$column])) {
+            return $column;
+        }
+        foreach (array_keys($columns) as $name) {
+            if (strcasecmp((string) $name, $column) === 0) {
+                return (string) $name;
+            }
+        }
+        return null;
     }
 
     /** @return array<int,array<string,mixed>> Every foreign key column that touches this database. */
@@ -3139,7 +3345,9 @@ final class DatabaseBackupManager
             $sql = 'SELECT 1 FROM ' . $this->quoteIdentifier($key['child']) . ' c WHERE '
                 . implode(' AND ', $required) . ' AND NOT EXISTS (SELECT 1 FROM '
                 . $this->quoteIdentifier($key['parent']) . ' p WHERE ' . implode(' AND ', $join) . ') LIMIT 1';
-            $rows = $this->wpdb->get_results($sql, ARRAY_A);
+            $rows = $this->withoutCharsetGuess($sql, function () use ($sql) {
+                return $this->wpdb->get_results($sql, ARRAY_A);
+            });
             if ($rows !== [] || !empty($this->wpdb->last_error)) {
                 throw new \RuntimeException('The backup has missing or unverifiable related rows. Create a new consistent backup.');
             }
@@ -3174,19 +3382,17 @@ final class DatabaseBackupManager
                         $sql = 'CREATE TEMPORARY TABLE ' . $this->quoteIdentifier($scratch)
                             . ($side === 'parent' ? ' (INDEX (' . $projection . '))' : '')
                             . ' ENGINE=InnoDB AS SELECT ' . $projection . ' FROM ' . $this->quoteIdentifier($name) . ' WHERE 0';
-                        if ($this->wpdb->query($sql) === false) {
+                        $created = $this->withoutCharsetGuess($sql, function () use ($sql) {
+                            return $this->wpdb->query($sql);
+                        });
+                        if ($created === false) {
                             throw new \RuntimeException('Could not create a temporary table to verify related backup rows.');
                         }
                         $temporary[] = $scratch;
                         $key[$side] = $scratch;
                         $count = 0;
                         $mask = array_fill_keys($columns, true);
-                        $bits = [];
-                        foreach ($this->columnMetadata($name) as $column) {
-                            if (self::isBitColumn($column)) {
-                                $bits[(string) $column['Field']] = true;
-                            }
-                        }
+                        [$bits, $texts] = self::writeColumnKinds($this->columnMetadata($name));
                         foreach ($this->archiveBatches($backup, $table, $zip) as $batch) {
                             $values = [];
                             foreach ($batch as $row) {
@@ -3196,7 +3402,7 @@ final class DatabaseBackupManager
                                 }
                                 $values[] = $tuple;
                             }
-                            $count += $this->insertRestoreRows($scratch, $columns, $values, $bits);
+                            $count += $this->insertRestoreRows($scratch, $columns, $values, $bits, $texts);
                         }
                         if ($count !== (int) ($table['rows_exported'] ?? -1)) {
                             throw new \RuntimeException('Backup key verification was incomplete.');
@@ -3329,14 +3535,14 @@ final class DatabaseBackupManager
             return false;
         }
         if (($backup['format'] ?? '') !== 'shieldx-db-json-v2') {
-            return $this->archiveRowsValid($backup, $tables, null);
+            return $this->archiveRowsValid($backup, $tables, null, true);
         }
         $zip = new \ZipArchive();
         if ($zip->open((string) ($backup['_path'] ?? ''), \ZipArchive::CHECKCONS) !== true) {
             return false;
         }
         try {
-            return $this->archiveRowsValid($backup, $tables, $zip);
+            return $this->archiveRowsValid($backup, $tables, $zip, true);
         } finally {
             $zip->close();
         }
@@ -3377,8 +3583,9 @@ final class DatabaseBackupManager
         if ((string) ($backup['format'] ?? '') === 'shieldx-db-json-v2') {
             return $this->restorePartBasedBackup($backup, $tablesToRestore, $expected);
         }
-        if (!$this->archiveRowsValid($backup, $tablesToRestore, null)) {
-            return ['ok' => false, 'backup_id' => $backupId, 'message' => 'Database backup row verification failed before restore.'];
+        if (!$this->archiveRowsValid($backup, $tablesToRestore, null, true)) {
+            return ['ok' => false, 'backup_id' => $backupId,
+                'message' => $this->restoreRefusal !== '' ? $this->restoreRefusal : 'Database backup row verification failed before restore.'];
         }
 
         if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
@@ -3536,10 +3743,11 @@ final class DatabaseBackupManager
                 ];
             }
         }
-        if (!$this->archiveRowsValid($backup, $tablesToRestore, $zip)) {
+        if (!$this->archiveRowsValid($backup, $tablesToRestore, $zip, true)) {
             $zip->close();
             return ['ok' => false, 'backup_id' => $backupId,
-                'message' => __('Database backup page verification failed. No tables were changed.', 'xerotact-shield-x-security')];
+                'message' => $this->restoreRefusal !== '' ? $this->restoreRefusal
+                    : __('Database backup page verification failed. No tables were changed.', 'xerotact-shield-x-security')];
         }
         try {
             if ($expected === null) {
@@ -3658,9 +3866,10 @@ final class DatabaseBackupManager
             // The commit may have reached the database, so cached rows can no longer be trusted.
             $this->flushObjectCache();
             $message = 'The database did not confirm the restore transaction. Check the restored tables before retrying.';
+        } elseif ($error->getCode() === self::RESTORE_TABLE_REFUSED) {
+            $message = $error->getMessage();
         } elseif (!$verifiedBefore) {
-            $message = $error->getCode() === self::RESTORE_TABLE_REFUSED ? $error->getMessage()
-                : 'A protected database table changed after the backup or could not be verified. No restore was applied.';
+            $message = 'A protected database table changed after the backup or could not be verified. No restore was applied.';
         }
         $changed = !$committing && !$verifiedBefore ? $this->changedRestoreTables : [];
         return ['ok' => false, 'changed_tables' => $changed, 'commit_uncertain' => $committing, 'message' => $message, 'backup_id' => $backupId];
@@ -5747,7 +5956,9 @@ final class DatabaseBackupManager
             throw new \RuntimeException('Could not prepare a database backup page query.');
         }
 
-        $rows = $this->wpdb->get_results($query, defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
+        $rows = $this->withoutCharsetGuess($query, function () use ($query) {
+            return $this->wpdb->get_results($query, defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
+        });
         if (!is_array($rows) || !empty($this->wpdb->last_error)) {
             throw new \RuntimeException('Could not read a database backup page.');
         }
@@ -5824,7 +6035,7 @@ final class DatabaseBackupManager
         $columns = [];
         $explicit = false;
         foreach ($this->columnMetadata($table) as $column) {
-            if (!empty($column['Field'])) {
+            if ((string) ($column['Field'] ?? '') !== '') {
                 $field = $this->quoteIdentifier((string) $column['Field']);
                 $bit = self::isBitColumn($column);
                 // Database drivers return BIT either as bytes or as a number. Always export the number.
@@ -5839,7 +6050,7 @@ final class DatabaseBackupManager
 
     private function prepareTableRowsKeysetQuery(string $table, string $column, string $cursor, int $limit): string
     {
-        if (!$this->validTableName($table) || !$this->validColumnName($column)
+        if (!$this->validTableName($table) || $column === ''
             || preg_match('/^-?\d+$/', $cursor) !== 1
             || !method_exists($this->wpdb, 'prepare')) {
             return '';
@@ -5851,7 +6062,8 @@ final class DatabaseBackupManager
         }
 
         $prepared = $this->wpdb->prepare(
-            $identifierSql . ' WHERE ' . $this->quoteIdentifier($column) . ' > %s ORDER BY ' . $this->quoteIdentifier($column) . ' LIMIT %d',
+            self::preparableSql($identifierSql . ' WHERE ' . $this->quoteIdentifier($column)) . ' > %s ORDER BY '
+                . self::preparableSql($this->quoteIdentifier($column)) . ' LIMIT %d',
             $cursor,
             $limit
         );
@@ -5866,11 +6078,11 @@ final class DatabaseBackupManager
             return '';
         }
 
-        $orderBy = $this->tableOrderBySql($table);
+        $sql = self::preparableSql($identifierSql . $this->tableOrderBySql($table));
         if ($offset === null) {
-            $prepared = $this->wpdb->prepare($identifierSql . $orderBy . ' LIMIT %d', $limit);
+            $prepared = $this->wpdb->prepare($sql . ' LIMIT %d', $limit);
         } else {
-            $prepared = $this->wpdb->prepare($identifierSql . $orderBy . ' LIMIT %d, %d', $offset, $limit);
+            $prepared = $this->wpdb->prepare($sql . ' LIMIT %d, %d', $offset, $limit);
         }
 
         return is_string($prepared) ? $prepared : '';
@@ -5885,9 +6097,6 @@ final class DatabaseBackupManager
 
         $quoted = [];
         foreach ($columns as $column) {
-            if (!$this->validColumnName($column)) {
-                return '';
-            }
             $quoted[] = $this->quoteIdentifier($column);
         }
 
@@ -5929,7 +6138,7 @@ final class DatabaseBackupManager
         $columns = [];
         foreach ($rows as $row) {
             $column = (string) ($row['Column_name'] ?? $row['column_name'] ?? '');
-            if (!$this->validColumnName($column)) {
+            if ($column === '') {
                 throw new \RuntimeException('Cannot export an incomplete primary key.');
             }
             $columns[] = $column;
@@ -5970,19 +6179,19 @@ final class DatabaseBackupManager
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads table metadata once to choose a deterministic resumable cursor.
         $rows = $this->wpdb->get_results($prepared, defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
-        $type = is_array($rows) && isset($rows[0]) && is_array($rows[0])
-            ? (string) ($rows[0]['Type'] ?? $rows[0]['type'] ?? '')
-            : '';
+        $type = '';
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            // The comparison above may also find a name with another accent.
+            if (($row['Field'] ?? $column) === $column) {
+                $type = (string) ($row['Type'] ?? $row['type'] ?? '');
+                break;
+            }
+        }
         $this->numericPrimaryKeyColumns[$table] = preg_match('/^(?:tinyint|smallint|mediumint|int|bigint)(?:\(\d+\))?(?:\s+unsigned)?$/i', trim($type)) === 1
             ? $column
             : '';
 
         return $this->numericPrimaryKeyColumns[$table];
-    }
-
-    private function validColumnName(string $column): bool
-    {
-        return preg_match('/^[A-Za-z0-9_-]+$/D', $column) === 1;
     }
 
     private function validTableName(string $table): bool
@@ -6267,18 +6476,17 @@ final class DatabaseBackupManager
     {
         $generated = [];
         $required = [];
-        $bits = [];
-        foreach ($this->columnMetadata($table) as $column) {
-            $extra = (string) ($column['Extra'] ?? '');
-            if (self::isBitColumn($column)) {
-                $bits[(string) $column['Field']] = true;
-            }
-            if (preg_match('/\b(?:VIRTUAL|STORED|PERSISTENT)\s+GENERATED\b/i', $extra)) {
+        $targets = [];
+        $metadata = $this->columnMetadata($table);
+        foreach ($metadata as $column) {
+            $targets[(string) $column['Field']] = true;
+            if (self::isGeneratedColumn($column)) {
                 $generated[$column['Field']] = true;
-            } elseif (stripos($extra, 'INVISIBLE') !== false) {
+            } elseif (stripos((string) ($column['Extra'] ?? ''), 'INVISIBLE') !== false) {
                 $required[$column['Field']] = true;
             }
         }
+        [$bits, $texts] = self::writeColumnKinds($metadata);
         $this->requireInvisibleFields($rows, $required);
 
         $restored = 0;
@@ -6291,7 +6499,11 @@ final class DatabaseBackupManager
                 continue;
             }
 
-            $insert = $this->cleanRestoreRow($this->decodeDatabaseRow($row));
+            $insert = $this->cleanRestoreRow($this->decodeDatabaseRow($row), $targets);
+            if ($insert === null) {
+                $error = $this->unknownColumn($table);
+                throw $error;
+            }
             if (empty($insert)) {
                 continue;
             }
@@ -6312,7 +6524,7 @@ final class DatabaseBackupManager
             }
             $columns = array_keys($insert);
             if (!empty($batch) && $columns !== $batchColumns) {
-                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
+                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits, $texts);
                 $batch = [];
                 $batchColumns = [];
                 $batchBytes = 0;
@@ -6324,7 +6536,7 @@ final class DatabaseBackupManager
 
             $rowBytes = $this->estimatedRestoreRowSqlBytes($insert);
             if (!empty($batch) && ($batchBytes + $rowBytes) > self::RESTORE_INSERT_BATCH_BYTES) {
-                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
+                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits, $texts);
                 $batch = [];
                 $batchColumns = $columns;
                 $batchBytes = 0;
@@ -6333,7 +6545,7 @@ final class DatabaseBackupManager
             $batch[] = $insert;
             $batchBytes += $rowBytes;
             if (count($batch) >= self::RESTORE_INSERT_BATCH_ROWS) {
-                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
+                $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits, $texts);
                 $batch = [];
                 $batchColumns = [];
                 $batchBytes = 0;
@@ -6341,7 +6553,7 @@ final class DatabaseBackupManager
         }
 
         if (!empty($batch)) {
-            $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits);
+            $restored += $this->insertRestoreRows($table, $batchColumns, $batch, $bits, $texts);
         }
 
         return $restored;
@@ -6366,17 +6578,36 @@ final class DatabaseBackupManager
         return $bytes;
     }
 
+    /** @return array{0:array<string,bool>,1:array<string,bool>} The BIT columns, and the columns that hold text. */
+    private static function writeColumnKinds(array $metadata): array
+    {
+        $bits = $texts = [];
+        foreach ($metadata as $column) {
+            $name = (string) ($column['Field'] ?? '');
+            if (self::isBitColumn($column)) {
+                $bits[$name] = true;
+            } elseif ((string) ($column['Collation'] ?? '') !== '' || strcasecmp((string) ($column['Type'] ?? ''), 'json') === 0) {
+                $texts[$name] = true;
+            }
+        }
+        return [$bits, $texts];
+    }
+
     /**
      * @param array<string,mixed> $row
-     * @return array<string,mixed>
+     * @param array<string,bool>  $targets Columns that the server reported.
+     * @return array<string,mixed>|null Null when a saved column has no place in the table.
      */
-    private function cleanRestoreRow(array $row): array
+    private function cleanRestoreRow(array $row, array $targets = []): ?array
     {
         $insert = [];
         foreach ($row as $key => $value) {
             $column = (string) $key;
-            if (!$this->validColumnName($column)) {
-                continue;
+            if ($targets !== [] && !isset($targets[$column])) {
+                $column = self::targetColumn($column, $targets);
+                if ($column === null || array_key_exists($column, $insert)) {
+                    return null;
+                }
             }
 
             if (is_bool($value)) {
@@ -6390,11 +6621,12 @@ final class DatabaseBackupManager
     }
 
     /**
-     * @param array<int,string>              $columns
+     * @param array<int,int|string>          $columns Names that the server reported. PHP turns a name such as 2024 into a number.
      * @param array<int,array<string,mixed>> $rows
      * @param array<string,bool>             $bits BIT columns, stored as a decimal number or as raw bytes.
+     * @param array<string,bool>             $texts Columns that hold text in the character set of the connection.
      */
-    private function insertRestoreRows(string $table, array $columns, array $rows, array $bits = []): int
+    private function insertRestoreRows(string $table, array $columns, array $rows, array $bits = [], array $texts = []): int
     {
         if (empty($columns) || empty($rows) || !$this->validTableName($table) || !method_exists($this->wpdb, 'prepare')) {
             return 0;
@@ -6402,15 +6634,12 @@ final class DatabaseBackupManager
 
         $columnSql = [];
         foreach ($columns as $column) {
-            if (!$this->validColumnName($column)) {
-                return 0;
-            }
-
-            $columnSql[] = $this->quoteIdentifier($column);
+            $columnSql[] = $this->quoteIdentifier((string) $column);
         }
 
         $args = [];
         $valueRows = [];
+        $charset = $this->connectionCharset();
         foreach ($rows as $row) {
             $placeholders = [];
             foreach ($columns as $column) {
@@ -6431,6 +6660,9 @@ final class DatabaseBackupManager
                 } elseif (is_float($value)) {
                     $placeholders[] = '%f';
                     $args[] = $value;
+                } elseif (is_string($value) && preg_match('//u', $value) !== 1 && isset($texts[$column]) && $charset !== '') {
+                    // Text of a connection without UTF-8. Plain bytes would skip the conversion to the column's character set.
+                    $placeholders[] = '_' . $charset . " X'" . bin2hex($value) . "'";
                 } elseif (is_string($value) && preg_match('//u', $value) !== 1) {
                     $placeholders[] = 'UNHEX(%s)';
                     $args[] = bin2hex($value);
@@ -6442,18 +6674,71 @@ final class DatabaseBackupManager
             $valueRows[] = '(' . implode(',', $placeholders) . ')';
         }
 
-        $sql = 'INSERT INTO ' . $this->quoteIdentifier($table) . ' (' . implode(',', $columnSql) . ') VALUES ' . implode(',', $valueRows);
-        $prepared = $args === [] ? $sql : $this->wpdb->prepare($sql, ...$args);
+        $sql = 'INSERT INTO ' . $this->quoteIdentifier($table) . ' (' . implode(',', $columnSql) . ')';
+        $prepared = $args === [] ? $sql . ' VALUES ' . implode(',', $valueRows)
+            // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- One placeholder is generated for every value above; every value is passed to prepare.
+            : $this->wpdb->prepare(self::preparableSql($sql) . ' VALUES ' . implode(',', $valueRows), ...$args);
         if (!is_string($prepared) || $prepared === '') {
             throw new \RuntimeException('Could not prepare backup rows for restore.');
         }
 
         // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Prepared immediately above; identifiers are validated and quoted by SHIELD-X.
-        if ($this->wpdb->query($prepared) === false) {
-            throw new \RuntimeException('Could not insert backup rows.');
+        $written = $this->withoutCharsetGuess($prepared, function () use ($prepared) {
+            return $this->wpdb->query($prepared);
+        });
+        if ($written === false || !$this->textStoredExactly($prepared)) {
+            /* translators: %s: database table name. */
+            $error = $this->restoreTableError(__('The restore stopped because the saved rows of table %s could not be written unchanged. All changes were undone.', 'xerotact-shield-x-security'), $table);
+            throw $error;
         }
 
         return count($rows);
+    }
+
+    /** Without strict mode the server replaces a character that the column cannot hold and only leaves a warning. */
+    private function textStoredExactly(string $sql): bool
+    {
+        if (preg_match('/[^\x00-\x7F]| X\'/', $sql) !== 1) {
+            return true;
+        }
+        $warnings = $this->wpdb->get_results('SHOW WARNINGS', ARRAY_A);
+        foreach (is_array($warnings) ? $warnings : [] as $warning) {
+            // 1366: incorrect string value. 1300: invalid character string.
+            if (in_array((int) ($warning['Code'] ?? 0), [1300, 1366], true)) {
+                return false;
+            }
+        }
+        return is_array($warnings);
+    }
+
+    /**
+     * WordPress checks a whole statement against the most limited character set of its table, and then refuses correct text
+     * in another column. The server converts every value for its own column, so let the statement pass as it is.
+     *
+     * @return mixed
+     */
+    private function withoutCharsetGuess(string $sql, callable $run)
+    {
+        if (preg_match('/[^\x00-\x7F]/', $sql) !== 1 || !function_exists('add_filter') || !function_exists('remove_filter')) {
+            return $run();
+        }
+        $unchecked = static function (): string {
+            return 'binary';
+        };
+        add_filter('pre_get_table_charset', $unchecked, PHP_INT_MAX);
+        try {
+            return $run();
+        } finally {
+            remove_filter('pre_get_table_charset', $unchecked, PHP_INT_MAX);
+        }
+    }
+
+    /** A percent sign in a column name is no placeholder. */
+    private static function preparableSql(string $sql): string
+    {
+        return (string) preg_replace_callback('/`(?:``|[^`])*`/', static function (array $match): string {
+            return str_replace('%', '%%', $match[0]);
+        }, $sql);
     }
 
     private function quoteIdentifier(string $identifier): string

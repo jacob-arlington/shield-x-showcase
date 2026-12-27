@@ -22,6 +22,11 @@ final class ScheduledRestorePointRunner
     public const PROGRESS_CONTINUATION_ARG = 'progress';
     private const PROGRESS_CONTINUATION_DELAY = 60;
     private const HANDOFF_RETRIES = 3;
+    /** One upload step. A system cron often has minutes between two ticks and no time limit, so it does more at once. */
+    private const UPLOAD_SECONDS = 20;
+    private const UPLOAD_SECONDS_CLI = 120;
+    /** Stopped steps without any finished file, before the upload moves to the queue and no longer blocks new backups. */
+    private const UPLOAD_TRIES = 5;
     private const PAUSE_NOTICE = 'shieldx_restore_point_pause_notice';
     private const SPACE_NOTICE = 'shieldx_restore_point_space_notice';
     private const PROGRESS_BATCH_FILES = 2500;
@@ -42,8 +47,15 @@ final class ScheduledRestorePointRunner
     /** @var int Time for one schedule tick. */
     private $captureSeconds;
 
-    public function __construct(RestorePointManager $restorePoints, ScheduledRestorePointSettings $settings, ?AuditLogger $logger = null, int $captureSeconds = self::PROGRESS_MAX_SECONDS)
+    /** @var float Time for one upload step. */
+    private $uploadSeconds;
+
+    /** @var resource|null Free again as soon as this process ends, also when the server stops it. */
+    private $workerLock;
+
+    public function __construct(RestorePointManager $restorePoints, ScheduledRestorePointSettings $settings, ?AuditLogger $logger = null, int $captureSeconds = self::PROGRESS_MAX_SECONDS, float $uploadSeconds = 0.0)
     {
+        $this->uploadSeconds = $uploadSeconds > 0 ? $uploadSeconds : (float) (PHP_SAPI === 'cli' ? self::UPLOAD_SECONDS_CLI : self::UPLOAD_SECONDS);
         $this->captureSeconds = $captureSeconds;
         $this->restorePoints = $restorePoints;
         $this->settings = $settings;
@@ -183,6 +195,11 @@ final class ScheduledRestorePointRunner
                     ScheduledTransferQueue::schedule(self::HOOK);
                     return ['status' => 'skipped', 'reason' => 'lock_active'];
                 }
+                if ($continuation) {
+                    // WordPress already removed this event. Without a new one, nothing continues after the other worker stops.
+                    SchedulerBridge::ensureContinuation(self::HOOK, [self::PROGRESS_CONTINUATION_ARG], 2 * self::PROGRESS_CONTINUATION_DELAY);
+                    return ['status' => 'skipped', 'reason' => 'lock_active'];
+                }
                 $this->safeLog('warning', 'restore_point.schedule_skipped', ['reason' => 'lock_active']);
 
                 return [
@@ -196,8 +213,8 @@ final class ScheduledRestorePointRunner
             if ($retryUpload) {
                 return ScheduledTransferQueue::retry(self::HOOK, function (string $id, string $destination): array {
                     $local = $this->restorePoints->localRestorePointResult($id);
-                    return BackupStorageManager::fromWordPress()->deliverScheduled($id, $local, $destination);
-                }, $requestedId);
+                    return BackupStorageManager::fromWordPress()->limitStep($this->uploadSeconds)->deliverScheduled($id, $local, $destination);
+                }, $requestedId, true);
             }
             $checkpoint = $this->restorePoints->scheduledCheckpoint();
             if ($checkpoint === null) {
@@ -457,6 +474,11 @@ final class ScheduledRestorePointRunner
             array_unshift($warningDetails, RestorePointManager::spaceNotice());
         }
 
+        $files = array_sum(array_column(RestorePointManager::fileNotes($progress), 'count'));
+        if ($files > 0) {
+            array_unshift($warningDetails, RestorePointManager::fileNotice($progress));
+        }
+
         $pause = $status === 'paused' ? trim((string) ($progress['paused_reason'] ?? '')) : '';
         if ($status === 'paused' && $pause === '') {
             $pause = (string) ($progress['message'] ?? $progress['error'] ?? '');
@@ -470,7 +492,7 @@ final class ScheduledRestorePointRunner
             'database_backup_id' => (string) ($progress['database_backup_id'] ?? ''),
             'truncated' => $truncated,
             'space_limited' => $spaceLimited,
-            'warning_count' => ($truncated ? 1 : 0) + ($spaceLimited ? 1 : 0) + $databaseWarningCount,
+            'warning_count' => ($truncated ? 1 : 0) + ($spaceLimited ? 1 : 0) + $files + $databaseWarningCount,
             'warning_details' => $this->sanitizeWarningDetails($warningDetails),
             'duration_ms' => (int) round((microtime(true) - $started) * 1000),
             'error' => $status === 'failed' ? (string) ($progress['error'] ?? $progress['message'] ?? 'Restore point failed.') : $pause,
@@ -511,15 +533,38 @@ final class ScheduledRestorePointRunner
             return $this->checkpointPause($restoreId);
         }
 
-        $progress = $upload ? $this->restorePoints->localRestorePointResult($restoreId)
-            : $this->captureWithinBudget($restoreId);
+        $bound = $destination !== '' && $destination !== ScheduledTransferQueue::UNBOUND;
+        $delivering = $upload && $bound;
+        $stopped = false;
+        if ($delivering) {
+            // A server can stop this worker at any time. Count the try and plan the next one before the upload starts.
+            $mark = BackupStorageManager::fromWordPress()->uploadMark($restoreId);
+            $tries = ($state['upload_mark'] ?? '') === $mark ? max(0, (int) ($state['upload_tries'] ?? 0)) + 1 : 1;
+            $stopped = $tries > self::UPLOAD_TRIES;
+            if (!$stopped) {
+                if (!$this->writeProgressState($restoreId, true, $forced, $destination, true, $databaseId, $state['handoff_attempts'] ?? null,
+                    ['upload_mark' => $mark, 'upload_tries' => $tries])) {
+                    return $this->checkpointPause($restoreId);
+                }
+                SchedulerBridge::ensureContinuation(self::HOOK, [self::PROGRESS_CONTINUATION_ARG], self::PROGRESS_CONTINUATION_DELAY * (1 << ($tries - 1)));
+            }
+        }
+
+        if ($stopped) {
+            $message = __('The server stopped the Google Drive upload several times. SHIELD-X tries again later. The local backup was kept.', 'xerotact-shield-x-security');
+            $progress = ['ok' => true, 'status' => 'paused', 'remote_status' => 'paused', 'restore_id' => $restoreId, 'destination' => $destination,
+                'database_backup_id' => $databaseId, 'message' => $message, 'paused_reason' => $message];
+        } else {
+            $progress = $upload ? $this->restorePoints->localRestorePointResult($restoreId)
+                : $this->captureWithinBudget($restoreId);
+        }
         // A worker may have stopped after publishing the manifest but before saving the upload phase.
         if (!$upload && ($progress['status'] ?? '') === 'failed' && $this->restorePoints->completedLocalManifest($restoreId) !== []) {
             $progress = $this->restorePoints->localRestorePointResult($restoreId);
         }
         $status = (string) ($progress['status'] ?? 'failed');
-        $transferAttempted = false;
-        if ($upload && $status === 'failed' && $destination !== '' && $destination !== ScheduledTransferQueue::UNBOUND) {
+        $transferAttempted = $stopped;
+        if ($delivering && $status === 'failed') {
             // Verification failed before delivery. Hand the pin to the queue before clearing either cursor.
             $progress['remote_status'] = 'failed';
             $progress['transfer_blocked'] = true;
@@ -533,7 +578,13 @@ final class ScheduledRestorePointRunner
                 $progress['status'] = $status = 'running';
             } else {
                 $transferAttempted = true;
-                $progress = BackupStorageManager::fromWordPress()->deliverScheduled($restoreId, $progress, $destination);
+                $progress = BackupStorageManager::fromWordPress()->limitStep($this->uploadSeconds)->deliverScheduled($restoreId, $progress, $destination);
+                if (!empty($progress['upload_continues'])) {
+                    $total = max(1, (int) ($progress['upload_total'] ?? 0));
+                    return ['status' => 'running', 'reason' => 'scheduled_restore_point_continuing',
+                        'percent' => min(99, (int) floor(100 * (int) ($progress['upload_done'] ?? 0) / $total)),
+                        'message' => ScheduledTransferQueue::progressMessage($progress)] + $progress;
+                }
                 $remote = (string) ($progress['remote_status'] ?? '');
                 if ($remote !== 'uploaded') {
                     $progress['status'] = $status = $remote === 'paused' ? 'paused' : 'failed';
@@ -541,6 +592,11 @@ final class ScheduledRestorePointRunner
                     $progress['message'] = (string) ($progress['storage_message'] ?? 'The scheduled Google Drive upload could not be verified.');
                 }
             }
+        }
+
+        if ($delivering && function_exists('wp_clear_scheduled_hook')) {
+            // This upload step ended in this request. The code below plans what comes next.
+            wp_clear_scheduled_hook(self::HOOK, [self::PROGRESS_CONTINUATION_ARG]);
         }
 
         if (!$transferAttempted && in_array($status, ['running', 'paused'], true)) {
@@ -599,18 +655,82 @@ final class ScheduledRestorePointRunner
         return $progress;
     }
 
+    /**
+     * The option lease works everywhere, but outlives a worker that the server stopped. The file lock does not.
+     *
+     * @return resource|false|null False when file locks are not available, null when another worker holds it.
+     */
+    private static function openWorkerLock()
+    {
+        $directory = \ShieldX\Storage\FileStorage::fromWordPress()->baseDir() . '/restore-points';
+        $path = $directory . '/.scheduled-worker-' . (function_exists('get_current_blog_id') ? (int) get_current_blog_id() : 1) . '.lock';
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Private advisory lock.
+        $lock = is_link($directory) || is_link($path) || !is_dir($directory) ? false : @fopen($path, 'c+b');
+        if (!is_resource($lock)) {
+            return false;
+        }
+        if (flock($lock, LOCK_EX | LOCK_NB, $busy)) {
+            return $lock;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Private advisory lock.
+        fclose($lock);
+
+        return $busy ? null : false;
+    }
+
+    /** File locks are only certain between workers of one server that use the same folder. */
+    private static function workerPlace(): string
+    {
+        $host = function_exists('gethostname') ? (string) gethostname() : '';
+
+        return $host === '' ? '' : hash('sha256', $host . '|' . \ShieldX\Storage\FileStorage::fromWordPress()->baseDir());
+    }
+
+    /** @param mixed $lease */
+    private static function leaseIsFromHere($lease): bool
+    {
+        return is_array($lease) && is_string($lease['place'] ?? null) && $lease['place'] !== '' && $lease['place'] === self::workerPlace();
+    }
+
     private function acquireLock(): bool
     {
         $token = bin2hex(random_bytes(16));
+        $worker = self::openWorkerLock();
+        if ($worker === null) {
+            return false;
+        }
+        if ($this->claimLease($token, $worker !== false)) {
+            $this->workerLock = $worker ?: null;
+            return true;
+        }
+        if ($worker !== false) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Private advisory lock.
+            fclose($worker);
+        }
+
+        return false;
+    }
+
+    private function claimLease(string $token, bool $locked): bool
+    {
         if (function_exists('add_option') && function_exists('get_option') && function_exists('delete_option')) {
             $state = [
                 'owner' => $token,
                 'expires' => time() + self::LOCK_TTL,
-            ];
+            ] + ($locked ? ['place' => self::workerPlace()] : []);
 
             if (ScheduledBackupLease::claim(self::LOCK_KEY, $state)) {
                 $this->lockOwnerToken = $token;
                 return true;
+            }
+            $stopped = $locked ? get_option(self::LOCK_KEY) : null;
+            if (self::leaseIsFromHere($stopped)) {
+                // Its worker held the same file lock, so it no longer runs.
+                ScheduledBackupLease::release(self::LOCK_KEY, (string) ($stopped['owner'] ?? ''));
+                if (ScheduledBackupLease::claim(self::LOCK_KEY, $state)) {
+                    $this->lockOwnerToken = $token;
+                    return true;
+                }
             }
             return false;
         }
@@ -650,17 +770,26 @@ final class ScheduledRestorePointRunner
     private function releaseOwnedLock(): void
     {
         $token = $this->lockOwnerToken;
+        $worker = $this->workerLock;
         $this->lockOwnerToken = '';
-        if ($token === '') {
-            return;
-        }
+        $this->workerLock = null;
+        try {
+            if ($token === '') {
+                return;
+            }
 
-        if (function_exists('get_option') && function_exists('delete_option')) {
-            ScheduledBackupLease::release(self::LOCK_KEY, $token);
-        }
+            if (function_exists('get_option') && function_exists('delete_option')) {
+                ScheduledBackupLease::release(self::LOCK_KEY, $token);
+            }
 
-        if (function_exists('get_transient') && function_exists('delete_transient') && get_transient(self::LOCK_KEY) === $token) {
-            delete_transient(self::LOCK_KEY);
+            if (function_exists('get_transient') && function_exists('delete_transient') && get_transient(self::LOCK_KEY) === $token) {
+                delete_transient(self::LOCK_KEY);
+            }
+        } finally {
+            if (is_resource($worker)) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Private advisory lock.
+                fclose($worker);
+            }
         }
     }
 
@@ -672,7 +801,14 @@ final class ScheduledRestorePointRunner
         if (function_exists('get_option')) {
             $state = get_option(self::LOCK_KEY, []);
             if (is_array($state) && (int) ($state['expires'] ?? 0) >= time()) {
-                return $state;
+                $worker = self::leaseIsFromHere($state) ? self::openWorkerLock() : null;
+                if (!is_resource($worker)) {
+                    return $state;
+                }
+                // The worker stopped without giving back its lease. The next run takes it over.
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Private advisory lock.
+                fclose($worker);
+                return [];
             }
         }
 
@@ -729,7 +865,7 @@ final class ScheduledRestorePointRunner
         ];
     }
 
-    private function writeProgressState(string $restoreId, bool $upload, bool $forced, string $destination, bool $retry, string $databaseId, ?int $attempts = null): bool
+    private function writeProgressState(string $restoreId, bool $upload, bool $forced, string $destination, bool $retry, string $databaseId, ?int $attempts = null, array $extra = []): bool
     {
         $state = [
             'restore_id' => $restoreId,
@@ -739,7 +875,7 @@ final class ScheduledRestorePointRunner
             'forced' => $forced,
             'retry_continuation' => $retry,
             'updated_at' => self::formatTimestamp(time()),
-        ];
+        ] + $extra;
         if ($attempts !== null) {
             $state['handoff_attempts'] = $attempts;
         }

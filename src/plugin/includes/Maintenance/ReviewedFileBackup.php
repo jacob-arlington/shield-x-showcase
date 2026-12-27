@@ -35,6 +35,10 @@ final class ReviewedFileBackup
 
     private static function saveFile(string $relative, string $expectedHash, string $bytes, int $userId): array
     {
+        $editError = ScannerRemediation::fileEditError($relative, $userId);
+        if ($editError !== '') {
+            throw new \RuntimeException(esc_html($editError));
+        }
         $target = ScopedLocalFile::target($relative);
         $enabled = RestorePointSettings::fromWordPress()->enabled();
         $identity = ScopedLocalFile::currentIdentity($target);
@@ -121,6 +125,11 @@ final class ReviewedFileBackup
 
     public static function applyPrepared(array $before, array $after, callable $checkpoint): void
     {
+        // The queued job runs as its owner, whose role can have changed since the edit was approved.
+        $editError = ScannerRemediation::fileEditError($before['relative']);
+        if ($editError !== '') {
+            throw new \RuntimeException(esc_html($editError));
+        }
         $target = self::receiptTarget($before);
         if ($after['relative'] !== $before['relative'] || $after['parent'] !== $before['parent']) {
             throw new \RuntimeException('The reviewed edit no longer matches its backup.');

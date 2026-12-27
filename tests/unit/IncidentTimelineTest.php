@@ -598,6 +598,73 @@ final class IncidentTimelineTest extends TestCase
         self::assertSame(['system', 'database', 'backup'], array_column($summary, 'category'));
     }
 
+    /** Issue 1426: a request that a rule blocked has a match and a block counter, and older days have no counter for the request itself. */
+    public function testIssue1426ChartsCountEachFirewallRequestOnce(): void
+    {
+        $storage = new FileStorage($this->baseDir);
+        $storage->ensure();
+        $day = static function (int $ago): string {
+            return gmdate('Y-m-d', time() - $ago * 86400);
+        };
+        $row = static function (string $date, string $type, int $count): array {
+            return ['summary_date' => $date, 'event_type' => $type, 'severity' => 'warning', 'count' => $count, 'updated_at' => $date . ' 12:00:00'];
+        };
+        $wpdb = new IncidentTimelineFakeWpdb();
+        $wpdb->summaryRows = [
+            // Five requests blocked by a rule, three by the blocklist.
+            $row($day(0), 'waf.match', 5), $row($day(0), 'waf.block', 8), $row($day(0), 'waf.hit', 8), $row($day(0), 'rate.limit', 4),
+            // Days saved by an older version.
+            $row($day(1), 'waf.block', 6), $row($day(1), 'waf.match', 6),
+            $row($day(2), 'waf.match', 7), $row($day(2), 'waf.block', 2),
+            $row($day(3), 'waf.block', 3),
+        ];
+        $timeline = new IncidentTimeline($storage, $wpdb);
+        $daily = $timeline->dailyActivitySummary(30, true);
+        $chart = $this->overviewChart(['daily_summaries' => $daily, 'events' => []]);
+        self::assertSame([3, 7, 6, 8], array_slice($chart['series']['waf']['values'], -4));
+
+        $totals = [];
+        foreach ($timeline->wafTrendSummary(30) as $summary) {
+            if (($summary['dimension'] ?? '') === 'total') {
+                $totals[$summary['summary_date']] = $summary['count'];
+            }
+        }
+        ksort($totals);
+        self::assertSame([$day(3) => 3, $day(2) => 7, $day(1) => 6, $day(0) => 8], $totals);
+    }
+
+    /** Issue 1426: the same holds when the chart has only audit events. */
+    public function testIssue1426ChartWithoutCountersSkipsTheSecondEventOfARequest(): void
+    {
+        $storage = new FileStorage($this->baseDir);
+        $storage->ensure();
+        $lines = '';
+        foreach ([
+            ['waf.match', ['ip' => '203.0.113.9', 'rules' => ['942100'], 'action' => 'block']],
+            ['waf.block', ['ip' => '203.0.113.9', 'rules' => ['942100'], 'reason' => 'rule_match']],
+            ['waf.block', ['ip' => '203.0.113.9', 'reason' => 'ip_blocklist']],
+            ['rate.limit', ['ip' => '203.0.113.9', 'action' => 'block']],
+        ] as [$event, $context]) {
+            $lines .= json_encode(['time' => gmdate('c'), 'severity' => 'warning', 'event' => $event, 'context' => $context]) . PHP_EOL;
+        }
+        file_put_contents($storage->logFile(), $lines);
+        $events = (new IncidentTimeline($storage, new IncidentTimelineFakeWpdb()))->summary(40)['events'];
+        self::assertCount(4, $events);
+        $chart = $this->overviewChart(['daily_summaries' => [], 'events' => $events]);
+        self::assertSame(2, array_sum($chart['series']['waf']['values']));
+    }
+
+    /** @param array<string,mixed> $timeline */
+    private function overviewChart(array $timeline): array
+    {
+        $method = new \ReflectionMethod(\ShieldX\Admin\AdminPage::class, 'overviewActivityChartData');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+
+        return $method->invoke((new \ReflectionClass(\ShieldX\Admin\AdminPage::class))->newInstanceWithoutConstructor(), $timeline);
+    }
+
     public function testDailyActivitySummaryReadsPersistedCounters(): void
     {
         $storage = new FileStorage($this->baseDir);

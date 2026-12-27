@@ -684,6 +684,16 @@ final class FileShadowCopyManager
         $this->persistIndex([]);
     }
 
+    /** Drop the decoded index. It is read again when it is needed. An open index batch keeps its copy. */
+    public function releaseMemory(): void
+    {
+        if (!is_resource($this->indexMutationLock) && $this->indexBatchDepth === 0 && !$this->indexDirty) {
+            $this->indexCache = null;
+            $this->committedIndex = null;
+            $this->pendingCache = null;
+        }
+    }
+
     private function releaseIndexMutationLock(): void
     {
         if (is_resource($this->indexMutationLock)) {

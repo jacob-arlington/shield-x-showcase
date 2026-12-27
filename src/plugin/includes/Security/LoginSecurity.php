@@ -1663,12 +1663,13 @@ final class LoginSecurity
 
     public function revokeAllSessionsForUser(int $userId): bool
     {
+        $currentUserId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
         $manager = $this->sessionManager($userId);
-        if ($userId <= 0 || !$manager) {
+        // WordPress decides who may edit whom. On a network only a network administrator may edit other users.
+        if ($userId <= 0 || !$manager || ($userId !== $currentUserId && (!function_exists('current_user_can') || !current_user_can('edit_user', $userId)))) {
             return false;
         }
 
-        $currentUserId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
         $currentToken = $userId === $currentUserId ? $this->currentSessionToken() : '';
         if ($currentToken !== '') {
             $manager->destroy_others($currentToken);

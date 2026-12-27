@@ -65,6 +65,10 @@ final class LogCommand
      */
     private function rotate(array $assocArgs, bool $json): void
     {
+        $refused = \ShieldX\Maintenance\BackupScope::sharedFilesError();
+        if ($refused !== '') {
+            \WP_CLI::error($refused);
+        }
         \WP_CLI::confirm('Rotate/delete selected SHIELD-X logs now?', $assocArgs);
         $result = LogRotator::fromWordPress()->rotate(true);
         $failed = !empty($result['failed_files']);

@@ -87,8 +87,18 @@ final class ComponentProvenance
         ];
     }
 
+    private function assertSharedFilesAccess(): void
+    {
+        $error = \ShieldX\Maintenance\BackupScope::sharedFilesError();
+        if ($error !== '') {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The caller escapes this message when it shows it.
+            throw new \RuntimeException($error);
+        }
+    }
+
     public function trustInstalledTheme(string $slug): bool
     {
+        $this->assertSharedFilesAccess();
         $theme = $this->themeBySlug($slug);
         if ($theme === null) {
             return false;
@@ -101,6 +111,7 @@ final class ComponentProvenance
 
     public function trustThemePackage(string $slug, string $archive): bool
     {
+        $this->assertSharedFilesAccess();
         $theme = $this->themeBySlug($slug);
         if ($theme === null || !is_file($archive) || !is_readable($archive) || !class_exists('ZipArchive')) {
             return false;

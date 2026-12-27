@@ -23,7 +23,6 @@ final class TranslationUpdateBackup
         if (!is_object($wp_filesystem) || get_class($wp_filesystem) !== 'WP_Filesystem_Direct' || !defined('WP_LANG_DIR')) {
             throw new \RuntimeException('The local language-pack source and destination could not be verified.');
         }
-        $remote = BackupStorageManager::requiredNativeUpdateStorage();
         $type = $language->type ?? '';
         $locale = $language->language ?? '';
         $slug = $language->slug ?? '';
@@ -147,10 +146,9 @@ final class TranslationUpdateBackup
                     throw new NativeUpdateBackupPending('The language pack requires a resumable file backup. SHIELD-X queued its capture before the update can start.',
                         $job['restore_id'], $job['id']);
                 }
-                $pointLock = ScopedChangeBackup::acquireRestorePointUseLock(RestorePointManager::fromWordPress(), $job['restore_id']);
-                $upload = $remote === null ? [] : NativeUpdateRemoteBackup::requireStreamed($remote, $job['restore_id'], $job['id']);
+                $pointLock = ScopedChangeBackup::acquireRestorePointUseLock(RestorePointManager::fromWordPress(), $job['restore_id'], true);
                 $reference = $capture->authorize($job['id'], $source);
-                return ['id' => $job['restore_id'], 'lock' => $pointLock, 'target_lock' => $lock, 'stream' => $reference, 'remote' => $remote !== null] + $upload;
+                return ['id' => $job['restore_id'], 'lock' => $pointLock, 'target_lock' => $lock, 'stream' => $reference];
             }
             $previous = [];
             $readBytes = 0;
@@ -164,53 +162,16 @@ final class TranslationUpdateBackup
             }
             $before = $context + ['files' => $previous];
             $after = $context + ['files' => $targets];
-            $backup = $remote === null
-                ? ScopedChangeBackup::prepareSingleHostFile(RestorePointManager::TRANSLATION_UPDATE, self::COMPONENT, $before, $after, 0)
-                : NativeUpdateRemoteBackup::prepare($remote, RestorePointManager::TRANSLATION_UPDATE, self::COMPONENT, $before, $after);
-            if ($remote !== null) {
-                $left = $package;
-                foreach (new \FilesystemIterator($source, \FilesystemIterator::SKIP_DOTS) as $file) {
-                    $name = $file->getFilename();
-                    $read = isset($left[$name]) ? ScopedLocalFile::read($file->getPathname()) : null;
-                    if ($read === null || $read['state']['sha256'] !== $left[$name]) {
-                        throw new \RuntimeException('The language pack changed while uploading its backup.');
-                    }
-                    unset($left[$name]);
-                }
-                if ($left !== []) {
-                    throw new \RuntimeException('The language pack changed while uploading its backup.');
-                }
-            }
+            $backup = ScopedChangeBackup::prepareSingleHostFile(RestorePointManager::TRANSLATION_UPDATE, self::COMPONENT, $before, $after, 0);
             if (!self::allMatch($before, self::beforeDigests($before))) {
                 throw new \RuntimeException('The installed language files changed before the update could start.');
             }
-            if ($remote !== null) {
-                foreach ($baseNames as $name) {
-                    foreach (['.po', '.mo', '.l10n.php'] as $suffix) {
-                        if (!array_key_exists($name . $suffix, $targets)
-                            && (file_exists($destination . '/' . $name . $suffix) || is_link($destination . '/' . $name . $suffix))) {
-                            throw new \RuntimeException('A language file appeared while uploading the backup.');
-                        }
-                    }
-                }
-                if (is_dir($destination)) {
-                    foreach (new \FilesystemIterator($destination, \FilesystemIterator::SKIP_DOTS) as $file) {
-                        $name = $file->getFilename();
-                        if (!array_key_exists($name, $targets) && strpos($name, $prefix . '-') === 0 && substr($name, -5) === '.json') {
-                            throw new \RuntimeException('A language file appeared while uploading the backup.');
-                        }
-                    }
-                }
-            }
-            return $backup + ['target_lock' => $lock, 'after' => $after, 'remote' => $remote !== null];
+            return $backup + ['target_lock' => $lock, 'after' => $after];
         } catch (\Throwable $error) {
             if (is_resource($pointLock)) {
                 fclose($pointLock);
             }
             if (isset($backup) && is_resource($backup['lock'])) {
-                if ($remote !== null) {
-                    NativeUpdateRemoteBackup::discardStage($backup);
-                }
                 fclose($backup['lock']);
             }
             fclose($lock);

@@ -1116,6 +1116,150 @@ final class LocalScannerTest extends TestCase
         self::assertSame('quick', $first['result']['database_depth']);
     }
 
+    /** @return array{0:LocalScanner,1:LocalScannerFakeDatabaseWpdb} */
+    private function databaseOnlyScanner(): array
+    {
+        $wpdb = new LocalScannerFakeDatabaseWpdb();
+        $wpdb->optionRows = [['option_name' => 'widget_text', 'option_value' => 'example', 'autoload' => 'yes']];
+        $storage = new FileStorage($this->rootDir . '/private-storage');
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, new DatabaseScanner($wpdb, []), null, null, $storage);
+
+        return [$scanner, $wpdb];
+    }
+
+    /** @return mixed */
+    private function savedJob(LocalScanner $scanner, string $method, $argument)
+    {
+        $call = new \ReflectionMethod(LocalScanner::class, $method);
+        if (PHP_VERSION_ID < 80100) {
+            $call->setAccessible(true);
+        }
+
+        return $call->invoke($scanner, $argument);
+    }
+
+    public function testDatabaseBudgetReadsSeveralPagesInOneBatch(): void
+    {
+        foreach (['quick', 'deep'] as $depth) {
+            $results = [];
+            foreach ([0.0, 4.0] as $seconds) {
+                [$scanner] = $this->databaseOnlyScanner();
+                $id = $scanner->startProgressiveScan(null, ['database'], 'shield-x-scan', true, 'scan', $depth)['scan_id'];
+                for ($batches = 1; $batches < 20; ++$batches) {
+                    $state = $scanner->runProgressiveScanBatch($id, 400, 8, $seconds);
+                    if ($state['status'] !== 'running') {
+                        break;
+                    }
+                }
+                self::assertSame('completed', $state['status']);
+                $results[] = [$batches, $state['result']['database_items_scanned'], $state['result']['database_depth'], $state['result']['database_status'] ?? ''];
+            }
+            self::assertGreaterThan(1, $results[0][0]);
+            self::assertSame(1, $results[1][0], 'All pages fit in one budget.');
+            self::assertSame(array_slice($results[0], 1), array_slice($results[1], 1), 'Coverage must not depend on the budget.');
+            self::assertSame($depth, $results[1][2]);
+        }
+    }
+
+    public function testFailedPageKeepsThePagesReadBeforeItInTheSameBatch(): void
+    {
+        [$scanner, $wpdb] = $this->databaseOnlyScanner();
+        $id = $scanner->startProgressiveScan(null, ['database'])['scan_id'];
+        $wpdb->failingTable = 'wp_posts';
+        self::assertSame('paused', $scanner->runProgressiveScanBatch($id, 400, 8, 4.0)['status']);
+        $saved = $this->savedJob($scanner, 'readScanJob', $id);
+        self::assertSame('posts', $saved['database_state']['phase']);
+        self::assertSame(1, $saved['database_state']['items_scanned']);
+        self::assertSame('running', $saved['database_state']['status']);
+
+        $wpdb->failingTable = '';
+        $wpdb->optionReads = 0;
+        $done = $scanner->runProgressiveScanBatch($id, 400, 8, 4.0);
+        self::assertSame('completed', $done['status']);
+        self::assertSame(1, $done['result']['database_items_scanned']);
+        self::assertSame(0, $wpdb->optionReads, 'A saved page is not read again.');
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testCorePackageIsDownloadedInABatchOfItsOwn(): void
+    {
+        $GLOBALS['shieldx_test_current_user_can'] = true;
+        $GLOBALS['core_download_requests'] = 0;
+        // Every download fails, as on a site without outside access.
+        eval('function wp_remote_get($url, $args = []) { ++$GLOBALS["core_download_requests"]; return ["response" => ["code" => 503], "body" => ""]; }');
+        foreach (['a', 'b', 'c'] as $name) {
+            file_put_contents($this->rootDir . '/wp-includes/' . $name . '.php', '<?php // ' . $name);
+        }
+        $storage = new FileStorage($this->rootDir . '/private-storage');
+        $version = '6.8.3';
+        $make = function () use ($storage, &$version): LocalScanner {
+            return new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null,
+                new CoreFileVerifier($storage, $this->rootDir, $version), $storage);
+        };
+        $id = $make()->startProgressiveScan(null, ['core-includes'])['scan_id'];
+
+        $state = $make()->runProgressiveScanBatch($id);
+        self::assertSame('running', $state['status']);
+        self::assertSame(0, $GLOBALS['core_download_requests'], 'The batch stops before the download.');
+        self::assertSame('core:6.8.3:en_US', $this->savedJob($make(), 'readScanJob', $id)['wanted_package']['key']);
+
+        $make()->runProgressiveScanBatch($id);
+        $requests = $GLOBALS['core_download_requests'];
+        self::assertGreaterThan(0, $requests);
+        self::assertArrayNotHasKey('wanted_package', $this->savedJob($make(), 'readScanJob', $id));
+
+        $done = $make()->runProgressiveScanBatch($id);
+        self::assertSame('completed', $done['status']);
+        self::assertSame(3, $done['result']['files_scanned'], 'A failed download must not skip files.');
+        self::assertSame($requests, $GLOBALS['core_download_requests'], 'A failed download is not repeated in the same scan.');
+
+        // A server that stops the download gets one more try, then the scan continues without the package.
+        $id = $make()->startProgressiveScan(null, ['core-includes'])['scan_id'];
+        $make()->runProgressiveScanBatch($id);
+        $job = $this->savedJob($make(), 'readScanJob', $id);
+        $job['package_attempts'] = ['core:6.8.3:en_US' => 2];
+        unset($job['wanted_package']);
+        $this->savedJob($make(), 'writeScanJob', $job);
+        self::assertSame('completed', $make()->runProgressiveScanBatch($id)['status']);
+        self::assertSame($requests, $GLOBALS['core_download_requests']);
+
+        // A file that was partly read waits as well, and keeps its place.
+        $id = $make()->startProgressiveScan(null, ['core-includes'])['scan_id'];
+        $make()->runProgressiveScanBatch($id);
+        $job = $this->savedJob($make(), 'readScanJob', $id);
+        $path = $job['wanted_package']['path'];
+        unset($job['wanted_package']);
+        $job['stream_resume'] = ['path' => $path, 'offset' => 5, 'hash' => hash_file('sha256', $this->rootDir . '/' . $path), 'engine_version' => ScanRuleEngine::ENGINE_VERSION];
+        $this->savedJob($make(), 'writeScanJob', $job);
+        $make()->runProgressiveScanBatch($id);
+        $saved = $this->savedJob($make(), 'readScanJob', $id);
+        self::assertSame($path, $saved['wanted_package']['path']);
+        self::assertSame($job['stream_resume'], $saved['stream_resume']);
+        self::assertSame($requests, $GLOBALS['core_download_requests']);
+        $make()->runProgressiveScanBatch($id);
+        $done = $make()->runProgressiveScanBatch($id);
+        self::assertSame('completed', $done['status']);
+        self::assertSame(3, $done['result']['files_scanned']);
+        $requests = $GLOBALS['core_download_requests'];
+
+        // WordPress is updated between the request for a package and its download, and again after a failed download.
+        $id = $make()->startProgressiveScan(null, ['core-includes'])['scan_id'];
+        $make()->runProgressiveScanBatch($id);
+        $version = '6.8.4';
+        $make()->runProgressiveScanBatch($id);
+        self::assertSame($requests, $GLOBALS['core_download_requests'], 'The old package is not downloaded.');
+        $make()->runProgressiveScanBatch($id);
+        self::assertSame('core:6.8.4:en_US', $this->savedJob($make(), 'readScanJob', $id)['wanted_package']['key']);
+        $make()->runProgressiveScanBatch($id);
+        self::assertGreaterThan($requests, $GLOBALS['core_download_requests']);
+        $version = '6.8.5';
+        $make()->runProgressiveScanBatch($id);
+        self::assertSame('core:6.8.5:en_US', $this->savedJob($make(), 'readScanJob', $id)['wanted_package']['key']);
+    }
+
     public function testMixedScanChangesDurablePhaseOnlyAfterTheFileQueueDrains(): void
     {
         $storage = new FileStorage($this->rootDir . '/private-storage');
@@ -2671,12 +2815,27 @@ final class LocalScannerFakeDatabaseWpdb
     /** @var array<int,array<string,mixed>> */
     public $optionRows = [];
 
+    /** @var string */
+    public $failingTable = '';
+
+    /** @var int */
+    public $optionReads = 0;
+
+    /** @var string */
+    public $last_error = '';
+
     /**
      * @return array<int,array<string,mixed>>
      */
     public function get_results(string $sql, $format = null): array
     {
+        $this->last_error = '';
+        if ($this->failingTable !== '' && preg_match('/FROM ' . $this->failingTable . '\b/', $sql) === 1) {
+            $this->last_error = 'forced';
+            return [];
+        }
         if (strpos($sql, 'FROM wp_options') !== false) {
+            ++$this->optionReads;
             return $this->optionRows;
         }
 

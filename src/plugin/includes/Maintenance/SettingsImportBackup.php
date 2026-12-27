@@ -33,7 +33,8 @@ final class SettingsImportBackup
         }
         $result = ScopedChangeBackup::applyHardeningFiles($filePlan, $settings, $point, $nonceAction, $nonce);
         if (empty($result['ok'])) {
-            throw new \RuntimeException('The managed files for this change could not be updated.');
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The job error is escaped when shown to the administrator.
+            throw new \RuntimeException(trim('The managed files for this change could not be updated. ' . (string) ($result['message'] ?? '')));
         }
         $id = $point['id'] ?? '';
         $write = static function () use ($scopes, $id, $beforeCommit): void {

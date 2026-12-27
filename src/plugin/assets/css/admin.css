@@ -1646,13 +1646,38 @@ body[class*="shield-x_page_"] #wpcontent {
   grid-column: 2;
 }
 
+.shieldx-admin .shieldx-lockdown-preview-panel .shieldx-compat-table :is(th, td, code) {
+  min-width: 0;
+  overflow-wrap: break-word;
+  white-space: normal;
+}
+
+/* Only paths may break inside a word; other columns keep whole words. */
+.shieldx-admin .shieldx-lockdown-preview-panel .shieldx-compat-table tbody td:is(:nth-child(2), :nth-child(3)) {
+  min-width: 84px;
+}
+
+.shieldx-admin .shieldx-lockdown-preview-panel .shieldx-compat-table tbody td code {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1280px) {
+  .shieldx-admin .shieldx-lockdown-preview-panel .shieldx-compat-table-wrap > table :is(thead th, tbody td) {
+    padding: 8px 4px;
+  }
+}
+
 .shieldx-lockdown-layout > .shieldx-panel--full:not(.shieldx-lockdown-policy-panel):not(.shieldx-lockdown-preview-panel) {
   grid-column: 1 / -1;
 }
 
 .shieldx-lockdown-policy-panel .shieldx-settings-grid {
   align-items: stretch;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+
+.shieldx-lockdown-policy-panel .shieldx-field code {
+  overflow-wrap: anywhere;
 }
 
 .shieldx-lockdown-policy-panel .shieldx-settings-grid + .shieldx-settings-grid {
@@ -2405,7 +2430,7 @@ body[class*="shield-x_page_"] #wpcontent {
 .shieldx-pulse-toggle-grid {
   display: grid;
   gap: 12px 20px;
-  grid-template-columns: repeat(5, minmax(130px, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .shieldx-pulse-toggle {
@@ -2429,15 +2454,25 @@ body[class*="shield-x_page_"] #wpcontent {
   gap: 12px;
 }
 
-.shieldx-pulse-cadence-control > select {
-  min-width: 150px;
+.shieldx-pulse-interval {
+  display: grid;
+  flex: 1 1 150px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.shieldx-pulse-interval select {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 40px;
+  min-width: 0;
+  width: 100%;
 }
 
 .shieldx-pulse-field-grid {
   display: grid;
   gap: 14px;
-  grid-template-columns: repeat(3, minmax(150px, 180px));
-  justify-content: start;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .shieldx-pulse-field {
@@ -2446,14 +2481,17 @@ body[class*="shield-x_page_"] #wpcontent {
   min-width: 0;
 }
 
-.shieldx-pulse-field > span {
+.shieldx-pulse-field > span,
+.shieldx-pulse-interval > span {
   color: #4b4a6b;
   font-size: 13px;
   font-weight: 600;
 }
 
 .shieldx-pulse-field input[type="number"] {
-  max-width: 180px;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
   min-height: 40px;
   width: 100%;
 }
@@ -2567,10 +2605,16 @@ body[class*="shield-x_page_"] #wpcontent {
 }
 
 .shieldx-pulse-custom-cadence {
-  align-items: center;
-  display: inline-flex;
-  gap: 8px;
+  align-self: end;
+  flex: 1 1 150px;
+  min-width: 0;
   margin: 0;
+}
+
+.shieldx-pulse-custom-cadence label {
+  align-items: center;
+  display: flex;
+  gap: 8px;
 }
 
 .shieldx-pulse-custom-cadence[hidden] {
@@ -2578,7 +2622,10 @@ body[class*="shield-x_page_"] #wpcontent {
 }
 
 .shieldx-pulse-custom-cadence input {
-  width: 96px;
+  box-sizing: border-box;
+  min-height: 40px;
+  min-width: 0;
+  width: 100%;
 }
 
 @media (max-width: 960px) {
@@ -2609,10 +2656,6 @@ body[class*="shield-x_page_"] #wpcontent {
   .shieldx-pulse-toggle-grid,
   .shieldx-pulse-field-grid {
     grid-template-columns: 1fr;
-  }
-
-  .shieldx-pulse-field input[type="number"] {
-    max-width: none;
   }
 
   .shieldx-pulse-runner-details > div {
@@ -2718,10 +2761,17 @@ body[class*="shield-x_page_"] #wpcontent {
 .shieldx-scheduler-task-form {
   align-items: center;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 8px;
   margin: 0;
   white-space: nowrap;
+}
+
+/* Keep Enabled, cadence and Save on one row where the table has room. */
+@media (min-width: 783px) {
+  .shieldx-scheduler-task-form {
+    min-width: 310px;
+  }
 }
 
 .shieldx-scheduler-task-form .shieldx-inline-check {
@@ -2730,9 +2780,9 @@ body[class*="shield-x_page_"] #wpcontent {
 }
 
 .shieldx-scheduler-task-form select {
-  flex: 0 0 132px;
-  max-width: 132px;
-  min-width: 132px;
+  flex: 1 1 132px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .shieldx-scheduler-task-form input[type="number"] {
@@ -5193,7 +5243,7 @@ body[class*="shield-x_page_"] #wpcontent {
   align-items: end;
   display: grid;
   gap: 14px;
-  grid-template-columns: minmax(260px, 1.6fr) minmax(170px, 0.7fr) minmax(190px, 0.8fr) auto;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 0.7fr) minmax(0, 0.8fr) auto;
 }
 
 .shieldx-waf-access-search input[type="search"] {
@@ -5657,9 +5707,8 @@ body[class*="shield-x_page_"] #wpcontent {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-incident-main > span {
@@ -5667,9 +5716,8 @@ body[class*="shield-x_page_"] #wpcontent {
   display: block;
   font-size: 12px;
   line-height: 1.35;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-incident-subject code {
@@ -5697,10 +5745,11 @@ body[class*="shield-x_page_"] #wpcontent {
 }
 
 .shieldx-incident-meta span {
+  border-radius: 8px;
+  line-height: 1.35;
   max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-incident--waf .shieldx-incident-meta span,
@@ -5887,9 +5936,8 @@ body[class*="shield-x_page_"] #wpcontent {
   font-size: 13px;
   font-weight: 600;
   line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-activity-log-actor strong {
@@ -5919,14 +5967,20 @@ body[class*="shield-x_page_"] #wpcontent {
   gap: 4px;
   line-height: 1;
   max-width: 180px;
-  overflow: hidden;
   padding: 4px 7px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* These hold long values that wrap, so they are boxes rather than round pills. */
+.shieldx-activity-log-meta span {
+  border-radius: 8px;
+  line-height: 1.35;
 }
 
 .shieldx-activity-log-meta span strong {
   color: #4b4a6b;
+  flex: 0 0 auto;
   font-weight: 600;
 }
 
@@ -5949,7 +6003,7 @@ body[class*="shield-x_page_"] #wpcontent {
 }
 
 .shieldx-activity-log-detail {
-  min-width: 0;
+  min-width: 224px;
 }
 
 .shieldx-activity-log-detail > * + * {
@@ -6096,7 +6150,13 @@ body[class*="shield-x_page_"] #wpcontent {
 
 .shieldx-waf-latest-hits-list {
   align-items: stretch;
-  grid-template-columns: repeat(3, minmax(260px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 1180px) {
+  .shieldx-waf-latest-hits-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .shieldx-waf-latest-hits-list [data-shieldx-waf-latest-hit],
@@ -6210,18 +6270,21 @@ body[class*="shield-x_page_"] #wpcontent {
 .shieldx-event-identity {
   align-items: center;
   display: inline-flex;
-  gap: 12px;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 6px 12px;
   min-width: 0;
 }
 
+/* The address moves below the action before it breaks. */
 .shieldx-event-identity > strong {
+  flex: 1 1 15ch;
   color: #1e1d55;
   font-size: 15px;
   font-weight: 600;
   line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-event-identity > .shieldx-event-pill {
@@ -6399,9 +6462,8 @@ body[class*="shield-x_page_"] #wpcontent {
   font-size: inherit;
   font-weight: 500;
   line-height: inherit;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-event-score-badge {
@@ -6484,9 +6546,8 @@ body[class*="shield-x_page_"] #wpcontent {
   font-size: 12px;
   line-height: 1.35;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shieldx-event-method {
@@ -6580,8 +6641,9 @@ a.shieldx-event-pill:hover {
   align-items: center;
   border-top: 1px solid #dcdcea;
   display: flex;
+  flex-wrap: wrap;
   grid-column: 1 / -1;
-  gap: 10px;
+  gap: 0 10px;
   justify-content: space-between;
   margin-top: 0;
   padding-top: 0;
@@ -6596,7 +6658,7 @@ a.shieldx-event-pill:hover {
   justify-content: flex-end;
   min-width: 0;
   order: 2;
-  padding-right: 16px;
+  padding: 7px 16px 7px 0;
 }
 
 .shieldx-event-access-link {
@@ -8618,6 +8680,7 @@ a.shieldx-event-pill:hover {
 .shieldx-remediation-list {
   display: grid;
   gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .shieldx-manual-backups-list [data-shieldx-manual-backup-item][hidden],
@@ -8630,6 +8693,31 @@ a.shieldx-event-pill:hover {
   display: flex;
   justify-content: flex-start;
   margin-top: 2px;
+}
+
+.shieldx-restore-history-nav,
+.shieldx-restore-history-nav form,
+.shieldx-restore-history-links {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.shieldx-restore-history-nav {
+  gap: 12px 16px;
+  justify-content: space-between;
+  margin-top: 16px;
+}
+
+.shieldx-restore-history-nav label {
+  align-items: center;
+  display: inline-flex;
+  gap: 8px;
+}
+
+.shieldx-admin .shieldx-restore-history-nav input[type="number"] {
+  width: 84px;
 }
 
 .shieldx-manual-backups-more,
@@ -8674,15 +8762,13 @@ a.shieldx-event-pill:hover {
   padding: 3px 5px;
 }
 
-.shieldx-remediation-item--db {
-  align-items: flex-start;
-}
-
+.shieldx-remediation-item--db,
 .shieldx-remediation-item--restore {
   align-items: flex-start;
   flex-wrap: wrap;
 }
 
+.shieldx-remediation-item--db > div:first-child,
 .shieldx-remediation-item--restore > div:first-child {
   flex: 1 1 260px;
 }
@@ -9144,7 +9230,7 @@ a.shieldx-event-pill:hover {
 .shieldx-settings-grid {
   display: grid;
   gap: 14px;
-  grid-template-columns: repeat(3, minmax(220px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .shieldx-settings-grid > .shieldx-detail-list {
@@ -9270,7 +9356,7 @@ a.shieldx-event-pill:hover {
 .shieldx-recovery-guide-grid {
   display: grid;
   gap: 14px;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   margin-top: 16px;
 }
 
@@ -9280,18 +9366,23 @@ a.shieldx-event-pill:hover {
   border-radius: 8px;
   display: grid;
   gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
+  overflow-wrap: anywhere;
   padding: 16px;
 }
 
 .shieldx-recovery-guide-card .button {
+  align-self: end;
   align-items: center;
   display: inline-flex;
   font-weight: 600;
   justify-content: center;
   justify-self: start;
+  max-width: 100%;
   min-height: 38px;
   padding: 0 16px;
+  white-space: normal;
 }
 
 .shieldx-recovery-guide-card span {
@@ -10623,9 +10714,40 @@ a.shieldx-event-pill:hover {
   box-shadow: none;
   color: #1e1d55;
   min-height: 44px;
-  max-width: 280px;
   padding: 0 12px;
   width: 100% !important;
+}
+
+.shieldx-admin .shieldx-field :is(input:not([type="checkbox"], [type="radio"]), select, textarea),
+.shieldx-ai-page input.regular-text {
+  box-sizing: border-box;
+  margin-inline: 0;
+  max-width: 100%;
+  min-width: 0;
+  width: 100%;
+}
+
+@media (min-width: 783px) {
+  #shieldx-rate-limiting .shieldx-toggle-group {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  #shieldx-rate-limiting .shieldx-toggle-fields > .shieldx-field {
+    grid-column: span 2;
+  }
+
+  #shieldx-rate-limiting .shieldx-toggle-fields > .shieldx-field:nth-last-child(-n+2) {
+    grid-column: span 3;
+  }
+}
+
+#shieldx-rate-limiting .shieldx-settings-grid + fieldset {
+  margin-top: 20px;
+}
+
+#shieldx-rate-limiting fieldset.shieldx-field > label:not(.shieldx-inline-check) {
+  display: block;
+  margin-top: 12px;
 }
 
 .shieldx-field.shieldx-field--compact {
@@ -11196,7 +11318,9 @@ a.shieldx-event-pill:hover {
   box-shadow: none;
   color: #1e1d55;
   margin-top: 6px;
-  max-width: 260px;
+  box-sizing: border-box;
+  margin-inline: 0;
+  max-width: 100%;
   min-height: 38px;
   padding: 0 10px;
   width: 100%;
@@ -11674,6 +11798,20 @@ a.shieldx-event-pill:hover {
   width: 1px;
 }
 
+.shieldx-admin .shieldx-default-submit {
+  border: 0;
+  clip-path: inset(50%);
+  height: 1px;
+  margin: 0;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
+  pointer-events: none;
+  position: absolute;
+  width: 1px;
+}
+
 .shieldx-screen-reader-text:focus {
   clip: auto;
   clip-path: none;
@@ -11847,6 +11985,12 @@ body[class*="_page_shield-x"] {
 .shieldx-subnav a:not(.is-active):hover + a:not(.is-active)::before,
 .shieldx-subnav a:not(.is-active):focus + a:not(.is-active)::before {
   content: none;
+}
+
+/* No WordPress focus ring on a mouse click; keyboard focus keeps the ring below. */
+.shieldx-subnav a:focus {
+  box-shadow: none;
+  outline: 0;
 }
 
 .shieldx-admin .shieldx-subnav a:focus-visible {
@@ -12429,6 +12573,52 @@ body[class*="_page_shield-x"] {
   color: #fff;
 }
 
+/* Scanner cards: large icon and step number, both centred vertically. */
+[data-shieldx-scan-selector] .shieldx-scan-selector-card {
+  gap: 16px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+[data-shieldx-scan-selector] .shieldx-scan-selector-icon {
+  align-self: center;
+  height: 64px;
+  width: 64px;
+}
+
+[data-shieldx-scan-selector] .shieldx-scan-selector-icon .shieldx-icon {
+  height: 34px;
+  width: 34px;
+}
+
+[data-shieldx-scan-selector] .shieldx-scan-selector-step {
+  align-self: center;
+  font-size: 24px;
+  height: 56px;
+  min-width: 56px;
+}
+
+@media (max-width: 1100px) {
+  [data-shieldx-scan-selector] .shieldx-scan-selector-card {
+    gap: 12px;
+  }
+
+  [data-shieldx-scan-selector] .shieldx-scan-selector-icon {
+    height: 52px;
+    width: 52px;
+  }
+
+  [data-shieldx-scan-selector] .shieldx-scan-selector-icon .shieldx-icon {
+    height: 28px;
+    width: 28px;
+  }
+
+  [data-shieldx-scan-selector] .shieldx-scan-selector-step {
+    font-size: 20px;
+    height: 46px;
+    min-width: 46px;
+  }
+}
+
 /* Restore points: tools on one row, history below at full width. */
 .shieldx-remediation-grid--restore {
   grid-template-columns: minmax(0, 1fr);
@@ -12688,12 +12878,6 @@ html:has(.shieldx-form-actions.is-unsaved) {
 
   .shieldx-panel > .shieldx-scheduler-table {
     min-width: 720px;
-  }
-
-  .shieldx-ai-page input.regular-text {
-    box-sizing: border-box;
-    max-width: 100%;
-    width: 100%;
   }
 
   .shieldx-ai-page .shieldx-ai-settings-grid > .shieldx-panel {
@@ -13198,11 +13382,6 @@ html:has(.shieldx-form-actions.is-unsaved) {
   .shieldx-profiler-settings .button {
     justify-self: stretch;
     width: 100%;
-  }
-
-  .shieldx-field input:not([type="checkbox"]):not([type="radio"]),
-  .shieldx-field select {
-    max-width: none;
   }
 
   .shieldx-database-backup-cleanup-date,

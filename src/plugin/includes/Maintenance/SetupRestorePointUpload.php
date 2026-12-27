@@ -58,12 +58,50 @@ final class SetupRestorePointUpload
                 && !RestorePointManager::isStagedChangeMode($this->nativeMode))) {
             return $this->result('paused', 'Google Drive storage is unavailable for this update.');
         }
-        $lock = ScopedChangeBackup::acquireRestorePointUseLock($this->restorePoints, $id);
+        // The backup of a finished update must stay free for another update request while Drive answers slowly.
+        $afterUpdate = in_array($this->nativeMode, [RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE], true);
+        $worker = $afterUpdate ? $this->acquireWorkerLock() : null;
         try {
-            return $this->stepOnce($id, true);
+            $lock = ScopedChangeBackup::acquireRestorePointUseLock($this->restorePoints, $id, $afterUpdate);
+            try {
+                return $this->stepOnce($id, true);
+            } finally {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local upload lock after advancing its private checkpoint.
+                fclose($lock);
+            }
         } finally {
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local upload lock after advancing its private checkpoint.
+            if ($worker !== null) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the local upload lock after advancing its private checkpoint.
+                fclose($worker);
+            }
+        }
+    }
+
+    /** Only one request sends update backups at a time. @return resource */
+    private function acquireWorkerLock()
+    {
+        $this->storage->ensure();
+        $state = $this->statePath('update-worker');
+        $path = $state === '' ? '' : dirname($state) . '/update-upload.lock';
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Open a private lock file for the upload worker.
+        $lock = $path !== '' && !is_link($path) ? @fopen($path, 'c') : false;
+        if (!is_resource($lock)) {
+            throw new \RuntimeException('The private upload lock is unavailable.');
+        }
+        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the lock file that another request holds.
             fclose($lock);
+            throw new \RuntimeException('Another update backup upload is running.');
+        }
+        return $lock;
+    }
+
+    /** Forget the progress of an upload whose files changed. The next upload starts from the beginning. */
+    public function forgetNativeUpdate(string $id): void
+    {
+        $path = $this->nativeMode !== '' ? $this->statePath($id) : '';
+        if ($path !== '' && is_file($path) && !is_link($path)) {
+            wp_delete_file($path);
         }
     }
 
@@ -167,10 +205,10 @@ final class SetupRestorePointUpload
                 return $this->result('failed', 'The private Google Drive upload checkpoint directory is unsafe.');
             }
             $state = $this->readState($restoreId);
-            $sealed = $this->nativeMode === RestorePointManager::PACKAGE_UPDATE ? $this->restorePoints->completedSetupManifest($restoreId) : [];
+            $sealed = in_array($this->nativeMode, [RestorePointManager::PACKAGE_UPDATE, RestorePointManager::TRANSLATION_UPDATE], true) ? $this->restorePoints->completedSetupManifest($restoreId) : [];
             $reference = $sealed['scope_package_update']['stream'] ?? null;
             $archive = $sealed['scope_package_update']['archive'] ?? null;
-            $this->sealedNative = $reference !== null || $this->nativeMode === RestorePointManager::RATE_OPTIONS;
+            $this->sealedNative = $sealed !== [] || $this->nativeMode === RestorePointManager::RATE_OPTIONS;
             if ($reference !== null && $archive === null && ($state === null || ($state['phase'] ?? '') === 'pack')) {
                 if ($state === null && is_file($statePath)) {
                     return $this->result('failed', 'The private package archive checkpoint failed authentication.', true);
@@ -489,6 +527,13 @@ final class SetupRestorePointUpload
                     : $this->drive->uploadSessionChunk($path, (string) $current['session'], (int) $current['size'], (int) $current['offset']);
                 if (empty($response['ok'])) {
                     if (($response['status'] ?? '') === 'expired') {
+                        $restarts = (int) ($current['session_restarts'] ?? 0);
+                        if ($this->nativeMode !== '' && $restarts < 3) {
+                            // Drive was away for longer than its session lives. Send this file again.
+                            $state['current'] = ['session' => '', 'offset' => 0, 'session_restarts' => $restarts + 1] + $current;
+                            $state['phase'] = 'start_session';
+                            return $this->pause($restoreId, $state, 'The Google Drive session expired. The upload of this file starts again.');
+                        }
                         return $this->fail($restoreId, $state, 'The Google Drive session expired. The local restore point was retained for review.');
                     }
                     $state['phase'] = 'probe';

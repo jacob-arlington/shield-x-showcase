@@ -439,6 +439,11 @@
       }
       stack.appendChild(notice);
     });
+
+    // WordPress adds the close button once, when the page is ready. Ask again for messages that load later.
+    if (window.jQuery) {
+      window.jQuery(document).trigger('wp-updates-notice-added');
+    }
   }
 
   function observeToastNotices() {
@@ -651,6 +656,7 @@
 
     panels.forEach(function (panel) {
       var head;
+      var heading;
       var body;
       var toggle;
       var target;
@@ -682,7 +688,10 @@
       toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'shieldx-accordion-toggle';
-      toggle.setAttribute('aria-label', __('Toggle section'));
+      heading = head.querySelector('h1, h2, h3, h4');
+      toggle.setAttribute('aria-label', heading && heading.textContent.trim()
+        ? sprintf(__('Toggle section: %s'), heading.textContent.trim())
+        : __('Toggle section'));
       toggle.setAttribute('aria-expanded', 'false');
 
       head.appendChild(toggle);
@@ -745,6 +754,31 @@
   }
 
   initSectionAccordions();
+
+  // A browser cannot show its message on a field inside a closed section, so it refuses the form without a word.
+  // Open every section around the field first.
+  root.addEventListener('invalid', function (event) {
+    var node = event.target.parentElement;
+    var control;
+
+    while (node && node !== root) {
+      if (node.tagName === 'DETAILS') {
+        node.open = true;
+      } else if (node.hidden && node.classList.contains('shieldx-js-accordion-body')) {
+        control = directChildByClass(node.parentElement, 'shieldx-section-head');
+        control = control ? control.querySelector('.shieldx-accordion-toggle') : null;
+        if (control) {
+          control.click();
+        }
+      } else if (node.hidden && node.id) {
+        control = root.querySelector('[data-shieldx-disclosure-toggle][aria-controls="' + node.id + '"], [role="tab"][aria-controls="' + node.id + '"]');
+        if (control) {
+          control.click();
+        }
+      }
+      node = node.parentElement;
+    }
+  }, true);
 
   function equalizeScopeGridCards() {
     root.querySelectorAll('.shieldx-scope-grid').forEach(function (grid) {
@@ -2949,6 +2983,7 @@
   var activeProgressRefreshSelector = '';
   var activeProgressRefreshUrl = '';
   var scanModalReturnFocus = null;
+  var hiddenScanNotice = null;
   var corePromptModal = root.querySelector('[data-shieldx-core-prompt-modal]');
   var pendingCorePromptForm = null;
 
@@ -3130,6 +3165,25 @@
     scanModal.classList.toggle('is-failed', state === 'failed');
     scanModal.classList.toggle('is-paused', state === 'paused');
 
+    if (hiddenScanNotice && state !== 'running') {
+      if (state === 'completed') {
+        updateHiddenScanNotice(__('The job is finished.'));
+      } else if (state === 'partial') {
+        updateHiddenScanNotice(__('The job is finished, but the result is incomplete. Open the window to see why.'));
+      } else {
+        updateHiddenScanNotice(__('The job has stopped. Open the window to see why.'));
+      }
+      hiddenScanNotice.classList.toggle('notice-error', state !== 'completed' && state !== 'partial');
+      hiddenScanNotice.classList.toggle('notice-warning', state === 'partial');
+      hiddenScanNotice.classList.toggle('notice-success', state === 'completed');
+      hiddenScanNotice.classList.remove('notice-info');
+    }
+
+    if (state === 'partial') {
+      // The answer itself brings the title and the text of the window.
+      return;
+    }
+
     if (state === 'completed') {
       setNodeText('[data-shieldx-scan-modal-title]', activeProgressLabels.completeTitle || scanModalText('data-complete-title', __('Scan complete')));
       setNodeText('[data-shieldx-scan-modal-intro]', activeProgressLabels.completeIntro || scanModalText('data-complete-intro', __('The scan finished. Open the results when you are ready.')));
@@ -3152,11 +3206,63 @@
     setNodeText('[data-shieldx-scan-modal-intro]', activeProgressLabels.runningIntro || scanModalText('data-running-intro', __('SHIELD-X is processing this scan in small batches.')));
   }
 
+  function removeHiddenScanNotice() {
+    if (hiddenScanNotice && hiddenScanNotice.parentNode) {
+      hiddenScanNotice.parentNode.removeChild(hiddenScanNotice);
+    }
+
+    hiddenScanNotice = null;
+  }
+
+  // While the window is hidden, a short notice says what the job does and can open the window again.
+  function updateHiddenScanNotice(text) {
+    if (hiddenScanNotice) {
+      hiddenScanNotice.querySelector('p').textContent = text;
+    }
+  }
+
+  function showHiddenScanNotice() {
+    var text = document.createElement('p');
+    var show = document.createElement('button');
+
+    removeHiddenScanNotice();
+    hiddenScanNotice = document.createElement('div');
+    hiddenScanNotice.className = 'notice notice-info';
+    hiddenScanNotice.setAttribute('role', 'status');
+    text.textContent = __('The job goes on. Keep this page open.');
+    show.type = 'button';
+    show.className = 'button';
+    show.textContent = __('Show progress');
+    show.addEventListener('click', revealScanModal);
+    hiddenScanNotice.appendChild(text);
+    hiddenScanNotice.appendChild(show);
+    root.appendChild(hiddenScanNotice);
+    initToastNotices();
+
+    return show;
+  }
+
+  function focusScanModal() {
+    var hideButton = scanModal.querySelector('button[data-shieldx-scan-modal-hide]');
+
+    if (hideButton) {
+      hideButton.focus();
+    }
+  }
+
+  function revealScanModal() {
+    removeHiddenScanNotice();
+    scanModal.hidden = false;
+    document.body.classList.add('shieldx-modal-open');
+    focusScanModal();
+  }
+
   function openScanModal(form) {
     if (!scanModal) {
       return;
     }
 
+    removeHiddenScanNotice();
     scanModalReturnFocus = scanFormButton(form);
     scanModal.hidden = false;
     document.body.classList.add('shieldx-modal-open');
@@ -3182,14 +3288,12 @@
       errorNode.textContent = '';
     }
 
-    var closeButton = scanModal.querySelector('[data-shieldx-scan-modal-hide]');
-    if (closeButton && typeof closeButton.focus === 'function') {
-      closeButton.focus();
-    }
+    focusScanModal();
   }
 
   function hideScanModal() {
-    var keepPolling = activeProgressShouldContinueWhenHidden();
+    var keepPolling = !!scanModal && activeProgressShouldContinueWhenHidden();
+    var focusTarget = scanModalReturnFocus;
 
     if (!scanModal || scanModal.hidden) {
       return;
@@ -3203,15 +3307,23 @@
     scanModal.hidden = true;
     document.body.classList.remove('shieldx-modal-open');
 
-    if (scanModalReturnFocus && typeof scanModalReturnFocus.focus === 'function') {
-      scanModalReturnFocus.focus();
+    if (keepPolling) {
+      var showButton = showHiddenScanNotice();
+
+      // The button that started the job cannot take the focus while the job runs.
+      if (!focusTarget || focusTarget.disabled) {
+        focusTarget = showButton;
+      }
+    }
+
+    if (focusTarget && typeof focusTarget.focus === 'function') {
+      focusTarget.focus();
     }
   }
 
+  // A job that waits for the user or has stopped is released, so that it can be started again.
   function activeProgressShouldContinueWhenHidden() {
-    var action = progressiveFormActionName(activeScanForm);
-
-    return action === 'shieldx_prepare_core_release' || action === 'shieldx_prepare_plugin_packages';
+    return !!activeScanForm && !scanModal.classList.contains('is-paused') && !scanModal.classList.contains('is-failed');
   }
 
   function updateScanModalProgress(progress) {
@@ -3547,6 +3659,7 @@
 
     var responseProgress = payload && payload.progress ? payload.progress : {};
     var status = payload && payload.status ? payload.status : responseProgress.status;
+    var cancelled = status === 'cancelled' || status === 'canceled';
     var seen = JSON.stringify([status, responseProgress]);
 
     // Only an answer that shows progress clears the retry count. A step that is
@@ -3561,7 +3674,7 @@
     var continueButton = scanModal ? scanModal.querySelector('[data-shieldx-scan-modal-continue]') : null;
     var errorNode = scanModal ? scanModal.querySelector('[data-shieldx-scan-modal-error]') : null;
 
-    if (status !== 'completed' && status !== 'partial' && status !== 'failed' && !(payload && payload.ok === false)) {
+    if (status !== 'completed' && status !== 'partial' && status !== 'failed' && !cancelled && !(payload && payload.ok === false)) {
       setScanModalState('running', '');
       if (resultButton) {
         resultButton.hidden = true;
@@ -3571,6 +3684,13 @@
         errorNode.hidden = true;
         errorNode.textContent = '';
       }
+    }
+
+    var revisionField = responseProgress.settings_revision && activeScanForm
+      ? activeScanForm.querySelector('[data-shieldx-revision-form]')
+      : null;
+    if (revisionField) {
+      revisionField.value = responseProgress.settings_revision;
     }
 
     updateScanModalProgress(progress);
@@ -3606,8 +3726,8 @@
       var refreshSelector = activeProgressRefreshSelector;
       var refreshUrl = activeProgressRefreshUrl || (payload ? payload.redirect_url : '') || window.location.href;
       finishScanForm();
+      setScanModalState(status, '');
       if (status === 'completed') {
-        setScanModalState('completed', '');
         if (errorNode) {
           errorNode.hidden = true;
           errorNode.textContent = '';
@@ -3638,7 +3758,17 @@
       return;
     }
 
+    if (cancelled) {
+      showScanError((payload && payload.error) || __('The job was cancelled.'), payload.redirect_url);
+      return;
+    }
+
     activeScanNextUrl = payload && payload.next_url ? payload.next_url : '';
+    if (!activeScanNextUrl) {
+      // Without a next step, nothing would ever change on the page again.
+      showScanError(scanModalText('data-request-error', __('Scan request failed.')), payload ? payload.redirect_url : '');
+      return;
+    }
 
     if (continueButton) {
       continueButton.textContent = activeProgressLabels.continueLabel || scanModalText('data-continue-label', __('Continue scan now'));
@@ -3739,6 +3869,12 @@
   }
 
   function startModalScan(form, submitter) {
+    if (hiddenScanNotice && activeScanForm) {
+      // One job at a time. Show the one that is still running.
+      revealScanModal();
+      return;
+    }
+
     var formData = new FormData(form);
     var action = form.getAttribute('action') || window.location.href;
 
@@ -4499,6 +4635,65 @@
     }
   }
 
+  // Ask the server before the page is left whether its settings are still the current ones. If not, the form is not sent
+  // and everything that was typed stays on the screen. The server checks again when it saves.
+  root.addEventListener('submit', function (event) {
+    var form = event.target;
+    var submitter = event.submitter || null;
+    var field = form.querySelector('[data-shieldx-revision-form]');
+    var data;
+
+    if (!field || !window.fetch || !form.requestSubmit || (submitter && submitter.name === 'rotate_file')) {
+      return;
+    }
+
+    if (form.dataset.shieldxRevisionChecked === '1') {
+      form.dataset.shieldxRevisionChecked = '';
+      return;
+    }
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (form.dataset.shieldxRevisionChecked === 'wait') {
+      return;
+    }
+    form.dataset.shieldxRevisionChecked = 'wait';
+
+    data = new FormData();
+    data.append('action', 'shieldx_check_settings_revision');
+    data.append('_ajax_nonce', field.getAttribute('data-shieldx-revision-nonce') || '');
+    data.append('form', field.getAttribute('data-shieldx-revision-form') || '');
+    data.append('shieldx_settings_revision', field.value);
+
+    fetch(field.getAttribute('data-shieldx-revision-url') || '', { method: 'POST', credentials: 'same-origin', body: data }).then(function (response) {
+      return response.json();
+    }).then(function (payload) {
+      return !(payload && payload.success && payload.data && payload.data.current === false);
+    }).catch(function () {
+      return true;
+    }).then(function (current) {
+      var notice;
+
+      if (current) {
+        form.dataset.shieldxRevisionChecked = '1';
+        form.requestSubmit(submitter);
+        form.dataset.shieldxRevisionChecked = '';
+        return;
+      }
+
+      form.dataset.shieldxRevisionChecked = '';
+      root.querySelectorAll('[data-shieldx-revision-notice]').forEach(function (old) {
+        old.parentNode.removeChild(old);
+      });
+      notice = document.createElement('div');
+      notice.className = 'notice notice-error';
+      notice.setAttribute('data-shieldx-revision-notice', '');
+      notice.appendChild(document.createElement('p')).textContent = __('Nothing was saved. These settings were changed in another tab or by another administrator after you opened the page. Your changes are still on this page. Note them, reload the page, then enter them again.');
+      root.appendChild(notice);
+      initToastNotices();
+    });
+  }, true);
+
   initProgressForms(root);
   initHardeningBrowserPreflight(root);
   initUnsavedBars(root);
@@ -5109,6 +5304,38 @@
     if (!event.shiftKey && document.activeElement === last) {
       event.preventDefault();
       first.focus();
+    }
+  });
+
+  // The scan window and the core question: Escape closes, and Tab stays inside.
+  document.addEventListener('keydown', function (event) {
+    var openModal = corePromptModal && !corePromptModal.hidden ? corePromptModal : (scanModal && !scanModal.hidden ? scanModal : null);
+    var focusable;
+    var first;
+    var last;
+
+    if (!openModal || (event.key !== 'Escape' && event.key !== 'Tab')) {
+      return;
+    }
+
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (openModal === scanModal) {
+        hideScanModal();
+      } else {
+        closeCorePromptModal();
+        pendingCorePromptForm = null;
+      }
+      return;
+    }
+
+    focusable = focusableElements(openModal);
+    first = focusable[0];
+    last = focusable[focusable.length - 1];
+
+    if (first && (!openModal.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last))) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
     }
   });
 

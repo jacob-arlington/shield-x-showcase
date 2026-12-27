@@ -60,12 +60,26 @@ final class MaintenanceTest extends TestCase
     {
         $this->baseDir = sys_get_temp_dir() . '/shieldx-maintenance-test-' . bin2hex(random_bytes(6));
         $GLOBALS['shieldx_test_actions'] = [];
+        if (!$this->isInIsolation()) {
+            // Backup workers lock a file in the site storage. Tests that run at the same time must not share that folder.
+            $this->useSiteStorage($this->baseDir . '/site-storage');
+        }
     }
 
     protected function tearDown(): void
     {
+        $this->useSiteStorage(null);
         (new FileStorage($this->baseDir))->remove();
         unset($GLOBALS['shieldx_test_actions']);
+    }
+
+    private function useSiteStorage(?string $path): void
+    {
+        $base = new \ReflectionProperty(FileStorage::class, 'wordpressBaseDir');
+        if (PHP_VERSION_ID < 80100) {
+            $base->setAccessible(true);
+        }
+        $base->setValue(null, $path);
     }
 
     private function checkpointFixtures(): array
@@ -4102,8 +4116,12 @@ final class MaintenanceTest extends TestCase
             public $full = true;
             public function copy($source, $destination, $overwrite, $mode): bool
             {
-                return !($this->full && basename($source) === 'y.php')
-                    && (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
+                if ($this->full && basename($source) === 'y.php') {
+                    // What PHP reports for a full disk.
+                    @trigger_error('copy(): write of 8192 bytes failed with errno=28 No space left on device');
+                    return false;
+                }
+                return (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
             }
             public function put_contents($path, $contents, $mode = false): bool
             {
@@ -4755,6 +4773,44 @@ final class MaintenanceTest extends TestCase
     }
 
     /**
+     * Issue 1423: small changes that are newer do not turn an older backup of the site into a missing one.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testOverviewFindsTheSiteBackupBehindManySmallChanges(): void
+    {
+        [$storage, $write] = $this->changePointFixture();
+        for ($day = 10; $day < 19; $day++) {
+            $write('restore-202612' . $day . '-000000-' . str_repeat('c', 32), ['snapshot_scope' => 'setup_changes', 'snapshot_mode' => 'targeted',
+                'scope_status' => 'sealed', 'scope_events' => ['status' => 'unchanged'], 'files_count' => 2]);
+        }
+        $page = new \ShieldX\Admin\AdminPage((new \ReflectionClass(\ShieldX\Core\Plugin::class))->newInstanceWithoutConstructor());
+        $find = new ReflectionMethod($page, 'sitePoints');
+        if (PHP_VERSION_ID < 80100) {
+            $find->setAccessible(true);
+        }
+        $found = static function (array $changes = []) use ($storage, $page, $find): array {
+            $recent = (new RestorePointManager($storage, new DatabaseBackupManager(null, $storage)))->recent(8);
+            self::assertCount(8, $recent);
+            return array_column($find->invoke($page, array_merge($changes, $recent)), 'restore_id');
+        };
+        $id = static function (string $day, string $letter): string {
+            return 'restore-202612' . $day . '-000000-' . str_repeat($letter, 32);
+        };
+        self::assertSame([], $found());
+        $write($id('01', 'a'), ['snapshot_scope' => 'full_site', 'full_root_export' => true, 'files_count' => 5]);
+        self::assertSame([$id('01', 'a')], $found());
+        $write($id('02', 'b'), ['snapshot_scope' => 'important_files', 'files_count' => 5]);
+        self::assertSame([$id('01', 'a')], $found(), 'A list of folders that the owner chose is not a backup of the site.');
+        self::assertSame([$id('01', 'a')], $found([['snapshot_scope' => 'important_files']]));
+        $write($id('03', 'd'), ['snapshot_scope' => 'important_files', 'space_limited' => ['free_bytes' => 9], 'files_count' => 5]);
+        self::assertSame($id('03', 'd'), $found()[0]);
+        $write($id('04', 'e'), ['snapshot_scope' => 'important_files', 'folders_outside' => ['/srv/uploads'], 'files_count' => 5]);
+        self::assertSame($id('04', 'e'), $found()[0]);
+    }
+
+    /**
      * @runInSeparateProcess
      * @preserveGlobalState disabled
      */
@@ -5120,6 +5176,8 @@ final class MaintenanceTest extends TestCase
         file_put_contents($file, 'original');
         self::assertTrue($manager->recoveryReady($id));
         self::assertTrue($manager->recoveryStatus($id));
+        self::assertTrue($manager->recoveryPageStatus($id));
+        self::assertFalse($manager->recoveryPageStatus('restore-20260101-000000-' . str_repeat('a', 32)));
         // Drive keeps no empty folders. A point without changed files is still complete.
         unlink($target . '/one.php');
         file_put_contents($target . '/two.php', 'two');
@@ -7543,11 +7601,13 @@ final class MaintenanceTest extends TestCase
             public $changed = false;
             public function copy($source, $destination, $overwrite, $mode): bool
             {
+                $copied = (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
                 if ($source === $this->source) {
-                    file_put_contents($source, 'new');
+                    // The site file stays the same, but the storage keeps other bytes.
+                    file_put_contents($destination, 'bad');
                     $this->changed = true;
                 }
-                return (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
+                return $copied;
             }
             public function put_contents($path, $contents, $mode = false): bool
             {
@@ -7567,6 +7627,258 @@ final class MaintenanceTest extends TestCase
         self::assertStringContainsString('wp-content/plugins/demo/one.php changed', $second['message']);
         self::assertEmpty($manager->completedLocalManifest($second['restore_id']));
         self::assertTrue($manager->recoveryReady($first['restore_id']));
+    }
+
+    /** @return array<string,mixed> */
+    private function pointManifest(RestorePointManager $manager, array $point): array
+    {
+        self::assertSame('completed', $point['status'], (string) $point['message']);
+        $manifest = $manager->completedLocalManifest($point['restore_id']);
+        self::assertNotSame([], $manifest);
+        return $manifest;
+    }
+
+    /** @param callable(string,string,callable):bool $copy */
+    private function withCopy(callable $copy, callable $work)
+    {
+        $previous = $GLOBALS['wp_filesystem'] ?? null;
+        $GLOBALS['wp_filesystem'] = new class($copy) {
+            private $copy;
+            public function __construct(callable $copy)
+            {
+                $this->copy = $copy;
+            }
+            public function copy($source, $destination, $overwrite, $mode): bool
+            {
+                return ($this->copy)($source, $destination, static function () use ($source, $destination, $overwrite, $mode): bool {
+                    return (new \ShieldX_Test_Filesystem())->copy($source, $destination, $overwrite, $mode);
+                });
+            }
+            public function put_contents($path, $contents, $mode = false): bool
+            {
+                return (new \ShieldX_Test_Filesystem())->put_contents($path, $contents, $mode);
+            }
+        };
+        try {
+            return $work();
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previous;
+        }
+    }
+
+    /** Issue 1410: a file that is written all the time must not stop every backup. */
+    public function testFileThatKeepsChangingIsSavedAsCopiedAndNamed(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(5);
+        file_put_contents($target . '/live.txt', 'start');
+        file_put_contents($target . '/still.php', 'still');
+        $copies = 0;
+        $grow = function (string $source, string $destination, callable $copy) use (&$copies): bool {
+            if (basename($source) === 'live.txt') {
+                ++$copies;
+                file_put_contents($source, 'line ' . $copies . "\n", FILE_APPEND);
+                $done = $copy();
+                file_put_contents($source, 'after ' . $copies . "\n", FILE_APPEND);
+                return $done;
+            }
+            return $copy();
+        };
+        $point = $this->withCopy($grow, static function () use ($manager): array {
+            return $manager->create('manual', [], 7, false);
+        });
+        $manifest = $this->pointManifest($manager, $point);
+        self::assertSame(3, $copies);
+        self::assertStringContainsString('1 file changed while it was copied', $point['message']);
+        self::assertStringContainsString('wp-content/plugins/demo/live.txt', $point['message']);
+        $files = array_column($manifest['files'], null, 'relative_path');
+        $live = $files['wp-content/plugins/demo/live.txt'];
+        $stored = $manager->restoreDirectory() . '/' . $point['restore_id'] . '/files/' . $live['backup_path'];
+        self::assertTrue($live['changed_during_copy']);
+        self::assertSame([filesize($stored), hash_file('sha256', $stored)], [$live['size'], $live['hash']]);
+        self::assertSame($live['hash'], $manifest['file_index']['wp-content/plugins/demo/live.txt']['hash']);
+        self::assertArrayNotHasKey('changed_during_copy', $files['wp-content/plugins/demo/still.php']);
+        self::assertSame(1, $manager->details($point['restore_id'])['file_notes']['changed']['count']);
+        self::assertStringContainsString('live.txt', RestorePointManager::coverageNotice($manager->recent(1)[0]));
+        self::assertTrue($manager->localRestorePointResult($point['restore_id'])['ok']);
+
+        // A single change is only a reason to copy the file again.
+        $once = 0;
+        $point = $this->withCopy(static function (string $source, string $destination, callable $copy) use (&$once): bool {
+            if (basename($source) === 'live.txt' && ++$once === 1) {
+                file_put_contents($source, 'final');
+            }
+            return $copy();
+        }, static function () use ($manager): array {
+            return $manager->create('manual', [], 7, false);
+        });
+        self::assertSame([], RestorePointManager::fileNotes($this->pointManifest($manager, $point)));
+        file_put_contents($target . '/live.txt', 'broken');
+        self::assertTrue($manager->restore($point['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame('final', file_get_contents($target . '/live.txt'));
+
+        // A backup for an update must be exact, so it still stops.
+        $copies = 0;
+        $strict = $this->withCopy($grow, static function () use ($manager, $target): array {
+            return $manager->create('update', [$target], 7, false, false, true);
+        });
+        self::assertSame('failed', $strict['status']);
+    }
+
+    /** Issue 1410: turning a type off, or an update that does so, is not a deletion. */
+    public function testServerLogAndArchivesLeaveTheBackupWithoutBeingRecordedAsDeleted(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(5);
+        foreach (['error_log' => 'log', 'old.tgz' => 'archive', 'a.php' => 'code'] as $name => $body) {
+            file_put_contents($target . '/' . $name, $body);
+        }
+        // 2.8.0 saved these files as "other". Its next point sees them in the list of the point before.
+        $index = new ReflectionMethod($manager, 'captureDeletedFileCandidate');
+        if (PHP_VERSION_ID < 80100) {
+            $index->setAccessible(true);
+        }
+        $manifest = ['restore_id' => 'x', 'files' => [], 'file_index' => []];
+        unlink($target . '/old.tgz');
+        foreach (['error_log', 'old.tgz'] as $name) {
+            $arguments = ['wp-content/plugins/demo/' . $name, ['existed' => true], [$target], &$manifest];
+            $index->invokeArgs($manager, $arguments);
+        }
+        self::assertSame([[], []], [$manifest['files'], $manifest['file_index']]);
+        $saved = $this->pointManifest($manager, $manager->create('manual', [], 7, false));
+        self::assertSame(['wp-content/plugins/demo/a.php'], array_column($saved['files'], 'relative_path'));
+
+        // A 2.8.0 point can have only such files. Recovery still accepts them.
+        self::assertTrue($manager->hasRecoveryFiles(['file_type_policy' => ['selected' => ['other']],
+            'file_index' => ['v.mkv' => ['relative_path' => 'v.mkv', 'existed' => true]]]));
+        self::assertTrue($manager->hasRecoveryFiles(['file_type_policy' => ['selected' => ['zip']],
+            'file_index' => ['a.7z' => ['relative_path' => 'a.7z', 'existed' => true]]]));
+    }
+
+    /** Issue 1411: the copy gets a short name, and the site file gets its own name back. */
+    public function testLongFileNamesAreBackedUpAndRestoredUnderTheirOwnName(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(5);
+        $long = str_repeat('l', 251) . '.php';
+        $utf8 = str_repeat("\u{4e2d}", 80) . '.php';
+        file_put_contents($target . '/' . $long, 'long');
+        file_put_contents($target . '/' . $utf8, 'utf8');
+        $first = $manager->create('manual', [], 7, false);
+        $manifest = $this->pointManifest($manager, $first);
+        self::assertSame(['', 2], [RestorePointManager::fileNotice($manifest), $manifest['files_count']]);
+        foreach ($manifest['files'] as $file) {
+            self::assertLessThanOrEqual(222, strlen(basename($file['backup_path'])));
+        }
+        file_put_contents($target . '/' . $long, 'changed');
+        unlink($target . '/' . $utf8);
+        self::assertTrue($manager->restore($first['restore_id'], 7, ['include_database' => false])['ok']);
+        self::assertSame(['long', 'utf8'], [file_get_contents($target . '/' . $long), file_get_contents($target . '/' . $utf8)]);
+    }
+
+    /** Issue 1411: version 2.8.0 left the point paused at this file. The next try must finish it. */
+    public function testPausedPointWithALongFileNameContinues(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture();
+        $long = str_repeat('l', 251) . '.php';
+        file_put_contents($target . '/' . $long, 'long');
+        $job = $manager->startProgressiveCreate('scheduled_restore_point', [], 0, false);
+        $read = new ReflectionMethod($manager, 'readRestoreJob');
+        $write = new ReflectionMethod($manager, 'writeRestoreJob');
+        if (PHP_VERSION_ID < 80100) {
+            $read->setAccessible(true);
+            $write->setAccessible(true);
+        }
+        $saved = $read->invoke($manager, $job['restore_id']);
+        $saved['status'] = 'paused';
+        $saved['paused_reason'] = 'Could not persist a restore point file snapshot.';
+        self::assertTrue($write->invoke($manager, $job['restore_id'], $saved));
+        self::assertSame('running', $manager->resumeProgressiveCreate($job['restore_id'])['status']);
+        $manifest = $this->pointManifest($manager, $manager->runProgressiveCreateBatch($job['restore_id']));
+        self::assertSame(['wp-content/plugins/demo/' . $long], array_column($manifest['files'], 'relative_path'));
+    }
+
+    /** Issue 1411: one file that cannot be copied is named, and the backup of all other files is finished. */
+    public function testFileThatCannotBeCopiedIsNamedAndDoesNotStopTheBackup(): void
+    {
+        [$manager, $target] = $this->restorePlanFixture(5);
+        file_put_contents($target . '/bad.php', 'bad');
+        file_put_contents($target . '/good.php', 'good');
+        $refuse = static function (string $source, string $destination, callable $copy): bool {
+            return basename($source) !== 'bad.php' && strpos(basename($source), 'many') !== 0 && $copy();
+        };
+        $create = static function () use ($manager): array {
+            return $manager->create('manual', [], 7, false);
+        };
+        $point = $this->withCopy($refuse, $create);
+        $manifest = $this->pointManifest($manager, $point);
+        self::assertSame(['wp-content/plugins/demo/good.php'], array_column($manifest['files'], 'relative_path'));
+        self::assertArrayNotHasKey('wp-content/plugins/demo/bad.php', $manifest['file_index']);
+        self::assertStringContainsString('1 file could not be copied', $point['message']);
+        self::assertStringContainsString('wp-content/plugins/demo/bad.php', $point['message']);
+        self::assertStringNotContainsString('space', $point['message']);
+        self::assertSame([], glob($manager->restoreDirectory() . '/' . $point['restore_id'] . '/files/.write-test-*'));
+
+        // The next point saves it, and many such files mean a problem with the storage.
+        $manifest = $this->pointManifest($manager, $create());
+        self::assertSame(['wp-content/plugins/demo/bad.php'], array_column($manifest['files'], 'relative_path'));
+        for ($i = 0; $i < 25; ++$i) {
+            file_put_contents($target . '/many' . $i . '.php', 'x');
+        }
+        $failed = $this->withCopy($refuse, $create);
+        self::assertSame('failed', $failed['status']);
+        self::assertStringContainsString('More than 20 files could not be copied', $failed['message']);
+    }
+
+    /** Issue 1412: names are kept exactly, also in the change-only point after an update from 2.8.0. */
+    public function testNamesWithSpacesAndBackslashesAreExactOrNamed(): void
+    {
+        if (DIRECTORY_SEPARATOR !== '/') {
+            self::markTestSkipped('Windows does not allow these names.');
+        }
+        [$manager, $target] = $this->restorePlanFixture(9);
+        $base = 'wp-content/plugins/demo/';
+        file_put_contents($target . '/plain.php', 'plain');
+        $this->pointManifest($manager, $manager->create('manual', [], 7, false));
+        mkdir($target . '/ dir ');
+        $names = [' first.txt', 'last.txt ', 'plain.php ', ' dir /in  side.txt '];
+        foreach ($names as $name) {
+            file_put_contents($target . '/' . $name, 'body of ' . $name);
+        }
+        mkdir($target . '/sub');
+        file_put_contents($target . '/sub/file.php', 'right');
+        file_put_contents($target . '/sub\\file.php', 'wrong');
+        file_put_contents($target . '/photo\\1.jpg', 'left out by its type');
+        $second = $manager->create('manual', [], 7, false);
+        $manifest = $this->pointManifest($manager, $second);
+        self::assertSame('incremental', $manifest['snapshot_mode']);
+        $saved = array_column($manifest['files'], 'hash', 'relative_path');
+        $expected = [$base . 'sub/file.php' => hash('sha256', 'right')];
+        foreach ($names as $name) {
+            $expected[$base . $name] = hash('sha256', 'body of ' . $name);
+        }
+        ksort($saved);
+        ksort($expected);
+        self::assertSame($expected, $saved);
+        self::assertSame(['name' => ['count' => 1, 'paths' => [$base . 'sub\\file.php']]], RestorePointManager::fileNotes($manifest));
+        self::assertStringContainsString('backslash', $second['message']);
+        self::assertSame(['wp-content/plugins/demo/last.txt '], array_column(
+            $manager->details($second['restore_id'], 1, 10, 'last.txt')['files'], 'relative_path'));
+        self::assertTrue($manager->previewFile($second['restore_id'], $base . ' first.txt')['ok']);
+
+        foreach ($names as $name) {
+            unlink($target . '/' . $name);
+        }
+        $deleted = $this->pointManifest($manager, $manager->create('manual', [], 7, false));
+        self::assertCount(4, array_filter($deleted['files'], static function (array $file): bool {
+            return $file['change_type'] === 'deleted';
+        }));
+        self::assertTrue($manager->restore($second['restore_id'], 7, ['include_database' => false, 'file_paths' => [$base . 'last.txt ']])['ok']);
+        self::assertSame('body of last.txt ', file_get_contents($target . '/last.txt '));
+        self::assertFileDoesNotExist($target . '/last.txt');
+        self::assertTrue($manager->restore($second['restore_id'], 7, ['include_database' => false])['ok']);
+        foreach ($names as $name) {
+            self::assertSame('body of ' . $name, file_get_contents($target . '/' . $name));
+        }
+        self::assertSame('plain', file_get_contents($target . '/plain.php'));
+        self::assertSame('wrong', file_get_contents($target . '/sub\\file.php'));
     }
 
     public function testRestorePointIgnoresLegacyCapsAndPreservesRetention(): void

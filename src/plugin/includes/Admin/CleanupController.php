@@ -26,7 +26,7 @@ final class CleanupController
     {
         ?>
         <section class="sx-clean" data-sx-clean data-ajax="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
-            data-nonce="<?php echo esc_attr(wp_create_nonce('shieldx_content_cleanup')); ?>">
+            data-timezone="<?php echo esc_attr(wp_timezone_string()); ?>" data-nonce="<?php echo esc_attr(wp_create_nonce('shieldx_content_cleanup')); ?>">
             <p role="status" aria-live="polite"><?php esc_html_e('Loading cleanup history…', 'xerotact-shield-x-security'); ?></p>
         </section>
         <?php
@@ -71,6 +71,7 @@ final class CleanupController
                 if ($complete && $service->currentTempPreview() !== null) {
                     // Refresh the existing panels with the same snapshot. Do not walk the site again.
                     ob_start();
+                    $restoreReturnPage = AdminPage::useReturnPage(['page' => 'shield-x-log-rotation']);
                     try {
                         $page = new AdminPage(Plugin::instance());
                         $page->renderCleanupFiles(LogRotator::fromWordPress()->status(), $service->currentTempPreview());
@@ -78,6 +79,7 @@ final class CleanupController
                     } catch (\Throwable $error) {
                         $payload['filesHtml'] = '';
                     } finally {
+                        $restoreReturnPage();
                         ob_end_clean();
                     }
                 }

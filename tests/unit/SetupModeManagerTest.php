@@ -8,6 +8,7 @@ use PHPUnit\Framework\TestCase;
 use ShieldX\Core\RequestCache;
 use ShieldX\Core\SetupModeManager;
 use ShieldX\Maintenance\LogRotationSettings;
+use ShieldX\Maintenance\ScopedOptionChange;
 use ShieldX\Scanner\ScheduledScanSettings;
 use ShieldX\Security\HardeningSettings;
 use ShieldX\Security\HumanChallengeSettings;
@@ -34,6 +35,109 @@ final class SetupModeManagerTest extends TestCase
                 self::assertFalse($settings->section('file')['enabled']);
             }
         }
+    }
+
+    /**
+     * Issue 1434: a finished scan must not stop a Setup profile, and its history does not belong to the saved change.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testScanHistoryIsNotPartOfThePlannedSettings(): void
+    {
+        defined('ARRAY_A') || define('ARRAY_A', 'ARRAY_A');
+        $name = ScheduledScanSettings::OPTION_NAME;
+        $GLOBALS['wpdb'] = new class {
+            /** @var string */
+            public $prefix = 'wp_';
+            /** @var string */
+            public $options = 'wp_options';
+            /** @var string */
+            public $last_error = '';
+            /** @var array<string,mixed>|null What another request stored after this one read the settings. */
+            public $changed;
+
+            public function prepare($sql, ...$names)
+            {
+                return $names;
+            }
+
+            public function get_results($names, $format)
+            {
+                $rows = [];
+                foreach ($names as $name) {
+                    $value = $this->changed ?? get_option($name, null);
+                    if ($value !== null) {
+                        $rows[] = ['option_name' => $name, 'option_value' => serialize($value), 'autoload' => 'no'];
+                    }
+                }
+                return $rows;
+            }
+        };
+        $method = new \ReflectionMethod(SetupModeManager::class, 'planScans');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $blocked = [];
+        $plan = static function (string $mode) use ($method, &$blocked): ?array {
+            RequestCache::clear();
+            $warnings = [];
+            $blocked = [];
+            return $method->invokeArgs(new SetupModeManager(), [SetupModeManager::profile($mode)['settings'], &$warnings, &$blocked]);
+        };
+        $after = static function (array $plan): array {
+            return unserialize(base64_decode($plan['after']['value']), ['allowed_classes' => false]);
+        };
+
+        ScheduledScanSettings::fromWordPress();
+        update_option($name, $after($plan('normal')), false);
+        self::assertNull($plan('normal'));
+
+        // The real writer stores one result. An older version left an older result in the settings.
+        self::assertTrue(ScheduledScanSettings::fromWordPress()->recordRun(['scan_id' => 'new', 'status' => 'completed', 'issues_found' => 4], true, 'database'));
+        $stored = get_option($name);
+        $stored['sections']['database']['last_scan_id'] = 'old';
+        update_option($name, $stored, false);
+        self::assertSame('new', ScheduledScanSettings::fromWordPress(false)->section('database')['last_scan_id']);
+
+        self::assertNull($plan('normal'));
+        $change = $plan('extreme');
+        self::assertNotNull($change);
+        self::assertSame(['sections.file.recurrence', 'sections.database.recurrence', 'sections.vulnerability.recurrence'], ScopedOptionChange::paths($change['scope']));
+        self::assertSame('old', $after($change)['sections']['database']['last_scan_id']);
+
+        // A scan that finishes while the backup is made does not touch the prepared change. A changed setting does.
+        ScheduledScanSettings::fromWordPress()->recordRun(['scan_id' => 'later', 'status' => 'completed'], false, 'file');
+        self::assertSame($after($change), ScopedOptionChange::planPrepared($name, $change['scope'])['values']);
+        $stored['sections']['file']['recurrence'] = 'weekly';
+        $GLOBALS['wpdb']->changed = $stored;
+        try {
+            ScopedOptionChange::planPrepared($name, $change['scope']);
+            self::fail('A changed schedule must stop the prepared change.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('changed while their backup was pending', $error->getMessage());
+        }
+        try {
+            $plan('extreme');
+            self::fail('A changed schedule must stop the plan.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('changed before the save', $error->getMessage());
+        }
+        $GLOBALS['wpdb']->changed = null;
+
+        // A switched off scan of all files that has run keeps its selection. One that never ran gets the default places.
+        $stored['sections']['file'] = ['enabled' => false, 'scopes' => []];
+        update_option($name, $stored, false);
+        self::assertSame([], $after($plan('normal'))['sections']['file']['scopes']);
+        delete_option('shieldx_scheduled_scan_last_run_file');
+        self::assertContains('uploads', $after($plan('normal'))['sections']['file']['scopes']);
+
+        // A section that cannot be read stays as it is, and the others still get the profile.
+        $stored['sections']['file'] = 'bad';
+        update_option($name, $stored, false);
+        $saved = $after($plan('extreme'))['sections'];
+        self::assertSame(['bad', 'twicedaily'], [$saved['file'], $saved['database']['recurrence']]);
+        self::assertSame(['file' => true], $blocked);
     }
 
     public function testSkippedScanGroupIsNotApplied(): void

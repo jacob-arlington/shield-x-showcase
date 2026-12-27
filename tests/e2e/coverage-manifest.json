@@ -66,7 +66,7 @@
       "shieldx_ai_analyze_database_review", "shieldx_ai_analyze_file", "shieldx_ai_analyze_shadow_review", "shieldx_ai_connect", "shieldx_ai_confirm_shadow_current", "shieldx_ai_disconnect", "shieldx_ai_refresh_models", "shieldx_ai_refresh_usage", "shieldx_ai_replace_scanned_file", "shieldx_ai_save_model", "shieldx_ai_test_connection"
     ],
     "tests/unit/CloudflareAddonTest.php": [
-      "shieldx_cloudflare_apply", "shieldx_cloudflare_disconnect", "shieldx_cloudflare_oauth_callback", "shieldx_cloudflare_oauth_start", "shieldx_cloudflare_oauth_verify", "shieldx_cloudflare_rebuild_index", "shieldx_cloudflare_remove_control", "shieldx_cloudflare_rollback"
+      "shieldx_cloudflare_apply", "shieldx_cloudflare_check", "shieldx_cloudflare_disconnect", "shieldx_cloudflare_oauth_callback", "shieldx_cloudflare_oauth_start", "shieldx_cloudflare_oauth_verify", "shieldx_cloudflare_rebuild_index", "shieldx_cloudflare_remove_control", "shieldx_cloudflare_rollback"
     ],
     "tests/unit/CloudflareVirtualPatchAdapterTest.php": [
       "shieldx_cloudflare_virtual_patch_apply", "shieldx_cloudflare_virtual_patch_prepare"

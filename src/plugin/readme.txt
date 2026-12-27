@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.8.0
+Stable tag: 2.8.2
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -214,6 +214,28 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.8.2 =
+
+* The Google Drive copy of an update backup finishes much sooner on sites where a server job runs the scheduled tasks every few minutes. An interrupted copy still continues where it stopped.
+* The page selector below the restore point history no longer touches the buttons beside it, on desktop and on phones.
+
+= 2.8.1 =
+
+* Security fix for WordPress networks: only network administrators can change the files and settings that all sites share.
+* A damaged or missing file of an extension no longer stops the site. Only that extension is switched off, and SHIELD-X says which file to repair.
+* Fix Setup profiles that could not be applied after a scheduled scan had run.
+* Fix database restores with mixed character sets, emoji or unusual column names, and backups made before a move from MySQL 5.7 to 8.
+* Updates no longer wait for Google Drive. SHIELD-X saves the backup on your site first, and sends the copy to Google Drive afterwards.
+* The first SHIELD-X page after an update opens faster on large sites. The check of the newest backup runs in the background where the server allows it.
+* Fix extensions that disappeared for up to an hour when several SHIELD-X pages were opened right after a login.
+* Scheduled database scans finish in far fewer runs. Large downloads run apart from file checks, scans no longer start together, and the log shows the time and memory of each scan.
+* Busy logs and unusual file names no longer stop a backup. Scheduled Google Drive uploads of large backups continue in steps.
+* A copy of settings only no longer counts as a site backup, and an incomplete backup is shown as "Partial".
+* A page that was open while someone else saved can no longer overwrite the newer settings. Reload SHIELD-X pages that were open during the update.
+* Pressing Enter in a field saves the form, the Overview chart counts each blocked request once, and log times use the time zone of the site.
+* Pulse reads larger pages, and its alerts for site words and browser mix can be closed.
+* Fields, tables and cards in the admin pages fit small and large screens, and long addresses are shown in full.
+
 = 2.8.0 =
 
 * New admin design with better contrast and phone layouts, and a save bar that shows unsaved changes.
@@ -242,44 +264,15 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Scheduled tasks keep the HTTPS address of the full restore page and leave cache clearing after a restore to the website.
 * Fix early firewall alerts from scheduled tasks when a site only had no visitors for some hours.
 
-= 2.7.14 =
-
-* Restore points finish only when every file is saved. An unreadable file is named, and old restore points are removed by your retention settings.
-* The full restore page stays signed in while you use it, and an unfinished restore can be continued from the admin area.
-* The firewall blocks fewer ordinary messages, quote forms and checkouts, and recognises more hidden database attacks.
-* Scans no longer report SHIELD-X's own unchanged files as malware, or ordinary cache changes. Findings have totals and pages.
-* Fix scans, storage and database tables when WordPress is in its own folder.
-* Fix fixed-version advice, "Clear all" for blocked addresses, mail outage reports and Cloudflare drift.
-
-= 2.7.13 =
-
-* Removing Early WAF no longer takes the site down when the server still loads its file.
-* Recheck and scans keep reporting malware hidden in images and text files. Findings close when the file is gone, and large sites scan faster and within low memory limits.
-* Correct two-factor sign-ins no longer count as failed logins. Author pages, new-user emails, protected pages and reset links work with login protection on.
-* Fix false firewall blocks, unclear restore progress, scheduled jobs after a restore, the Google Drive backup list, command-line updates and licences on their last day.
-* Settings imports keep the current login address, and exports no longer include recovery or cron tokens.
-
-= 2.7.12 =
-
-* Restore full databases on busy sites and without primary keys, behind a short maintenance page. Improve multisite, large table and interrupted job safety.
-* Keep Google Drive backups moving after a removed folder, a full Drive, an expired sign-in or an outage. Restore points stay incremental and missing earlier points upload first.
-* Improve scanner accuracy for files, databases and known vulnerabilities, and refuse repairs that cannot be made safely.
-* Improve firewall, login protection, rate limits, licensing, scheduled tasks, visitor history and log handling.
-
-= 2.7.11 =
-
-* Retry verified LiteSpeed checks while WP Toolkit rules take effect. Keep backup authentication consistent across HTTPS and scheduled cron requests.
-
-= 2.7.10 =
-
-* Verify LiteSpeed disconnect protection on both plugin update routes and preserve WP Toolkit restrictions when wp-admin uses separate rewrite rules.
-
-= 2.7.9 =
-
-* Help WordPress finish plugin updates and exit maintenance mode after a browser disconnect on supported LiteSpeed hosts.
-* Show vendor errors and let administrators continue to the next plugin without skipping its backup.
-
 == Upgrade Notice ==
+
+= 2.8.2 =
+
+Faster Google Drive copies of update backups when a server job runs the scheduled tasks, and a tidier restore point history.
+
+= 2.8.1 =
+
+Security fix for WordPress networks. Also fixes Setup profiles, database restores and sites stopped by a damaged extension file. Reload open SHIELD-X pages after updating.
 
 = 2.8.0 =
 

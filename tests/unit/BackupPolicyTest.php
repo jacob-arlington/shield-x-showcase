@@ -574,6 +574,44 @@ final class BackupPolicyTest extends TestCase
         self::assertFalse($manager->scheduledBaseAvailable('child'));
     }
 
+    /** Issue 1415: a queued upload continues after one minute, and a stopped worker never leaves it without a plan. */
+    public function testQueuedUploadContinuesInStepsAndPlansTheNextTryFirst(): void
+    {
+        $hook = ScheduledRestorePointRunner::HOOK;
+        BackupStorageSettings::fromWordPress()->save(['mode' => 'both']);
+        self::assertTrue(ScheduledTransferQueue::captured($hook, 'big', ['remote_status' => 'paused']));
+        $queue = get_option($hook . '_transfers');
+        $queue['pending']['big']['due'] = time() - 1;
+        $queue['pending']['big']['attempts'] = 2;
+        update_option($hook . '_transfers', $queue, false);
+        $during = [];
+        $step = static function () use ($hook, &$during): array {
+            $during = ScheduledTransferQueue::pending($hook)['big'] + ['event' => wp_next_scheduled($hook, [ScheduledTransferQueue::ARG])];
+            return ['remote_status' => 'paused', 'upload_continues' => true, 'upload_done' => 3, 'upload_total' => 9];
+        };
+        wp_clear_scheduled_hook($hook, [ScheduledTransferQueue::ARG]);
+        $result = ScheduledTransferQueue::retry($hook, $step, '', true);
+        self::assertSame(3, $during['attempts']);
+        self::assertGreaterThan(time() + 7000, $during['due']);
+        self::assertGreaterThan(time() + 7000, $during['event']);
+        self::assertSame('running', $result['status']);
+        self::assertStringContainsString('3 of 9', $result['message']);
+        $item = ScheduledTransferQueue::pending($hook)['big'];
+        self::assertSame(0, $item['attempts']);
+        self::assertLessThanOrEqual(time() + 60, $item['due']);
+        self::assertLessThanOrEqual(time() + 61, wp_next_scheduled($hook, [ScheduledTransferQueue::ARG]));
+
+        // A real problem keeps its growing delay.
+        $queue = get_option($hook . '_transfers');
+        $queue['pending']['big']['due'] = time() - 1;
+        update_option($hook . '_transfers', $queue, false);
+        $result = ScheduledTransferQueue::retry($hook, static function (): array {
+            return ['remote_status' => 'paused', 'storage_message' => 'Drive is full'];
+        }, '', true);
+        self::assertSame(['paused', 'Drive is full'], [$result['status'], $result['message']]);
+        self::assertGreaterThan(time() + 1700, ScheduledTransferQueue::pending($hook)['big']['due']);
+    }
+
     public function testVerifiedRetryRepairsRejectedHistoryWithoutReuploading(): void
     {
         BackupStorageSettings::fromWordPress()->save(['mode' => 'both']);

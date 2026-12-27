@@ -156,8 +156,10 @@ final class AdminPage
     private const SCAN_ISSUES_PER_PAGE = 250;
     private const TOAST_QUERY_KEYS = [
         'shieldx_saved',
+        'shieldx_settings_changed',
         'shieldx_targeted_status',
         'shieldx_waf_error',
+        'shieldx_waf_ip_allowed',
         'shieldx_waf_access_updated',
         'shieldx_2fa_enabled',
         'shieldx_2fa_disabled',
@@ -165,6 +167,8 @@ final class AdminPage
         'shieldx_admin_2fa_error',
         'shieldx_2fa_reset_sent',
         'shieldx_2fa_reset_confirmed',
+        'shieldx_sessions_revoked',
+        'shieldx_sessions_revoke_failed',
         'shieldx_codes_regenerated',
         'shieldx_codes_email_sent',
         'shieldx_codes_email_failed',
@@ -325,9 +329,11 @@ final class AdminPage
         'shieldx_setup_mode_error',
     ];
     private const FLASH_QUERY_KEYS = [
+        'shieldx_settings_changed',
         'shieldx_module_notice',
         'shieldx_module_error',
         'shieldx_waf_error',
+        'shieldx_waf_ip_allowed',
         'shieldx_2fa_error',
         'shieldx_admin_2fa_error',
         'shieldx_login_security_error',
@@ -682,6 +688,7 @@ final class AdminPage
         $previousAjaxQueryContext = $this->ajaxQueryContext;
         $this->ajaxQueryContext = $this->ajaxQueryContextFromPost();
         $this->ajaxQueryContext['page'] = $page;
+        $restoreReturnPage = self::useReturnPage($this->ajaxQueryContext);
 
         try {
             $this->renderingAjaxContent = true;
@@ -699,17 +706,38 @@ final class AdminPage
             ob_start();
             $this->renderAddonHeaderActions($page, $this->asyncPageShellStatus());
             $headerActionsHtml = (string) ob_get_clean();
-        } catch (\Throwable $error) {
+        } finally {
             $this->ajaxQueryContext = $previousAjaxQueryContext;
-            throw $error;
+            $restoreReturnPage();
         }
-
-        $this->ajaxQueryContext = $previousAjaxQueryContext;
 
         wp_send_json_success([
             'html' => $html,
             'header_actions_html' => $headerActionsHtml,
         ]);
+    }
+
+    /**
+     * WordPress puts the address of the current request in each form, for its 'Please try again' link. While admin-ajax.php
+     * builds a page, that must be the address of the page itself. Call the returned function when the page is built.
+     *
+     * @param array<string,string> $query Must hold a known page name.
+     */
+    public static function useReturnPage(array $query): callable
+    {
+        $previous = $_SERVER['REQUEST_URI'] ?? null; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput -- Only kept to put it back unchanged.
+        $path = (string) wp_parse_url(admin_url('admin.php'), PHP_URL_PATH);
+        // The old result messages must not be shown again.
+        $query = array_diff_key($query, array_flip(self::TOAST_QUERY_KEYS), array_flip(self::FLASH_QUERY_KEYS));
+        $_SERVER['REQUEST_URI'] = $path . '?' . http_build_query(['page' => $query['page'] ?? 'shield-x'] + $query, '', '&');
+
+        return static function () use ($previous): void {
+            if ($previous === null) {
+                unset($_SERVER['REQUEST_URI']);
+                return;
+            }
+            $_SERVER['REQUEST_URI'] = $previous;
+        };
     }
 
     /**
@@ -760,6 +788,11 @@ final class AdminPage
             }
 
             $queryContext[$key] = (string) $value;
+        }
+        if (isset($queryContext['shieldx_restore_preview']) && is_scalar($_POST['context']['shieldx_restore_preview'] ?? null)) {
+            // A file name can have spaces or percent signs that cleaning would change. restoreFilePath() validates it.
+            // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Cleaning would change valid file names; restoreFilePath() validates the path.
+            $queryContext['shieldx_restore_preview'] = (string) wp_unslash($_POST['context']['shieldx_restore_preview']);
         }
 
         return $queryContext;
@@ -1356,6 +1389,14 @@ final class AdminPage
                     <p><?php echo esc_html__('Install the latest signed xerotact-shield-x-extensions.zip from your licensed distribution to update the Extensions companion. The Updates screen installs individual add-ons separately.', 'xerotact-shield-x-security'); ?></p>
                 </div>
             <?php endif; ?>
+            <?php foreach ($modules as $module) : ?>
+                <?php $problem = $this->extensionProblemText($module); ?>
+                <?php if ($problem !== '') : ?>
+                    <div class="notice notice-error is-dismissible">
+                        <p><?php echo esc_html($problem); ?></p>
+                    </div>
+                <?php endif; ?>
+            <?php endforeach; ?>
             <section class="shieldx-metrics" aria-label="<?php echo esc_attr__('SHIELD-X extension summary', 'xerotact-shield-x-security'); ?>">
                 <?php $this->renderMetric(__('Extensions', 'xerotact-shield-x-security'), (string) count($modules), count($modules) > 0 ? 'info' : 'warn', 'activity'); ?>
                 <?php $this->renderMetric(__('Enabled', 'xerotact-shield-x-security'), (string) $enabled, $enabled > 0 ? 'good' : 'info', 'badge-check'); ?>
@@ -1440,6 +1481,16 @@ final class AdminPage
         </section>
         <?php
         $this->closePage();
+    }
+
+    /**
+     * Say in one sentence why an enabled extension was not started.
+     *
+     * @param array<string,mixed> $module
+     */
+    private function extensionProblemText(array $module): string
+    {
+        return AddonRegistry::fromWordPress()->problemText($module);
     }
 
     private function renderInactiveExtensionsCatalog(bool $licenseActive = false): void
@@ -1722,7 +1773,7 @@ final class AdminPage
                     <?php endif; ?>
                     <div class="shieldx-modal-actions">
                         <button type="button" class="button" data-shieldx-form-modal-close><?php echo esc_html__('Cancel', 'xerotact-shield-x-security'); ?></button>
-                        <button type="submit" class="button button-primary">
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary">
                             <?php
                             echo esc_html(sprintf(
                                 /* translators: %s is the setup mode label. */
@@ -2700,11 +2751,15 @@ final class AdminPage
                                 <span><?php echo esc_html__('Bulk action', 'xerotact-shield-x-security'); ?></span>
                                 <select name="bulk_scan_action">
                                     <option value="recheck"><?php echo esc_html__('Recheck selected files', 'xerotact-shield-x-security'); ?></option>
-                                    <option value="trust_current"><?php echo esc_html__('Validated & trusted', 'xerotact-shield-x-security'); ?></option>
+                                    <?php if (!self::sharedFilesLocked()) : ?>
+                                        <option value="trust_current"><?php echo esc_html__('Validated & trusted', 'xerotact-shield-x-security'); ?></option>
+                                    <?php endif; ?>
                                     <option value="ignore_once"><?php echo esc_html__('Ignore selected once', 'xerotact-shield-x-security'); ?></option>
                                     <option value="ignore_file"><?php echo esc_html__('Ignore selected files', 'xerotact-shield-x-security'); ?></option>
                                     <option value="ignore_rule"><?php echo esc_html__('Ignore selected rules', 'xerotact-shield-x-security'); ?></option>
-                                    <option value="quarantine"><?php echo esc_html__('Quarantine selected files', 'xerotact-shield-x-security'); ?></option>
+                                    <?php if (!self::sharedFilesLocked()) : ?>
+                                        <option value="quarantine"><?php echo esc_html__('Quarantine selected files', 'xerotact-shield-x-security'); ?></option>
+                                    <?php endif; ?>
                                 </select>
                             </label>
                             <button type="submit" class="button button-secondary"><?php echo esc_html__('Apply to selected', 'xerotact-shield-x-security'); ?></button>
@@ -2970,7 +3025,9 @@ final class AdminPage
         </div>
 
         <form id="shieldx-waf-settings-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+            <?php $this->renderDefaultSubmit(); ?>
             <input type="hidden" name="action" value="shieldx_save_waf_settings">
+            <?php $this->renderSettingsRevision('waf'); ?>
             <?php wp_nonce_field('shieldx_save_waf_settings'); ?>
 
             <div class="shieldx-layout shieldx-layout--single">
@@ -4078,6 +4135,21 @@ final class AdminPage
         return '';
     }
 
+    /** Names an address that was put on the whitelist, or returns '' when the saved whitelist does not hold it. */
+    private function wafIpAllowedMessage(string $value): string
+    {
+        $allowlist = $this->lineListValue(WafSettings::fromWordPress()->all()['ip_allowlist'] ?? []);
+        if ($this->wafAllowlistEntryCovering($value, $allowlist) === '') {
+            return '';
+        }
+
+        return sprintf(
+            /* translators: %s: IP address. */
+            __('%s is on the firewall whitelist now. The firewall lets every request from this address through.', 'xerotact-shield-x-security'),
+            $value
+        );
+    }
+
     private function wafBlockOwnAddressMessage(string $value): string
     {
         return sprintf(
@@ -4970,7 +5042,9 @@ final class AdminPage
                                         <td><?php echo esc_html((string) (int) ($sessionUser['sessions'] ?? 0)); ?></td>
                                         <td><?php echo esc_html(!empty($sessionUser['two_factor_enabled']) ? __('Enrolled', 'xerotact-shield-x-security') : (!empty($sessionUser['two_factor_required']) ? __('Required', 'xerotact-shield-x-security') : __('Optional', 'xerotact-shield-x-security'))); ?></td>
                                         <td>
-                                            <?php if ((int) ($sessionUser['sessions'] ?? 0) > (empty($sessionUser['current_user']) ? 0 : 1)) : ?>
+                                            <?php if (empty($sessionUser['current_user']) && !$this->currentUserCanEditTargetUser((int) ($sessionUser['user_id'] ?? 0))) : ?>
+                                                <span><?php echo esc_html__('You cannot edit this user', 'xerotact-shield-x-security'); ?></span>
+                                            <?php elseif ((int) ($sessionUser['sessions'] ?? 0) > (empty($sessionUser['current_user']) ? 0 : 1)) : ?>
                                                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                                                     <input type="hidden" name="action" value="shieldx_revoke_login_sessions">
                                                     <input type="hidden" name="user_id" value="<?php echo esc_attr((string) (int) ($sessionUser['user_id'] ?? 0)); ?>">
@@ -5479,7 +5553,7 @@ final class AdminPage
                             </span>
                         </label>
                         <label class="shieldx-hardening-option">
-                            <input type="checkbox" name="disable_file_edit" value="1" <?php checked(!empty($hardening['disable_file_edit'])); ?>>
+                            <input type="checkbox" name="disable_file_edit" value="1"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(!empty($hardening['disable_file_edit'])); ?>>
                             <span>
                                 <strong><?php echo esc_html__('Disable theme/plugin file editor', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Adds define( \'DISALLOW_FILE_EDIT\', true ); to wp-config.php when possible. ', 'xerotact-shield-x-security') . esc_html($fileEditConfigLabel); ?></small>
@@ -5617,28 +5691,28 @@ final class AdminPage
                     </div>
                     <div class="shieldx-hardening-grid">
                         <label class="shieldx-hardening-option">
-                            <input type="checkbox" name="direct_core_access_protection" value="1" <?php checked(!empty($hardening['direct_core_access_protection'])); ?>>
+                            <input type="checkbox" name="direct_core_access_protection" value="1"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(!empty($hardening['direct_core_access_protection'])); ?>>
                             <span>
                                 <strong><?php echo esc_html__('Block direct core access', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Denies wp-admin/includes, wp-includes PHP entrypoints, TinyMCE language PHP, and theme-compat direct access.', 'xerotact-shield-x-security'); ?></small>
                             </span>
                         </label>
                         <label class="shieldx-hardening-option">
-                            <input type="checkbox" name="sensitive_file_protection" value="1" <?php checked(!empty($hardening['sensitive_file_protection'])); ?>>
+                            <input type="checkbox" name="sensitive_file_protection" value="1"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(!empty($hardening['sensitive_file_protection'])); ?>>
                             <span>
                                 <strong><?php echo esc_html__('Block sensitive files', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Denies wp-config.php, server dotfiles, env/log/metadata files, and backup/archive extensions outside uploads.', 'xerotact-shield-x-security'); ?></small>
                             </span>
                         </label>
                         <label class="shieldx-hardening-option">
-                            <input type="checkbox" name="directory_browsing_protection" value="1" <?php checked(!empty($hardening['directory_browsing_protection'])); ?>>
+                            <input type="checkbox" name="directory_browsing_protection" value="1"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(!empty($hardening['directory_browsing_protection'])); ?>>
                             <span>
                                 <strong><?php echo esc_html__('Block directory browsing', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Adds Options -Indexes to the managed root .htaccess block when the server supports Apache-compatible rules.', 'xerotact-shield-x-security'); ?></small>
                             </span>
                         </label>
                         <label class="shieldx-hardening-option">
-                            <input type="checkbox" name="data_php_execution_protection" value="1" <?php checked(!empty($hardening['data_php_execution_protection'])); ?>>
+                            <input type="checkbox" name="data_php_execution_protection" value="1"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> <?php checked(!empty($hardening['data_php_execution_protection'])); ?>>
                             <span>
                                 <strong><?php echo esc_html__('Disable PHP in data directories', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Writes deny stubs for uploads, cache, and upgrade directories when present.', 'xerotact-shield-x-security'); ?></small>
@@ -5970,15 +6044,15 @@ final class AdminPage
                     <?php endif; ?>
 
                     <div class="shieldx-form-actions shieldx-lockdown-actions">
-                        <button type="submit" class="button" name="lockdown_submit" value="save"><?php echo esc_html__('Save policy', 'xerotact-shield-x-security'); ?></button>
-                        <button type="submit" class="button" name="lockdown_submit" value="preview"><?php echo esc_html__('Dry-run preview', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button" name="lockdown_submit" value="save"><?php echo esc_html__('Save policy', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button" name="lockdown_submit" value="preview"><?php echo esc_html__('Dry-run preview', 'xerotact-shield-x-security'); ?></button>
                         <?php if ($lockdownEnabled) : ?>
-                            <button type="submit" class="button button-primary shieldx-button-danger" name="lockdown_submit" value="disable"><?php echo esc_html__('Disable Lockdown', 'xerotact-shield-x-security'); ?></button>
-                            <button type="submit" class="button" name="lockdown_submit" value="reapply"><?php echo esc_html__('Reapply protections', 'xerotact-shield-x-security'); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary shieldx-button-danger" name="lockdown_submit" value="disable"><?php echo esc_html__('Disable Lockdown', 'xerotact-shield-x-security'); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button" name="lockdown_submit" value="reapply"><?php echo esc_html__('Reapply protections', 'xerotact-shield-x-security'); ?></button>
                         <?php else : ?>
-                            <button type="submit" class="button button-primary" name="lockdown_submit" value="enable"><?php echo esc_html__('Enable Lockdown', 'xerotact-shield-x-security'); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary" name="lockdown_submit" value="enable"><?php echo esc_html__('Enable Lockdown', 'xerotact-shield-x-security'); ?></button>
                             <?php if ($manifestExists) : ?>
-                                <button type="submit" class="button shieldx-button-danger" name="lockdown_submit" value="disable"><?php echo esc_html__('Disable / revert', 'xerotact-shield-x-security'); ?></button>
+                                <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button shieldx-button-danger" name="lockdown_submit" value="disable"><?php echo esc_html__('Disable / revert', 'xerotact-shield-x-security'); ?></button>
                             <?php endif; ?>
                         <?php endif; ?>
                     </div>
@@ -5996,7 +6070,7 @@ final class AdminPage
                                 <span><?php echo esc_html__('I understand this bypasses the corrupt manifest and may require manual recovery for any remaining paths.', 'xerotact-shield-x-security'); ?></span>
                             </label>
                             <div class="shieldx-form-actions shieldx-lockdown-actions">
-                                <button type="submit" class="button shieldx-button-danger" name="lockdown_submit" value="force_revert"><?php echo esc_html__('Force revert known SHIELD-X changes', 'xerotact-shield-x-security'); ?></button>
+                                <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button shieldx-button-danger" name="lockdown_submit" value="force_revert"><?php echo esc_html__('Force revert known SHIELD-X changes', 'xerotact-shield-x-security'); ?></button>
                             </div>
                         </div>
                     <?php endif; ?>
@@ -6023,7 +6097,7 @@ final class AdminPage
                         <?php endforeach; ?>
                     </div>
                     <div class="shieldx-form-actions shieldx-lockdown-actions">
-                        <button type="submit" class="button button-primary" name="lockdown_submit" value="permission_fix" data-shieldx-permission-fix-button data-running-label="<?php echo esc_attr__('Fixing permissions...', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Fix selected permissions', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary" name="lockdown_submit" value="permission_fix" data-shieldx-permission-fix-button data-running-label="<?php echo esc_attr__('Fixing permissions...', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Fix selected permissions', 'xerotact-shield-x-security'); ?></button>
                     </div>
                     <?php if (!empty($permissionReport['failed']) && is_array($permissionReport['failed'])) : ?>
                         <div class="shieldx-inline-alert shieldx-inline-alert--warning shieldx-permission-report">
@@ -6377,7 +6451,10 @@ final class AdminPage
             $current
         );
 
-        $this->redirectWafHitAction(['shieldx_saved' => '1']);
+        $this->redirectWafHitAction(array_filter([
+            'shieldx_saved' => '1',
+            'shieldx_waf_ip_allowed' => $hitAction === 'allow' ? $this->wafIpAllowedMessage($ip) : '',
+        ]));
     }
 
     public function renderSystem(): void
@@ -6561,6 +6638,9 @@ final class AdminPage
             ?>
             <span class="shieldx-muted"><?php echo esc_html(PluginFileVerifier::ownTrustMessage()); ?></span>
             <?php
+            return;
+        }
+        if (self::sharedFilesLocked()) {
             return;
         }
 
@@ -6769,6 +6849,7 @@ final class AdminPage
     public function saveLogRotationSettings(): void
     {
         $this->assertCanSave('shieldx_save_log_rotation');
+        $this->assertSharedFilesAccess();
 
         $individualFile = $this->postedRawText('rotate_file');
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified above.
@@ -6798,6 +6879,9 @@ final class AdminPage
             // Save the submitted policy only for the initial request. A
             // continuation URL intentionally contains no settings fields.
             if ($jobId === '') {
+                if (!$this->settingsRevisionMatches('log_rotation')) {
+                    $this->logRotationSettingsChanged($ajax);
+                }
                 if (!LogRotationSettings::fromWordPress()->save($this->postedRotationSettings())) {
                     $this->logRotationStorageError($ajax);
                 }
@@ -6866,6 +6950,9 @@ final class AdminPage
             exit;
         }
 
+        if (!$this->settingsRevisionMatches('log_rotation')) {
+            $this->logRotationSettingsChanged(false);
+        }
         if (!LogRotationSettings::fromWordPress()->save($this->postedRotationSettings())) {
             $this->logRotationStorageError(false);
         }
@@ -6885,6 +6972,15 @@ final class AdminPage
         ];
     }
 
+    private function logRotationSettingsChanged(bool $ajax): void
+    {
+        if ($ajax) {
+            $this->sendProgressiveScanJson(['ok' => false, 'status' => 'failed', 'error' => $this->settingsChangedMessage()], 409);
+        }
+        AdminFlashNotice::store('shieldx_settings_changed', $this->settingsChangedMessage());
+        $this->redirectLogRotation(['shieldx_settings_changed' => '1']);
+    }
+
     private function logRotationStorageError(bool $ajax): void
     {
         $message = __('Log rotation stopped because the settings could not be saved. Check database access and try again.', 'xerotact-shield-x-security');
@@ -6898,6 +6994,7 @@ final class AdminPage
     public function continueLogRotation(): void
     {
         $this->denyUnauthorizedProgressiveRequest();
+        $this->assertSharedFilesAccess();
         $ajax = $this->isProgressiveScanAjax();
         $jobId = strtolower($this->progressiveScanQueryText('log_rotation_job_id'));
         if ($jobId === '' || preg_match('/^[a-f0-9]{32}$/', $jobId) !== 1) {
@@ -7004,6 +7101,7 @@ final class AdminPage
     public function scanLogRotationFiles(): void
     {
         $this->assertCanSave('shieldx_scan_log_rotation');
+        $this->assertSharedFilesAccess();
 
         $ajax = $this->isProgressiveScanAjax();
         $settings = LogRotationSettings::fromWordPress();
@@ -7081,6 +7179,7 @@ final class AdminPage
     public function cleanupTemporaryFiles(): void
     {
         $this->assertCanSave('shieldx_cleanup_temp_files');
+        $this->assertSharedFilesAccess();
 
         $result = LogRotator::fromWordPress()->cleanupTemporaryFiles(true);
         $query = [
@@ -7102,6 +7201,10 @@ final class AdminPage
     public function saveWafSettings(): void
     {
         $this->assertCanSave('shieldx_save_waf_settings');
+
+        if (!$this->settingsRevisionMatches('waf')) {
+            $this->redirectWafSettingsError($this->settingsChangedMessage(), false);
+        }
 
         $wafSettings = WafSettings::fromWordPress();
         $current = $wafSettings->all();
@@ -7258,8 +7361,20 @@ final class AdminPage
             $this->redirectWafSettingsError($failure->getMessage(), false);
         }
 
+        if ($quickAllowIp !== '' && $this->wafIpAllowedMessage($quickAllowIp) === '') {
+            $notBlocked = sprintf(
+                /* translators: %s: IP address. */
+                __('%s was not added to the whitelist, because the whitelist does not accept this address.', 'xerotact-shield-x-security'),
+                $quickAllowIp
+            );
+        }
         if ($notBlocked !== '') {
             $this->redirectWafSettingsError($notBlocked . ' ' . __('Your other changes were saved.', 'xerotact-shield-x-security'), false);
+        }
+        if ($quickAllowIp !== '') {
+            $query = $this->protectRedirectQuery(['shieldx_saved' => '1', 'shieldx_waf_ip_allowed' => $this->wafIpAllowedMessage($quickAllowIp)]);
+            wp_safe_redirect(add_query_arg($query, admin_url('admin.php?page=shield-x-waf')));
+            exit;
         }
 
         $this->redirectAfterSave('shield-x-waf');
@@ -7302,7 +7417,13 @@ final class AdminPage
             $current
         );
 
-        wp_safe_redirect(add_query_arg($this->wafAccessRedirectQuery(), admin_url('admin.php')));
+        $query = $this->wafAccessRedirectQuery();
+        $parts = explode('|', $this->postedText('waf_access_action', ''), 2);
+        if ($parts[0] === 'allow_ip') {
+            $query += array_filter(['shieldx_waf_ip_allowed' => $this->wafIpAllowedMessage(trim($this->wafAccessDecodeActionValue($parts[1] ?? '')))]);
+        }
+
+        wp_safe_redirect(add_query_arg($this->protectRedirectQuery($query), admin_url('admin.php')));
         exit;
     }
 
@@ -7427,6 +7548,7 @@ final class AdminPage
     public function applySetupMode(): void
     {
         $this->assertCanSave('shieldx_apply_setup_mode');
+        $this->assertSharedFilesAccess();
         if (!current_user_can('manage_options')) {
             $this->denySavePermission();
         }
@@ -7471,6 +7593,7 @@ final class AdminPage
         if (!self::currentUserCanManageShieldX() || !current_user_can('manage_options') || !check_ajax_referer('shieldx_setup_mode_job', '_wpnonce', false)) {
             wp_send_json_error(['message' => __('The security check failed. Reload this page and try again.', 'xerotact-shield-x-security')], 403);
         }
+        $this->assertSharedFilesAccess();
 
         try {
             $job = SetupModeJob::fromWordPress();
@@ -7493,6 +7616,7 @@ final class AdminPage
         if (!self::currentUserCanManageShieldX() || !current_user_can('manage_options') || !check_ajax_referer('shieldx_setup_scope_restore', '_wpnonce', false)) {
             wp_send_json_error(['message' => __('The security check failed. Reload this page and try again.', 'xerotact-shield-x-security')], 403);
         }
+        $this->assertSharedFilesAccess();
         try {
             $job = new \ShieldX\Maintenance\SetupScopeRestore();
             $state = $this->postFlag('acknowledge') ? $job->acknowledge() : ($this->postFlag('resume') ? $job->resume() : $job->step());
@@ -7811,6 +7935,9 @@ final class AdminPage
             \ShieldX\Security\HardeningEvidence::schedule();
         }
         $reapplyFiles = $this->postedSwitch('reapply_hardening_files');
+        if ($reapplyFiles && self::sharedFilesLocked()) {
+            $this->redirectHardeningSaveError(BackupScope::sharedFilesError());
+        }
         if ($currentRateLimit === $rateProposal && $sameHardening && !$reapplyFiles) {
             $this->redirectAfterSave('shield-x-hardening');
         }
@@ -8495,6 +8622,75 @@ final class AdminPage
         return $submitted !== '' && hash_equals(self::hardeningSettingsRevision($current), $submitted);
     }
 
+    /** Enter in a field presses the first submit button of its form. This one makes that the normal save. */
+    private function renderDefaultSubmit(): void
+    {
+        ?>
+        <button type="submit" class="shieldx-default-submit" tabindex="-1" aria-hidden="true"></button>
+        <?php
+    }
+
+    /** These forms send whole lists back, so an old page must not remove what was added after it was opened. */
+    private function renderSettingsRevision(string $form): void
+    {
+        ?>
+        <input type="hidden" name="shieldx_settings_revision" value="<?php echo esc_attr(self::settingsRevision($form)); ?>"
+            data-shieldx-revision-form="<?php echo esc_attr($form); ?>"
+            data-shieldx-revision-url="<?php echo esc_url(admin_url('admin-ajax.php')); ?>"
+            data-shieldx-revision-nonce="<?php echo esc_attr(wp_create_nonce('shieldx_check_settings_revision')); ?>">
+        <?php
+    }
+
+    private static function settingsRevision(string $form): string
+    {
+        if ($form === 'waf') {
+            $settings = WafSettings::fromWordPress()->all();
+            // The server changes these by itself, and the form does not send them back.
+            unset(
+                $settings['temporary_blocks'],
+                $settings['reputation_ip_blocklist'],
+                $settings['reputation_hostname_blocklist'],
+                $settings['reputation_user_agent_blocklist'],
+                $settings['reputation_last_refresh'],
+                $settings['reputation_last_attempt'],
+                $settings['reputation_last_status'],
+                $settings['reputation_last_error']
+            );
+        } elseif ($form === 'log_rotation') {
+            $settings = LogRotationSettings::fromWordPress()->all();
+        } elseif ($form === 'file_types') {
+            $settings = FileTypeSettings::fromWordPress()->all();
+        } else {
+            return '';
+        }
+        ksort($settings);
+
+        return hash_hmac('sha256', $form . serialize($settings), (string) wp_salt('nonce'));
+    }
+
+    private function settingsRevisionMatches(string $form): bool
+    {
+        $current = self::settingsRevision($form);
+
+        return $current !== '' && hash_equals($current, $this->postedText('shieldx_settings_revision', ''));
+    }
+
+    private function settingsChangedMessage(): string
+    {
+        return __('Nothing was saved. These settings were changed in another tab or by another administrator after you opened the page. Check the settings below, then make your change again.', 'xerotact-shield-x-security');
+    }
+
+    /** Lets the page find a conflict before it is left, so that what the user typed stays on the screen. */
+    public function ajaxCheckSettingsRevision(): void
+    {
+        if (!self::currentUserCanManageShieldX()) {
+            wp_send_json_error([], 403);
+        }
+        check_ajax_referer('shieldx_check_settings_revision');
+
+        wp_send_json_success(['current' => $this->settingsRevisionMatches($this->postedText('form', ''))]);
+    }
+
     /** @return never */
     private function redirectHardeningSaveError(string $message): void
     {
@@ -8552,6 +8748,11 @@ final class AdminPage
      */
     private static function hardeningFileChanges(HardeningSettings $current, HardeningSettings $proposed, bool $reapplyFiles): array
     {
+        if (self::sharedFilesLocked()) {
+            // The settings of this site still work inside WordPress. The shared server files stay as they are.
+            return ['web_rules' => false, 'file_edit' => false];
+        }
+
         return HardeningChangePlanner::fileChanges($current->all(), $proposed->all(), $reapplyFiles);
     }
 
@@ -8586,6 +8787,14 @@ final class AdminPage
             'data_php_execution_protection' => $this->postedSwitch('data_php_execution_protection'),
             'admin_gate_strict_cookie' => $current->adminGateStrictCookie(),
         ];
+        if (self::sharedFilesLocked()) {
+            // These switches do nothing but write shared server files, so they keep their value.
+            $stored = $current->all();
+            $disableFileEdit = !empty($stored['disable_file_edit']);
+            foreach (['direct_core_access_protection', 'sensitive_file_protection', 'directory_browsing_protection', 'data_php_execution_protection'] as $key) {
+                $advanced[$key] = !empty($stored[$key]);
+            }
+        }
 
         return new HardeningSettings(array_merge([
             'hide_wordpress_signature' => $hideSignature,
@@ -8600,6 +8809,7 @@ final class AdminPage
     public function saveLockdownSettings(): void
     {
         $this->assertCanSave('shieldx_save_lockdown_settings');
+        $this->assertSharedFilesAccess();
 
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Verified above.
         if (array_key_exists('lockdown_submit', $_POST) && !is_string($_POST['lockdown_submit'])) {
@@ -8740,6 +8950,7 @@ final class AdminPage
     public function continuePermissionFix(): void
     {
         $this->denyUnauthorizedProgressiveRequest();
+        $this->assertSharedFilesAccess();
         $ajax = $this->isProgressiveScanAjax();
         $jobId = strtolower($this->progressiveScanQueryText('permission_job_id'));
         if ($jobId === '' || preg_match('/^pf-[a-f0-9]{16,40}$/', $jobId) !== 1) {
@@ -8929,6 +9140,12 @@ final class AdminPage
     public function saveFileTypeSettings(): void
     {
         $this->assertCanSave('shieldx_save_file_type_settings');
+
+        if (!$this->settingsRevisionMatches('file_types')) {
+            AdminFlashNotice::store('shieldx_settings_changed', $this->settingsChangedMessage());
+            wp_safe_redirect(add_query_arg(['shieldx_settings_changed' => '1'], admin_url('admin.php?page=shield-x-system')) . '#shieldx-file-type-policy');
+            exit;
+        }
 
         $settings = FileTypeSettings::fromWordPress();
         $changes = [];
@@ -9998,6 +10215,8 @@ final class AdminPage
             'batches_label' => $batchesLabel,
             'scope_label' => $scopeLabel,
             'paused_reason' => (string) ($progress['paused_reason'] ?? ''),
+            // Starting the rotation saved the form, so the open page continues from these settings.
+            'settings_revision' => self::settingsRevision('log_rotation'),
         ];
     }
 
@@ -10861,6 +11080,7 @@ final class AdminPage
     public function initializeTargetedStorage(): void
     {
         $this->assertCanSave('shieldx_initialize_targeted_storage');
+        $this->assertSharedFilesAccess();
         if (!current_user_can('manage_options')) {
             $this->denySavePermission();
         }
@@ -11750,6 +11970,7 @@ final class AdminPage
     public function restoreShadowCopy(): void
     {
         $this->assertCanSave('shieldx_restore_shadow_copy');
+        $this->assertSharedFilesAccess();
         $path = $this->postedRelativeFilePath('file_path');
         try {
             $result = ShadowRestoreBackup::apply($path, (int) get_current_user_id());
@@ -11786,6 +12007,7 @@ final class AdminPage
     public function confirmShadowCopy(): void
     {
         $this->assertCanSave('shieldx_confirm_shadow_copy');
+        $this->assertSharedFilesAccess();
 
         $path = $this->postedRelativeFilePath('file_path');
         $acknowledgeMissing = $this->postedText('acknowledge_missing', '') === '1';
@@ -11835,6 +12057,9 @@ final class AdminPage
         }
 
         $scope = $this->postedText('confirm_scope', 'next');
+        if (!in_array($scope, ['rescan', 'retry', 'filtered_rescan'], true)) {
+            $this->assertSharedFilesAccess();
+        }
         $userId = (int) get_current_user_id();
         $reviewUrl = $this->shadowReviewReturnUrl($scanId);
         if (in_array($scope, ['rescan', 'retry'], true)) {
@@ -12200,6 +12425,7 @@ final class AdminPage
     public function uploadPluginPackage(): void
     {
         $this->assertCanSave('shieldx_upload_plugin_package');
+        $this->assertSharedFilesAccess();
         $redirect = $this->componentProvenanceRedirect();
         $redirectBase = $redirect['base'];
         $redirectAnchor = $redirect['anchor'];
@@ -12272,6 +12498,7 @@ final class AdminPage
     public function trustInstalledPluginPackage(): void
     {
         $this->assertCanSave('shieldx_trust_installed_plugin');
+        $this->assertSharedFilesAccess();
         $redirect = $this->componentProvenanceRedirect();
         $redirectBase = $redirect['base'];
         $redirectAnchor = $redirect['anchor'];
@@ -12318,6 +12545,7 @@ final class AdminPage
     public function uploadThemePackage(): void
     {
         $this->assertCanSave('shieldx_upload_theme_package');
+        $this->assertSharedFilesAccess();
         $redirectBase = admin_url('admin.php?page=shield-x-system');
         $slug = sanitize_key($this->postedText('theme_slug', ''));
         $managedUploadPath = '';
@@ -12385,6 +12613,7 @@ final class AdminPage
     public function trustInstalledThemePackage(): void
     {
         $this->assertCanSave('shieldx_trust_installed_theme');
+        $this->assertSharedFilesAccess();
         $redirectBase = admin_url('admin.php?page=shield-x-system');
         $slug = sanitize_key($this->postedText('theme_slug', ''));
 
@@ -12438,6 +12667,7 @@ final class AdminPage
     public function restoreCoreFile(): void
     {
         $this->assertCanSave('shieldx_restore_core_file');
+        $this->assertSharedFilesAccess();
         $this->requireTargetedActionReady();
 
         $path = $this->postedFileRoutePath('core_file_path');
@@ -12486,6 +12716,7 @@ final class AdminPage
     public function quarantineScanIssue(): void
     {
         $this->assertCanSave('shieldx_quarantine_scan_issue');
+        $this->assertSharedFilesAccess();
         $this->requireTargetedActionReady();
 
         $threatId = $this->postedText('threat_id', '');
@@ -12513,6 +12744,7 @@ final class AdminPage
     public function restoreQuarantinedIssue(): void
     {
         $this->assertCanSave('shieldx_restore_quarantined_issue');
+        $this->assertSharedFilesAccess();
 
         $result = ScannerRemediation::fromWordPress()->restore(
             $this->postedText('threat_id', ''),
@@ -12563,6 +12795,9 @@ final class AdminPage
         $allowed = ['recheck', 'trust_current', 'ignore_once', 'ignore_file', 'ignore_rule', 'quarantine'];
         if (!in_array($action, $allowed, true)) {
             $action = 'recheck';
+        }
+        if (in_array($action, ['trust_current', 'quarantine'], true)) {
+            $this->assertSharedFilesAccess();
         }
         if ($action === 'quarantine') {
             $this->requireTargetedActionReady();
@@ -12744,6 +12979,7 @@ final class AdminPage
     public function repairHtaccess(): void
     {
         $this->assertCanSave('shieldx_repair_htaccess');
+        $this->assertSharedFilesAccess();
         $this->requireTargetedActionReady();
 
         $result = ScannerRemediation::fromWordPress()->repairHtaccess(
@@ -12756,6 +12992,7 @@ final class AdminPage
     public function trustScannerFile(): void
     {
         $this->assertCanSave('shieldx_trust_scanner_file');
+        $this->assertSharedFilesAccess();
 
         $path = $this->postedFileRoutePath('file_path');
         $fromPluginCompare = $this->postedText('compare_context', '') === 'plugin_compare';
@@ -12794,6 +13031,7 @@ final class AdminPage
     public function saveComparedPluginFile(): void
     {
         $this->assertCanSave('shieldx_save_compared_plugin_file');
+        $this->assertSharedFilesAccess();
 
         $path = $this->postedFileRoutePath('file_path');
         if (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true) {
@@ -12840,6 +13078,7 @@ final class AdminPage
     public function cleanupConfigFile(): void
     {
         $this->assertCanSave('shieldx_cleanup_config_file');
+        $this->assertSharedFilesAccess();
         $this->requireTargetedActionReady();
 
         $path = $this->postedFileRoutePath('file_path');
@@ -12989,6 +13228,12 @@ final class AdminPage
 
         $userId = $this->postedInt('user_id', 0);
         $currentUserId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+        if ($userId !== $currentUserId && !$this->currentUserCanEditTargetUser($userId)) {
+            wp_safe_redirect(add_query_arg([
+                'shieldx_login_security_error' => AdminFlashNotice::flag('shieldx_login_security_error', __('You do not have permission to end the sessions of this user.', 'xerotact-shield-x-security')),
+            ], admin_url('admin.php?page=shield-x-login-security')) . '#shieldx-session-review');
+            exit;
+        }
         $security = LoginSecurity::fromWordPress();
         $ok = $userId === $currentUserId
             ? $security->revokeOtherSessions()
@@ -13437,6 +13682,8 @@ final class AdminPage
         $adminTwoFactorError = $this->queryText('shieldx_admin_2fa_error');
         $twoFactorResetSent = $this->queryFlag('shieldx_2fa_reset_sent');
         $twoFactorResetConfirmed = $this->queryFlag('shieldx_2fa_reset_confirmed');
+        $sessionsRevoked = $this->queryFlag('shieldx_sessions_revoked');
+        $sessionsRevokeFailed = $this->queryFlag('shieldx_sessions_revoke_failed');
         $codesRegenerated = $this->queryFlag('shieldx_codes_regenerated');
         $codesEmailSent = $this->queryFlag('shieldx_codes_email_sent');
         $codesEmailFailed = $this->queryFlag('shieldx_codes_email_failed');
@@ -13597,6 +13844,17 @@ final class AdminPage
         ?>
         <div class="wrap shieldx-admin">
             <div class="shieldx-shell" data-shieldx-admin data-shieldx-toast-query-keys="<?php echo esc_attr((string) wp_json_encode($this->toastQueryKeys())); ?>">
+                <?php if (in_array($activePage, ['shield-x-scan', 'shield-x-hardening', 'shield-x-lockdown', 'shield-x-setup', 'shield-x-system', 'shield-x-log-rotation'], true) && self::sharedFilesLocked()) : ?>
+                    <div class="notice notice-info inline">
+                        <p><?php echo esc_html__('This site is part of a WordPress network. All its sites share the plugins, themes, WordPress files, .htaccess, wp-config.php and log files, so only a network administrator can change or trust those here. You can still scan, review findings and change the settings of this site.', 'xerotact-shield-x-security'); ?></p>
+                    </div>
+                <?php endif; ?>
+                <?php $settingsChanged = $this->queryText('shieldx_settings_changed'); ?>
+                <?php if ($settingsChanged !== '') : ?>
+                    <div class="notice notice-error is-dismissible">
+                        <p><?php echo esc_html($settingsChanged); ?></p>
+                    </div>
+                <?php endif; ?>
                 <?php if ($this->queryFlag('shieldx_file_types_failed')) : ?>
                     <div class="notice notice-error is-dismissible">
                         <p><?php echo esc_html__('File types could not be saved. Check the selected types before scanning or backing up and retry the save.', 'xerotact-shield-x-security'); ?></p>
@@ -13635,6 +13893,12 @@ final class AdminPage
                 <?php if ($wafError !== '') : ?>
                     <div class="notice notice-error is-dismissible">
                         <p><?php echo esc_html($wafError); ?></p>
+                    </div>
+                <?php endif; ?>
+                <?php $wafIpAllowed = $this->queryText('shieldx_waf_ip_allowed'); ?>
+                <?php if ($wafIpAllowed !== '') : ?>
+                    <div class="notice notice-success is-dismissible">
+                        <p><?php echo esc_html($wafIpAllowed); ?></p>
                     </div>
                 <?php endif; ?>
                 <?php if ($wafAccessUpdated) : ?>
@@ -13743,6 +14007,16 @@ final class AdminPage
                 <?php if ($twoFactorResetSent) : ?>
                     <div class="notice notice-success is-dismissible">
                         <p><?php echo esc_html__('SHIELD-X emailed a one-time 2FA reset code to the configured recovery email.', 'xerotact-shield-x-security'); ?></p>
+                    </div>
+                <?php endif; ?>
+                <?php if ($sessionsRevoked) : ?>
+                    <div class="notice notice-success is-dismissible">
+                        <p><?php echo esc_html__('The sessions were ended. A new login is needed on those devices.', 'xerotact-shield-x-security'); ?></p>
+                    </div>
+                <?php endif; ?>
+                <?php if ($sessionsRevokeFailed) : ?>
+                    <div class="notice notice-error is-dismissible">
+                        <p><?php echo esc_html__('The sessions could not be ended. Reload the page and try again.', 'xerotact-shield-x-security'); ?></p>
                     </div>
                 <?php endif; ?>
                 <?php if ($twoFactorInvitesSent > 0) : ?>
@@ -15208,7 +15482,11 @@ final class AdminPage
                     ? $hardening['response_headers']
                     : []
             );
-        $restoreReady = !empty($restorePoints['recent']) || !empty($databaseBackups['recent']);
+        $sitePoints = $this->sitePoints($restorePoints['recent'] ?? []);
+        $partialRestore = $this->partialSitePoint($sitePoints);
+        // Another restore point cannot add folders outside the site. One without enough space can still become complete.
+        $restoreReady = ($sitePoints !== [] && empty($partialRestore['space_limited']))
+            || $this->completeDatabaseBackups($databaseBackups['recent'] ?? []) !== [];
         $backupNeedsReview = !$restoreReady && !empty($databaseBackups['classification_incomplete']);
         $logRotationReady = !empty($logRotation['enabled']);
 
@@ -15294,9 +15572,10 @@ final class AdminPage
             $this->setupStep(
                 'restore-point',
                 __('Restore point', 'xerotact-shield-x-security'),
-                __('Create an initial restore point or database backup before using remediation and lockdown tools.', 'xerotact-shield-x-security'),
+                $partialRestore !== [] ? $this->partialRestoreHint($partialRestore)
+                    : __('Create an initial restore point or database backup before using remediation and lockdown tools.', 'xerotact-shield-x-security'),
                 $restoreReady,
-                $restoreReady ? __('Backup available', 'xerotact-shield-x-security') : ($backupNeedsReview ? __('Review backups', 'xerotact-shield-x-security') : __('No restore point', 'xerotact-shield-x-security')),
+                $partialRestore !== [] ? __('Partial backup', 'xerotact-shield-x-security') : ($restoreReady ? __('Backup available', 'xerotact-shield-x-security') : ($backupNeedsReview ? __('Review backups', 'xerotact-shield-x-security') : __('No restore point', 'xerotact-shield-x-security'))),
                 __('Create restore point', 'xerotact-shield-x-security'),
                 admin_url('admin.php?page=shield-x-backup'),
                 'database',
@@ -15649,13 +15928,11 @@ final class AdminPage
         $maintenance = isset($status['maintenance']) && is_array($status['maintenance']) ? $status['maintenance'] : [];
         $databaseBackups = isset($maintenance['database_backups']) && is_array($maintenance['database_backups']) ? $maintenance['database_backups'] : [];
         $restorePoints = isset($maintenance['restore_points']) && is_array($maintenance['restore_points']) ? $maintenance['restore_points'] : [];
-        $dbBackupRecent = isset($databaseBackups['recent']) && is_array($databaseBackups['recent']) ? $databaseBackups['recent'] : [];
-        $confirmedBackups = array_values(array_filter($dbBackupRecent, static function ($backup): bool {
-            return is_array($backup) && !empty($backup['metadata_complete']);
-        }));
+        $dbBackupRecent = $this->completeDatabaseBackups($databaseBackups['recent'] ?? []);
         $dbBackupNeedsReview = !empty($databaseBackups['classification_incomplete'])
-            && ($confirmedBackups === [] || $this->overviewRecentItemsStale($confirmedBackups, 7));
-        $restoreRecent = isset($restorePoints['recent']) && is_array($restorePoints['recent']) ? $restorePoints['recent'] : [];
+            && ($dbBackupRecent === [] || $this->overviewRecentItemsStale($dbBackupRecent, 7));
+        $restoreRecent = $this->sitePoints($restorePoints['recent'] ?? []);
+        $partialRestore = $this->partialSitePoint($restoreRecent);
         $dbBackupSchedule = isset($databaseBackups['schedule']) && is_array($databaseBackups['schedule']) ? $databaseBackups['schedule'] : [];
         $restoreSchedule = isset($restorePoints['schedule']) && is_array($restorePoints['schedule']) ? $restorePoints['schedule'] : [];
         $scanSchedule = isset($scanner['schedule']) && is_array($scanner['schedule']) ? $scanner['schedule'] : [];
@@ -15860,14 +16137,14 @@ final class AdminPage
         $restorePointStale = $restoreRecent === [] || $this->overviewRecentItemsStale($restoreRecent, 7);
         $cards[] = $this->overviewAttentionCard(
             'restore_point_missing',
-            $restorePointStale ? __('Restore point missing', 'xerotact-shield-x-security') : __('Restore point protection', 'xerotact-shield-x-security'),
-            $restoreRecent === [] ? __('Missing', 'xerotact-shield-x-security') : (string) count($restoreRecent),
-            $restorePointStale ? 'warn' : 'good',
+            $partialRestore !== [] ? __('Partial restore point', 'xerotact-shield-x-security') : ($restorePointStale ? __('Restore point missing', 'xerotact-shield-x-security') : __('Restore point protection', 'xerotact-shield-x-security')),
+            $partialRestore !== [] ? __('Partial', 'xerotact-shield-x-security') : ($restoreRecent === [] ? __('Missing', 'xerotact-shield-x-security') : (string) count($restoreRecent)),
+            $restorePointStale || $partialRestore !== [] ? 'warn' : 'good',
             'database-stats',
-            $restorePointStale ? __('Create a restore point so file changes have a rollback path.', 'xerotact-shield-x-security') : __('Recent restore points are available.', 'xerotact-shield-x-security'),
-            __('Create restore point', 'xerotact-shield-x-security'),
+            $partialRestore !== [] ? $this->partialRestoreHint($partialRestore) . ($restorePointStale ? ' ' . __('This restore point is also more than 7 days old. Create a new one.', 'xerotact-shield-x-security') : '') : ($restorePointStale ? __('Create a restore point so file changes have a rollback path.', 'xerotact-shield-x-security') : __('Recent restore points are available.', 'xerotact-shield-x-security')),
+            $partialRestore !== [] && !$restorePointStale ? __('Manage backups', 'xerotact-shield-x-security') : __('Create restore point', 'xerotact-shield-x-security'),
             admin_url('admin.php?page=shield-x-backup#shieldx-restore-points'),
-            $restorePointStale,
+            $restorePointStale || $partialRestore !== [],
             110
         );
 
@@ -16199,6 +16476,78 @@ final class AdminPage
         }
 
         return filter_var($value, FILTER_VALIDATE_IP) ? $value : '';
+    }
+
+    /**
+     * Points that can bring back the site files, newest first. A record of one settings change or one repaired file cannot.
+     * When no full point is found, these are the points without folders outside the site, or without all files because the disk was full.
+     *
+     * @param mixed $recent The newest 8 points of every kind.
+     * @return array<int,array<string,mixed>>
+     */
+    private function sitePoints($recent): array
+    {
+        $usable = static function ($point): bool {
+            return is_array($point) && empty($point['truncated'])
+                && (($point['snapshot_scope'] ?? '') === 'full_site' || (($point['snapshot_scope'] ?? '') === RestorePointManager::IMPORTANT_FILES
+                    && (!empty($point['folders_outside']) || !empty($point['space_limited']))))
+                && (($point['storage_provider'] ?? '') === 'google'
+                    || (int) ($point['indexed_files_count'] ?? 0) + (int) ($point['files_count'] ?? 0) > 0);
+        };
+        $recent = is_array($recent) ? $recent : [];
+        $points = array_values(array_filter($recent, $usable));
+        if ($points === [] && count($recent) >= 8) {
+            // Many small changes can hide an older backup of the site. An owner who saves only a list of folders has no partial one.
+            $modes = in_array(RestorePointManager::IMPORTANT_FILES, array_column($recent, 'snapshot_scope'), true) ? [false] : [true, false];
+            foreach ($modes as $partial) {
+                foreach (RestorePointManager::fromWordPress()->fullSiteHistoryBatches($partial) as $batch) {
+                    $points = array_slice(array_values(array_filter($batch, $usable)), 0, 8);
+                    if ($points !== [] || $partial) {
+                        break;
+                    }
+                }
+                if ($points !== []) {
+                    break;
+                }
+            }
+        }
+        $full = array_values(array_filter($points, static function (array $point): bool {
+            return $point['snapshot_scope'] === 'full_site';
+        }));
+
+        return $full !== [] && ($points[0] === $full[0] || !$this->overviewRecentItemsStale($full, 7)) ? $full : $points;
+    }
+
+    /**
+     * The newest point of the site when it does not have all files, and no recent point does.
+     *
+     * @param array<int,array<string,mixed>> $points From sitePoints().
+     * @return array<string,mixed>
+     */
+    private function partialSitePoint(array $points): array
+    {
+        return ($points[0]['snapshot_scope'] ?? 'full_site') === 'full_site' ? [] : $points[0];
+    }
+
+    /** @param array<string,mixed> $point */
+    private function partialRestoreHint(array $point): string
+    {
+        return !empty($point['space_limited'])
+            ? __('Your last restore point has only the important files, because the disk had too little free space. Free up space, then create a new one.', 'xerotact-shield-x-security')
+            : __('Your last restore point has no copy of the folders outside the main site folder. Open its details to see them, and back them up separately.', 'xerotact-shield-x-security');
+    }
+
+    /**
+     * The copy of a few tables that is made before a table restore is not a database backup.
+     *
+     * @param mixed $recent
+     * @return array<int,array<string,mixed>>
+     */
+    private function completeDatabaseBackups($recent): array
+    {
+        return array_values(array_filter(is_array($recent) ? $recent : [], static function ($backup): bool {
+            return is_array($backup) && !empty($backup['metadata_complete']) && empty($backup['pre_change_restore']);
+        }));
     }
 
     /**
@@ -17461,6 +17810,10 @@ final class AdminPage
 
             $category = (string) ($event['category'] ?? '');
             $sourceEvent = (string) ($event['source_event'] ?? '');
+            $meta = isset($event['meta']) && is_array($event['meta']) ? $event['meta'] : [];
+            if (\ShieldX\Security\WafTrendClassifier::isFollowupBlock($sourceEvent, ['reason' => $meta['reason'] ?? '', 'rules' => $meta['rules'] ?? $meta['rule_id'] ?? ''])) {
+                continue;
+            }
             $series = $this->overviewSeriesForTimelineSignal($category, $sourceEvent);
             if ($series === '') {
                 continue;
@@ -17683,6 +18036,11 @@ final class AdminPage
             return 'normal_visits';
         }
 
+        if ($sourceEvent === 'rate.limit') {
+            // The 'WAF hits' number on the same page leaves these out too. Requests over the limit have their own number there.
+            return '';
+        }
+
         if (in_array($category, ['waf', 'blocking'], true)) {
             return 'waf';
         }
@@ -17767,6 +18125,7 @@ final class AdminPage
         $hardening = isset($status['hardening']) && is_array($status['hardening']) ? $status['hardening'] : [];
         $maintenance = isset($status['maintenance']) && is_array($status['maintenance']) ? $status['maintenance'] : [];
         $restorePoints = isset($maintenance['restore_points']) && is_array($maintenance['restore_points']) ? $maintenance['restore_points'] : [];
+        $sitePoints = $this->sitePoints($restorePoints['recent'] ?? []);
         $databaseBackups = isset($maintenance['database_backups']) && is_array($maintenance['database_backups']) ? $maintenance['database_backups'] : [];
         $logRotation = isset($maintenance['log_rotation']) && is_array($maintenance['log_rotation']) ? $maintenance['log_rotation'] : [];
         $humanChallenge = isset($status['human_challenge']) && is_array($status['human_challenge']) ? $status['human_challenge'] : [];
@@ -17836,7 +18195,7 @@ final class AdminPage
                     $scheduleTotal
                 ));
                 $this->renderCheck(__('Hardening baseline', 'xerotact-shield-x-security'), $hardeningReady, __('Ready', 'xerotact-shield-x-security'), __('Review', 'xerotact-shield-x-security'));
-                $this->renderCheck(__('Restore safety', 'xerotact-shield-x-security'), !empty($restorePoints['recent']) || !empty($databaseBackups['recent']), __('Available', 'xerotact-shield-x-security'), __('Missing', 'xerotact-shield-x-security'));
+                $this->renderCheck(__('Restore safety', 'xerotact-shield-x-security'), $sitePoints !== [] || !empty($databaseBackups['recent']), $this->partialSitePoint($sitePoints) === [] ? __('Available', 'xerotact-shield-x-security') : __('Partial', 'xerotact-shield-x-security'), __('Missing', 'xerotact-shield-x-security'));
                 $this->renderCheck(__('Log rotation', 'xerotact-shield-x-security'), !empty($logRotation['enabled']), __('Enabled', 'xerotact-shield-x-security'), __('Disabled', 'xerotact-shield-x-security'));
                 if ($challengeRequested) {
                     $this->renderCheck(__('Human challenge', 'xerotact-shield-x-security'), !empty($humanChallenge['configured']), __('Configured', 'xerotact-shield-x-security'), __('Needs config', 'xerotact-shield-x-security'));
@@ -18019,11 +18378,12 @@ final class AdminPage
             </div>
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                 <input type="hidden" name="action" value="shieldx_save_file_type_settings">
+                <?php $this->renderSettingsRevision('file_types'); ?>
                 <?php wp_nonce_field('shieldx_save_file_type_settings'); ?>
 
                 <div class="shieldx-settings-grid shieldx-settings-grid--two shieldx-file-type-policy-grid">
                     <?php $this->renderFileTypeColumn(__('Malware scan', 'xerotact-shield-x-security'), __('File types inspected by malware and integrity scans.', 'xerotact-shield-x-security'), 'malware_file_types', $malwareSelected); ?>
-                    <?php $this->renderFileTypeColumn(__('Backup', 'xerotact-shield-x-security'), __('File types captured by restore points and shadow backup scans.', 'xerotact-shield-x-security'), 'backup_file_types', $backupSelected); ?>
+                    <?php $this->renderFileTypeColumn(__('Backup', 'xerotact-shield-x-security'), __('File types captured by restore points and shadow backup scans.', 'xerotact-shield-x-security') . ' ' . __('In restore points, similar types follow these choices: 7Z, RAR and backup plugin archives follow ZIP. TGZ, BZ2, XZ and ZST follow GZ. HEIC, TIFF, BMP and PSD follow JPG. MKV and M4V follow MP4. M4A and FLAC follow MP3. EOT follows WOFF. Server error logs without a file extension follow LOG.', 'xerotact-shield-x-security'), 'backup_file_types', $backupSelected); ?>
                 </div>
                 <input type="hidden" name="file_types_complete" value="1">
 
@@ -18343,7 +18703,7 @@ final class AdminPage
         $logPreview = $logPreviewKey !== '' ? $this->buildLogPreview($files, $logPreviewKey) : [];
         $logScanSummary = !empty($fileScan['scanned_at'])
             /* translators: 1: marked log count, 2: total discovered log count, 3: scan time. */
-            ? sprintf(__('%1$d of %2$d logs marked for rotation. Last scan %3$s.', 'xerotact-shield-x-security'), (int) ($fileScan['marked_files'] ?? 0), (int) ($fileScan['total_files'] ?? 0), $this->formatTime((string) $fileScan['scanned_at']))
+            ? sprintf(__('%1$d of %2$d logs marked for rotation. Last scan %3$s.', 'xerotact-shield-x-security'), (int) ($fileScan['marked_files'] ?? 0), (int) ($fileScan['total_files'] ?? 0), $this->formatUtcTime((string) $fileScan['scanned_at']))
             : __('Scan discovers WordPress runtime log files and marks them for rotation unless excluded below.', 'xerotact-shield-x-security');
         ?>
         <section class="shieldx-panel shieldx-panel--full" data-shieldx-accordion-open="1">
@@ -18358,7 +18718,9 @@ final class AdminPage
             </form>
 
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" data-shieldx-log-rotation-form data-shieldx-scan-run-form data-shieldx-progress-poll-delay="500" data-shieldx-progress-running-title="<?php echo esc_attr__('Full log rotation in progress', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-running-intro="<?php echo esc_attr__('SHIELD-X is discovering and removing every eligible log in short authenticated batches so large sites stay below server execution limits.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-paused-title="<?php echo esc_attr__('Log rotation paused', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-paused-intro="<?php echo esc_attr__('SHIELD-X paused log rotation so it can resume after the reported condition is resolved.', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-resume-label="<?php echo esc_attr__('Resume log rotation', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-result-label="<?php echo esc_attr__('View cleanup results', 'xerotact-shield-x-security'); ?>" data-shieldx-progress-back-label="<?php echo esc_attr__('Back to cleanup', 'xerotact-shield-x-security'); ?>">
+                <?php $this->renderDefaultSubmit(); ?>
                 <input type="hidden" name="action" value="shieldx_save_log_rotation">
+                <?php $this->renderSettingsRevision('log_rotation'); ?>
                 <?php wp_nonce_field('shieldx_save_log_rotation'); ?>
 
                 <div class="shieldx-settings-grid">
@@ -18407,7 +18769,7 @@ final class AdminPage
                                 <em><?php echo esc_html($this->formatLabel($type) . ' / ' . $meta); ?></em>
                                 <?php if (!$isFile && ($oldest !== '' || $newest !== '')) : ?>
                                     <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
-                                    <small><?php echo esc_html(sprintf(__('Oldest %1$s, newest %2$s', 'xerotact-shield-x-security'), $oldest !== '' ? $oldest : __('unknown', 'xerotact-shield-x-security'), $newest !== '' ? $newest : __('unknown', 'xerotact-shield-x-security'))); ?></small>
+                                    <small><?php echo esc_html(sprintf(__('Oldest %1$s, newest %2$s', 'xerotact-shield-x-security'), $oldest !== '' ? $this->formatUtcTime($oldest) : __('unknown', 'xerotact-shield-x-security'), $newest !== '' ? $this->formatUtcTime($newest) : __('unknown', 'xerotact-shield-x-security'))); ?></small>
                                 <?php endif; ?>
                                 <?php if (empty($target['available'])) : ?>
                                     <small><?php echo esc_html__('Database target unavailable on this runtime.', 'xerotact-shield-x-security'); ?></small>
@@ -18433,8 +18795,8 @@ final class AdminPage
                     <?php $this->renderDetail(__('Excluded logs', 'xerotact-shield-x-security'), sprintf(__('%d selected', 'xerotact-shield-x-security'), (int) ($files['excluded_count'] ?? count($excludedFileLogs)))); ?>
                     <?php /* translators: %d is the number of log files currently marked for rotation. */ ?>
                     <?php $this->renderDetail(__('Marked for rotation', 'xerotact-shield-x-security'), sprintf(__('%d files', 'xerotact-shield-x-security'), max(0, (int) ($files['count'] ?? 0) - (int) ($files['excluded_count'] ?? count($excludedFileLogs))))); ?>
-                    <?php $this->renderDetail(__('Last log scan', 'xerotact-shield-x-security'), !empty($fileScan['scanned_at']) ? $this->formatTime((string) $fileScan['scanned_at']) : __('Never', 'xerotact-shield-x-security')); ?>
-                    <?php $this->renderDetail(__('Last run', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? $this->formatTime((string) $lastResult['ran_at']) : __('Never', 'xerotact-shield-x-security')); ?>
+                    <?php $this->renderDetail(__('Last log scan', 'xerotact-shield-x-security'), !empty($fileScan['scanned_at']) ? $this->formatUtcTime((string) $fileScan['scanned_at']) : __('Never', 'xerotact-shield-x-security')); ?>
+                    <?php $this->renderDetail(__('Last run', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? $this->formatUtcTime((string) $lastResult['ran_at']) : __('Never', 'xerotact-shield-x-security')); ?>
                     <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
                     <?php $this->renderDetail(__('Last result', 'xerotact-shield-x-security'), !empty($lastResult['status']) ? $this->formatLabel((string) $lastResult['status']) . ' / ' . sprintf(__('%1$d files rotated, %2$s cleared, %3$d DB rows removed', 'xerotact-shield-x-security'), $rotatedFileCount, $this->formatBytes($clearedByteCount), (int) ($lastResult['deleted_rows'] ?? 0)) : __('No rotation recorded', 'xerotact-shield-x-security')); ?>
                 </dl>
@@ -18466,7 +18828,7 @@ final class AdminPage
                                     <?php endif; ?>
                                     <?php if (empty($file['excluded']) && $logName !== '') : ?>
                                         <?php /* translators: %s is the log file name. */ ?>
-                                        <button type="submit" name="rotate_file" value="<?php echo esc_attr($logName); ?>" class="shieldx-icon-link shieldx-log-rotate-link" aria-label="<?php echo esc_attr(sprintf(__('Rotate %s now', 'xerotact-shield-x-security'), $logName)); ?>" title="<?php echo esc_attr__('Rotate this log now', 'xerotact-shield-x-security'); ?>" data-shieldx-log-file-rotate formnovalidate>
+                                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> name="rotate_file" value="<?php echo esc_attr($logName); ?>" class="shieldx-icon-link shieldx-log-rotate-link" aria-label="<?php echo esc_attr(sprintf(__('Rotate %s now', 'xerotact-shield-x-security'), $logName)); ?>" title="<?php echo esc_attr__('Rotate this log now', 'xerotact-shield-x-security'); ?>" data-shieldx-confirm="<?php echo esc_attr(sprintf(/* translators: %s is the log file name. */ __('Rotate %s now? The entries in this log will be deleted.', 'xerotact-shield-x-security'), $logName)); ?>" data-shieldx-log-file-rotate formnovalidate>
                                             <?php echo wp_kses(Iconoir::svg('clock-rotate-right', 'shieldx-icon'), $this->allowedIconSvg()); ?>
                                         </button>
                                     <?php endif; ?>
@@ -18477,7 +18839,7 @@ final class AdminPage
                                 <?php else : ?>
                                     <span class="shieldx-pill shieldx-pill--good"><?php echo esc_html__('Marked', 'xerotact-shield-x-security'); ?></span>
                                 <?php endif; ?>
-                                <span><?php echo esc_html((string) ($file['modified_at'] ?? '')); ?></span>
+                                <span><?php echo esc_html(!empty($file['modified_at']) ? $this->formatUtcTime((string) $file['modified_at']) : ''); ?></span>
                             </div>
                         <?php endforeach; ?>
                         <?php if ($logRowTotal > $logRowVisibleLimit) : ?>
@@ -18505,7 +18867,7 @@ final class AdminPage
                             <div class="shieldx-file-review-meta">
                                 <span><strong><?php echo esc_html__('Log file', 'xerotact-shield-x-security'); ?></strong> <code><?php echo esc_html((string) ($logPreview['name'] ?? '')); ?></code></span>
                                 <span><strong><?php echo esc_html__('Size', 'xerotact-shield-x-security'); ?></strong> <?php echo esc_html($this->formatBytes((int) ($logPreview['size'] ?? 0))); ?></span>
-                                <span><strong><?php echo esc_html__('Modified', 'xerotact-shield-x-security'); ?></strong> <?php echo esc_html((string) ($logPreview['modified_at'] ?? '')); ?></span>
+                                <span><strong><?php echo esc_html__('Modified', 'xerotact-shield-x-security'); ?></strong> <?php echo esc_html(!empty($logPreview['modified_at']) ? $this->formatUtcTime((string) $logPreview['modified_at']) : ''); ?></span>
                                 <span><strong><?php echo esc_html__('Preview', 'xerotact-shield-x-security'); ?></strong> <?php echo esc_html((string) ($logPreview['summary'] ?? '')); ?></span>
                             </div>
                             <pre><?php echo esc_html((string) ($logPreview['content'] ?? '')); ?></pre>
@@ -18515,12 +18877,12 @@ final class AdminPage
 
                 <div class="shieldx-form-actions shieldx-form-actions--split">
                     <div class="shieldx-form-actions__left">
-                        <button type="submit" form="shieldx-log-scan-form" class="button button-primary" data-shieldx-scan-run-button data-running-label="<?php echo esc_attr__('Scanning...', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Scan log files', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> form="shieldx-log-scan-form"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary" data-shieldx-scan-run-button data-running-label="<?php echo esc_attr__('Scanning...', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Scan log files', 'xerotact-shield-x-security'); ?></button>
                         <span class="shieldx-muted"><?php echo esc_html($logScanSummary); ?></span>
                     </div>
                     <div class="shieldx-form-actions__right">
-                        <button type="submit" class="button"><?php echo esc_html__('Save log rotation', 'xerotact-shield-x-security'); ?></button>
-                        <button type="submit" name="rotate_now" value="1" class="button button-primary" data-shieldx-scan-run-button data-running-label="<?php echo esc_attr__('Rotating all logs...', 'xerotact-shield-x-security'); ?>" aria-label="<?php echo esc_attr__('Rotate all eligible logs now', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Rotate all now', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button"><?php echo esc_html__('Save log rotation', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> name="rotate_now" value="1" class="button button-primary" data-shieldx-scan-run-button data-running-label="<?php echo esc_attr__('Rotating all logs...', 'xerotact-shield-x-security'); ?>" aria-label="<?php echo esc_attr__('Rotate all eligible logs now', 'xerotact-shield-x-security'); ?>"><?php echo esc_html__('Rotate all now', 'xerotact-shield-x-security'); ?></button>
                     </div>
                 </div>
             </form>
@@ -18558,7 +18920,7 @@ final class AdminPage
             <dl class="shieldx-detail-list shieldx-detail-list--compact shieldx-log-rotation-summary">
                 <?php $this->renderDetail(__('WordPress root', 'xerotact-shield-x-security'), (string) ($tempCleanup['root'] ?? '')); ?>
                 <?php $this->renderDetail(__('Cleanup policy', 'xerotact-shield-x-security'), (string) ($tempCleanup['policy'] ?? __('Stale temporary artifacts older than one hour.', 'xerotact-shield-x-security'))); ?>
-                <?php $this->renderDetail(__('Last temp cleanup', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? $this->formatTime((string) $lastResult['ran_at']) : __('Never', 'xerotact-shield-x-security')); ?>
+                <?php $this->renderDetail(__('Last temp cleanup', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? $this->formatUtcTime((string) $lastResult['ran_at']) : __('Never', 'xerotact-shield-x-security')); ?>
                 <?php /* translators: 1: file count, 2: byte size, 3: empty directory count. */ ?>
                 <?php $this->renderDetail(__('Last cleanup result', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? sprintf(__('%1$d files, %2$s, %3$d empty directories', 'xerotact-shield-x-security'), $deletedFiles, $this->formatBytes($deletedBytes), $deletedDirectories) : __('No cleanup recorded', 'xerotact-shield-x-security')); ?>
                 <?php $this->renderDetail(__('Scanned entries', 'xerotact-shield-x-security'), !empty($lastResult['ran_at']) ? (string) ((int) ($lastResult['scanned_entries'] ?? 0)) : __('Not scanned', 'xerotact-shield-x-security')); ?>
@@ -18624,7 +18986,7 @@ final class AdminPage
                 <input type="hidden" name="action" value="shieldx_cleanup_temp_files">
                 <?php wp_nonce_field('shieldx_cleanup_temp_files'); ?>
                 <div class="shieldx-form-actions">
-                    <button type="submit" class="button button-primary"><?php echo esc_html__('Clean temp files', 'xerotact-shield-x-security'); ?></button>
+                    <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary"><?php echo esc_html__('Clean temp files', 'xerotact-shield-x-security'); ?></button>
                 </div>
             </form>
         </section>
@@ -20065,7 +20427,7 @@ final class AdminPage
                                             <?php wp_nonce_field('shieldx_upload_plugin_package'); ?>
                                             <label class="button button-small shieldx-package-upload-button">
                                                 <?php echo esc_html__('Upload ZIP', 'xerotact-shield-x-security'); ?>
-                                                <input class="shieldx-screen-reader-text" type="file" name="plugin_package" accept=".zip,application/zip,application/x-zip-compressed" data-shieldx-plugin-package-upload>
+                                                <input class="shieldx-screen-reader-text" type="file"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> name="plugin_package" accept=".zip,application/zip,application/x-zip-compressed" data-shieldx-plugin-package-upload>
                                             </label>
                                         </form>
                                         <form class="shieldx-package-trust-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
@@ -20073,7 +20435,7 @@ final class AdminPage
                                             <input type="hidden" name="plugin_slug" value="<?php echo esc_attr($failedSlug); ?>">
                                             <?php wp_nonce_field('shieldx_trust_installed_plugin'); ?>
                                             <button
-                                                type="submit"
+                                                type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?>
                                                 class="button button-small shieldx-package-trust-button"
                                                 data-shieldx-confirm="<?php echo esc_attr__('Trust the currently installed plugin files as the clean baseline? Only do this after you have verified this installed plugin is clean.', 'xerotact-shield-x-security'); ?>"
                                             >
@@ -20206,7 +20568,7 @@ final class AdminPage
                             <input type="hidden" name="action" value="shieldx_restore_core_file">
                             <input type="hidden" name="shieldx_file_route_token" value="<?php echo esc_attr($this->fileRouteToken($path)); ?>">
                             <?php wp_nonce_field('shieldx_restore_core_file'); ?>
-                            <button type="submit" class="button button-primary"><?php echo esc_html($matches ? __('Refresh scanner records', 'xerotact-shield-x-security') : __('Replace with official copy', 'xerotact-shield-x-security')); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary"><?php echo esc_html($matches ? __('Refresh scanner records', 'xerotact-shield-x-security') : __('Replace with official copy', 'xerotact-shield-x-security')); ?></button>
                         </form>
                     <?php endif; ?>
                 </div>
@@ -20309,7 +20671,7 @@ final class AdminPage
                             <input type="hidden" name="expected_file_hash" value="<?php echo esc_attr($expectedHash); ?>">
                             <input type="hidden" name="compare_context" value="plugin_compare">
                             <?php wp_nonce_field('shieldx_trust_scanner_file'); ?>
-                            <button type="submit" class="button button-primary"><?php echo esc_html__('Trust current file', 'xerotact-shield-x-security'); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary"><?php echo esc_html__('Trust current file', 'xerotact-shield-x-security'); ?></button>
                         </form>
                     <?php endif; ?>
                     <a class="button button-secondary" href="<?php echo esc_url($this->closePluginCompareUrl()); ?>">
@@ -20377,7 +20739,7 @@ final class AdminPage
                         </form>
                     </section>
                 <?php elseif (!$matches) : ?>
-                    <p class="shieldx-muted"><?php echo esc_html__('Direct editing is available only for complete valid UTF-8 text files.', 'xerotact-shield-x-security'); ?></p>
+                    <p class="shieldx-muted"><?php echo esc_html(ScannerRemediation::fileEditError($path) ?: __('Direct editing is available only for complete valid UTF-8 text files.', 'xerotact-shield-x-security')); ?></p>
                 <?php endif; ?>
             <?php else : ?>
                 <p class="shieldx-empty"><?php echo esc_html__('Binary file preview is skipped; hashes and sizes are shown for comparison.', 'xerotact-shield-x-security'); ?></p>
@@ -20393,7 +20755,8 @@ final class AdminPage
     {
         $path = self::sanitizeRelativeFilePath((string) ($compare['path'] ?? ''));
         $expectedHash = strtolower((string) ($compare['local_hash'] ?? ''));
-        if ($path === '' || preg_match('/^[a-f0-9]{64}$/', $expectedHash) !== 1 || !PluginFileVerifier::fromWordPress()->isPluginPath($path)) {
+        if ($path === '' || preg_match('/^[a-f0-9]{64}$/', $expectedHash) !== 1 || !PluginFileVerifier::fromWordPress()->isPluginPath($path)
+            || ScannerRemediation::fileEditError($path) !== '') {
             return null;
         }
 
@@ -21023,21 +21386,21 @@ final class AdminPage
                             <input type="hidden" name="action" value="shieldx_restore_core_file">
                             <input type="hidden" name="shieldx_file_route_token" value="<?php echo esc_attr($routeToken); ?>">
                             <?php wp_nonce_field('shieldx_restore_core_file'); ?>
-                            <button type="submit" class="button button-primary"><?php echo esc_html__('Replace with official copy', 'xerotact-shield-x-security'); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary"><?php echo esc_html__('Replace with official copy', 'xerotact-shield-x-security'); ?></button>
                         </form>
                     <?php endif; ?>
                     <?php if (!empty($repair['htaccess'])) : ?>
                         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('<?php echo esc_js(__('Back up .htaccess and repair only the WordPress rewrite block?', 'xerotact-shield-x-security')); ?>');">
                             <input type="hidden" name="action" value="shieldx_repair_htaccess">
                             <?php wp_nonce_field('shieldx_repair_htaccess'); ?>
-                            <button type="submit" class="button button-primary"><?php echo esc_html__('Repair WordPress rewrite block', 'xerotact-shield-x-security'); ?></button>
+                            <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary"><?php echo esc_html__('Repair WordPress rewrite block', 'xerotact-shield-x-security'); ?></button>
                         </form>
                     <?php endif; ?>
                     <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('<?php echo esc_js(__('Mark this file validated & trusted and resolve scanner findings for this path?', 'xerotact-shield-x-security')); ?>');">
                         <input type="hidden" name="action" value="shieldx_trust_scanner_file">
                         <input type="hidden" name="shieldx_file_route_token" value="<?php echo esc_attr($routeToken); ?>">
                         <?php wp_nonce_field('shieldx_trust_scanner_file'); ?>
-                        <button type="submit" class="button button-secondary"><?php echo esc_html__('Validated & trusted', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-secondary"><?php echo esc_html__('Validated & trusted', 'xerotact-shield-x-security'); ?></button>
                     </form>
                     <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                         <input type="hidden" name="action" value="shieldx_recheck_scanner_file">
@@ -21225,7 +21588,7 @@ final class AdminPage
                                     <input type="hidden" name="action" value="shieldx_trust_scanner_file">
                                     <input type="hidden" name="file_path" value="<?php echo esc_attr($path); ?>">
                                     <?php wp_nonce_field('shieldx_trust_scanner_file'); ?>
-                                    <button type="submit" class="button button-small shieldx-row-action-button"><?php echo esc_html__('Validated & trusted', 'xerotact-shield-x-security'); ?></button>
+                                    <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-small shieldx-row-action-button"><?php echo esc_html__('Validated & trusted', 'xerotact-shield-x-security'); ?></button>
                                 </form>
                             <?php endif; ?>
                             <?php if (!$isProtected && !$canCompare && $firstThreatId !== '') : ?>
@@ -21233,7 +21596,7 @@ final class AdminPage
                                     <input type="hidden" name="action" value="shieldx_quarantine_scan_issue">
                                     <input type="hidden" name="threat_id" value="<?php echo esc_attr($firstThreatId); ?>">
                                     <?php wp_nonce_field('shieldx_quarantine_scan_issue'); ?>
-                                    <button type="submit" class="button button-small shieldx-row-action-button shieldx-button-danger"><?php echo esc_html__('Quarantine file', 'xerotact-shield-x-security'); ?></button>
+                                    <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-small shieldx-row-action-button shieldx-button-danger"><?php echo esc_html__('Quarantine file', 'xerotact-shield-x-security'); ?></button>
                                 </form>
                             <?php endif; ?>
                         </div>
@@ -21367,7 +21730,7 @@ final class AdminPage
                     </div>
 
                     <div class="shieldx-protected-actions">
-                        <button type="submit" class="button button-primary"><?php echo esc_html__('Remove selected lines', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-primary"><?php echo esc_html__('Remove selected lines', 'xerotact-shield-x-security'); ?></button>
                     </div>
                 </form>
             <?php endif; ?>
@@ -21526,7 +21889,8 @@ final class AdminPage
         }
 
         if ($kind === 'users') {
-            return [['id' => 'flag_admin', 'label' => __('Flag admin', 'xerotact-shield-x-security'), 'tone' => 'warning']];
+            // The user tables are shared by the whole network.
+            return self::sharedFilesLocked() ? [] : [['id' => 'flag_admin', 'label' => __('Flag admin', 'xerotact-shield-x-security'), 'tone' => 'warning']];
         }
 
         if ($kind !== 'options') {
@@ -21656,7 +22020,7 @@ final class AdminPage
                                 <input type="hidden" name="action" value="shieldx_quarantine_scan_issue">
                                 <input type="hidden" name="threat_id" value="<?php echo esc_attr($threatId); ?>">
                                 <?php wp_nonce_field('shieldx_quarantine_scan_issue'); ?>
-                                <button type="submit" class="button button-small shieldx-row-action-button shieldx-button-danger"><?php echo esc_html__('Quarantine', 'xerotact-shield-x-security'); ?></button>
+                                <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-small shieldx-row-action-button shieldx-button-danger"><?php echo esc_html__('Quarantine', 'xerotact-shield-x-security'); ?></button>
                             </form>
                         <?php elseif ($isQuarantineProtected) : ?>
                             <span class="shieldx-muted" title="<?php echo esc_attr__('Critical WordPress runtime files must be repaired or replaced, not quarantined.', 'xerotact-shield-x-security'); ?>">
@@ -22406,7 +22770,7 @@ final class AdminPage
                         <input type="hidden" name="action" value="shieldx_restore_shadow_copy">
                         <input type="hidden" name="file_path" value="<?php echo esc_attr($path); ?>">
                         <?php wp_nonce_field('shieldx_restore_shadow_copy'); ?>
-                        <button type="submit" class="button button-small shieldx-row-action-button shieldx-button-warning"><?php echo esc_html__('Restore shadow', 'xerotact-shield-x-security'); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-small shieldx-row-action-button shieldx-button-warning"><?php echo esc_html__('Restore shadow', 'xerotact-shield-x-security'); ?></button>
                     </form>
                 <?php endif; ?>
                 <?php if ($fileState === 'available') : ?>
@@ -22423,7 +22787,7 @@ final class AdminPage
                         <input type="hidden" name="file_path" value="<?php echo esc_attr($path); ?>">
                         <?php if ($missing) : ?><input type="hidden" name="acknowledge_missing" value="1"><?php endif; ?>
                         <?php wp_nonce_field('shieldx_confirm_shadow_copy'); ?>
-                        <button type="submit" class="button button-small shieldx-row-action-button"><?php echo esc_html($missing ? __('Acknowledge deletion', 'xerotact-shield-x-security') : __('Confirm current', 'xerotact-shield-x-security')); ?></button>
+                        <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-small shieldx-row-action-button"><?php echo esc_html($missing ? __('Acknowledge deletion', 'xerotact-shield-x-security') : __('Confirm current', 'xerotact-shield-x-security')); ?></button>
                     </form>
                 <?php endif; ?>
             </div>
@@ -22698,6 +23062,7 @@ final class AdminPage
                     </div>
                 <?php endif; ?>
                 <?php if ($restoreHistory['pages'] > 1) : ?>
+                    <div class="shieldx-restore-history-nav">
                     <form method="get" action="<?php echo esc_url(admin_url('admin.php') . '#shieldx-restore-points'); ?>">
                         <input type="hidden" name="page" value="shield-x-backup">
                         <input type="hidden" name="shieldx_plugin_backups" value="<?php echo esc_attr($restoreHistory['plugins_only'] ? '1' : '0'); ?>">
@@ -22709,13 +23074,14 @@ final class AdminPage
                         </label>
                         <button type="submit" class="button"><?php echo esc_html__('Go to page', 'xerotact-shield-x-security'); ?></button>
                     </form>
-                    <p>
+                    <div class="shieldx-restore-history-links">
                         <?php foreach ([$restoreHistory['page'] - 1 => __('Newer restore points', 'xerotact-shield-x-security'), $restoreHistory['page'] + 1 => __('Older restore points', 'xerotact-shield-x-security')] as $page => $label) : ?>
                             <?php if ($page >= 1 && $page <= $restoreHistory['pages']) : ?>
                                 <a class="button" href="<?php echo esc_url(add_query_arg(['page' => 'shield-x-backup', 'shieldx_restore_history_page' => $page, 'shieldx_plugin_backups' => $restoreHistory['plugins_only'] ? '1' : '0'], admin_url('admin.php')) . '#shieldx-restore-points'); ?>"><?php echo esc_html($label); ?></a>
                             <?php endif; ?>
                         <?php endforeach; ?>
-                    </p>
+                    </div>
+                    </div>
                 <?php endif; ?>
             </div>
         </div>
@@ -23812,7 +24178,7 @@ final class AdminPage
         ?>
         <span class="shieldx-restore-search-selection-inputs" hidden aria-hidden="true">
             <?php foreach ($files as $file) : ?>
-                <?php $path = $this->normalizeReviewPath((string) ($file['relative_path'] ?? '')); ?>
+                <?php $path = $this->restoreFilePath((string) ($file['relative_path'] ?? '')); ?>
                 <?php if ($path === '') : ?>
                     <?php continue; ?>
                 <?php endif; ?>
@@ -23928,7 +24294,7 @@ final class AdminPage
                         $previewQuery = [
                             'page' => $pageSlug,
                             'shieldx_restore_view' => $restoreId,
-                            'shieldx_restore_preview' => $path,
+                            'shieldx_restore_preview' => rawurlencode($path),
                             'shieldx_restore_file_page' => $page,
                         ];
                         if ($search !== '') {
@@ -24048,7 +24414,7 @@ final class AdminPage
                     <input type="hidden" name="action" value="shieldx_restore_quarantined_issue">
                     <input type="hidden" name="threat_id" value="<?php echo esc_attr($threatId); ?>">
                     <?php wp_nonce_field('shieldx_restore_quarantined_issue'); ?>
-                    <button type="submit" class="button button-small shieldx-row-action-button"><?php echo esc_html__('Restore', 'xerotact-shield-x-security'); ?></button>
+                    <button type="submit"<?php echo self::sharedFilesLocked() ? ' disabled' : ''; ?> class="button button-small shieldx-row-action-button"><?php echo esc_html__('Restore', 'xerotact-shield-x-security'); ?></button>
                 </form>
             <?php endif; ?>
         </div>
@@ -24371,7 +24737,7 @@ final class AdminPage
 
     private function requestedRestorePointPreviewPath(): string
     {
-        return $this->normalizeReviewPath($this->queryText('shieldx_restore_preview'));
+        return $this->restoreFilePath((string) $this->queryRaw('shieldx_restore_preview'));
     }
 
     private function requestedRestorePointFileSearch(): string
@@ -24396,9 +24762,13 @@ final class AdminPage
      */
     private function postedRestoreFilePaths(): array
     {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Callers verify their nonce first. Cleaning would change names with spaces or percent signs, so each path is validated below and must be in the restore point.
+        if (!isset($_POST['restore_files']) || !is_array($_POST['restore_files'])) {
+            return [];
+        }
         $paths = [];
-        foreach ($this->postedArray('restore_files') as $path) {
-            $path = $this->normalizeReviewPath($path);
+        foreach (wp_unslash($_POST['restore_files']) as $path) {
+            $path = is_scalar($path) ? $this->restoreFilePath((string) $path) : '';
             if ($path === '') {
                 continue;
             }
@@ -24409,8 +24779,15 @@ final class AdminPage
 
             $paths[] = $path;
         }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 
         return array_values(array_unique($paths));
+    }
+
+    /** The exact name of a file in a restore point, or an empty string when it is not a safe path. */
+    private function restoreFilePath(string $path): string
+    {
+        return RestorePointManager::validSnapshotPath($path) && preg_match('//u', $path) === 1 ? $path : '';
     }
 
     /** Closes a checkbox list. PHP drops fields from the end, so this last field proves that the whole list arrived. */
@@ -24725,7 +25102,7 @@ final class AdminPage
             $modified = trim((string) ($file['modified_at'] ?? ''));
             if ($modified !== '') {
                 /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */
-                $meta[] = sprintf(__('Modified %s', 'xerotact-shield-x-security'), $modified);
+                $meta[] = sprintf(__('Modified %s', 'xerotact-shield-x-security'), $this->formatUtcTime($modified));
             }
 
             // Log names can differ by a leading space. Keep the value exact and make it visible.
@@ -26696,6 +27073,28 @@ final class AdminPage
         }
     }
 
+    /** Plugins, themes, WordPress and server files belong to the whole network, not to one site of it. */
+    private static function sharedFilesLocked(): bool
+    {
+        return BackupScope::sharedFilesError() !== '';
+    }
+
+    private function assertSharedFilesAccess(): void
+    {
+        $message = BackupScope::sharedFilesError();
+        if ($message === '') {
+            return;
+        }
+        if ($this->progressiveRequestHeaderWantsJson()) {
+            $this->sendProgressiveScanJson(['ok' => false, 'status' => 'failed', 'error' => $message], 403);
+        }
+        if (function_exists('wp_doing_ajax') && wp_doing_ajax() && function_exists('wp_send_json_error')) {
+            wp_send_json_error(['message' => $message], 403);
+        }
+
+        wp_die(esc_html($message), '', ['response' => 403, 'back_link' => true]);
+    }
+
     private function denySavePermission(): void
     {
         $message = __('You do not have permission to change SHIELD-X settings.', 'xerotact-shield-x-security');
@@ -27412,7 +27811,7 @@ final class AdminPage
      */
     private function redirectLogRotation(array $query): void
     {
-        wp_safe_redirect(add_query_arg($this->protectRedirectQuery($query), admin_url('admin.php?page=shield-x-log-rotation')));
+        wp_safe_redirect(add_query_arg($this->protectRedirectQuery($query), admin_url('admin.php?page=shield-x-log-rotation')) . '#files');
         exit;
     }
 
@@ -27873,6 +28272,12 @@ final class AdminPage
         }
 
         return function_exists('wp_date') ? wp_date('Y-m-d H:i:s', $timestamp) : gmdate('Y-m-d H:i:s', $timestamp);
+    }
+
+    /** For stored times that are UTC but do not say so. Without the zone they are read in PHP's own time zone. */
+    private function formatUtcTime(string $time): string
+    {
+        return $this->formatTime(preg_match('/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/D', $time) === 1 ? $time . ' UTC' : $time);
     }
 
     /**

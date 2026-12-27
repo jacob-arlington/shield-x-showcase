@@ -93,7 +93,7 @@ final class ProgressiveDatabaseScanner
         try {
             $batch = ($state['depth'] ?? 'deep') === 'quick'
                 ? $this->scanner->scanQuickBatch($phase, $state['cursor'] ?? 0, $batchSize, $deadline)
-                : $this->scanner->scanDeepBatch($phase, $state['cursor'] ?? 0, $batchSize);
+                : $this->scanner->scanDeepBatch($phase, $state['cursor'] ?? 0, $batchSize, $deadline);
             if (!empty($batch['query_failed'])) {
                 throw new \RuntimeException('Database scan query failed for: ' . $phase . '.');
             }

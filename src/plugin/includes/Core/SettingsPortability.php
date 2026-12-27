@@ -39,6 +39,8 @@ final class SettingsPortability
     public const EXPORT_VERSION = 1;
     private const IMPORT_NONCE_ACTION = 'shieldx_import_settings';
     private const EXPORT_SIGNATURE_ALGORITHM = 'hmac-sha256-site-v2';
+    /** These modules write files, or control backups, that every site of a network shares. */
+    public const SHARED_MODULES = ['hardening', 'lockdown', 'scheduled_backups', 'scheduled_restore_points', 'backup_storage', 'restore_policy'];
     private const RATE_FIELDS = [
         'request_rate_enabled', 'request_rate_mode', 'request_limit', 'request_window_seconds',
         'burst_limit', 'burst_window_seconds', 'login_protection_enabled', 'login_failure_limit',
@@ -143,6 +145,20 @@ final class SettingsPortability
             ];
         }
 
+        // Every export holds the shared modules. A site administrator of a network imports the other ones.
+        $skipped = [];
+        if (\ShieldX\Maintenance\BackupScope::sharedFilesError() !== '') {
+            $skipped = array_values(array_intersect(self::SHARED_MODULES, array_keys($settings)));
+            $settings = array_diff_key($settings, array_flip($skipped));
+            if ($settings === []) {
+                return [
+                    'ok' => false,
+                    'message' => __('This file contains only Hardening, Lockdown or backup settings. On a WordPress network only a network administrator can import them. No settings were changed.', 'xerotact-shield-x-security'),
+                    'modules' => [],
+                ];
+            }
+        }
+
         if (!self::validModuleShapes($settings)) {
             return ['ok' => false, 'message' => 'A settings module has an invalid format. No settings were changed.', 'modules' => []];
         }
@@ -150,7 +166,7 @@ final class SettingsPortability
         $modules = [];
 
         $guarded = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true;
-        $rateOnly = count($settings) === 1 && isset($settings['rate_limit']) && is_array($settings['rate_limit']);
+        $rateOnly = $skipped === [] && count($settings) === 1 && isset($settings['rate_limit']) && is_array($settings['rate_limit']);
         if ($guarded || ($rateOnly && defined('WPINC'))) {
             if (!$rateOnly) {
                 return ['ok' => false, 'message' => 'Only a rate-limit-only settings import is supported by targeted backups. No settings were changed.', 'modules' => []];
@@ -249,7 +265,7 @@ final class SettingsPortability
                 'modules' => [],
             ];
         }
-        $notice = self::localStateNotice($settings);
+        $notice = trim(self::skippedModulesNotice($skipped) . ' ' . self::localStateNotice($settings));
         if (defined('WPINC')) {
             $result = self::importRuntimeSettings($settings, $replace, $nonceAction, $nonce);
             return $result['ok'] && $notice !== ''
@@ -394,6 +410,28 @@ final class SettingsPortability
     {
         return array_key_exists('admin_gate_enabled', $hardening) && is_scalar($hardening['admin_gate_key'] ?? null)
             && HardeningSettings::isValidAdminGateKey((string) $hardening['admin_gate_key']);
+    }
+
+    /** @param array<int,string> $skipped */
+    private static function skippedModulesNotice(array $skipped): string
+    {
+        if ($skipped === []) {
+            return '';
+        }
+        $labels = [
+            'hardening' => __('Hardening', 'xerotact-shield-x-security'),
+            'lockdown' => __('Lockdown', 'xerotact-shield-x-security'),
+            'scheduled_backups' => __('Database backup schedule', 'xerotact-shield-x-security'),
+            'scheduled_restore_points' => __('Restore point schedule', 'xerotact-shield-x-security'),
+            'backup_storage' => __('Backup storage', 'xerotact-shield-x-security'),
+            'restore_policy' => __('Restore point settings', 'xerotact-shield-x-security'),
+        ];
+
+        return sprintf(
+            /* translators: %s: comma-separated names of settings groups. */
+            __('Not imported: %s. On a WordPress network only a network administrator can import these settings.', 'xerotact-shield-x-security'),
+            implode(', ', array_intersect_key($labels, array_flip($skipped)))
+        );
     }
 
     /** Name what the import left alone, so its success message does not promise more than it did. */
