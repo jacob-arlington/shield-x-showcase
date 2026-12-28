@@ -161,10 +161,129 @@ namespace ShieldX\Tests {
                 'site_key' => 'sx-cap-test',
             ];
 
-            self::assertTrue($requestMethod->invoke(null, ['uri' => '/index.php?shieldx_cap_site=sx-cap-test&shieldx_cap_action=/challenge']));
+            // The challenge endpoint answers this address before the inspection. What still arrives there is a normal page.
+            self::assertFalse($requestMethod->invoke(null, ['uri' => '/index.php?shieldx_cap_site=sx-cap-test&shieldx_cap_action=/challenge']));
             self::assertFalse($requestMethod->invoke(null, ['uri' => '/index.php?shieldx_cap_site=attacker']));
             self::assertFalse($requestMethod->invoke(null, ['uri' => '/wp-login.php?shieldx_cap_site=%3Cb%3E']));
             self::assertFalse($uriMethod->invoke(null, '/index.php?shieldx_cap_site=sx-cap-test&shieldx_cap_action=/challenge'));
+        }
+
+        /** Issue 1440: an address may skip the inspection only when the file that runs belongs to that exception. */
+        public function testIssue1440InspectionExceptionsNeedTheRealFile(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $GLOBALS['shieldx_test_current_user_can'] = ['update_plugins' => true];
+            foreach ([['/wp-admin/update.php', '/wp-admin/update.php'], ['/wp-admin/update.php', '']] as [$uri, $script]) {
+                self::assertTrue($method->invoke(null, ['uri' => $uri, 'script' => $script]), $uri);
+            }
+            foreach ([
+                ['/wp-admin%252Fupdate.php', '/index.php'], ['/shieldx-cap/../wp-login.php', '/wp-login.php'], ['/shieldx-cap/../?s=x', '/index.php'], ['/shieldx-cap/../wp-login.php', ''],
+            ] as [$uri, $script]) {
+                self::assertFalse($method->invoke(null, ['uri' => $uri, 'script' => $script]), $uri);
+            }
+        }
+
+        /** Issue 1440: WordPress starts every plugin before it asks for a sign-in, so these pages need the right to update. */
+        public function testIssue1440OnlyAUserWhoMayUpdateSkipsTheInspectionOnUpdatePages(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $pages = ['/wp-admin/update.php', '/wp-admin/update.php?action=upload-plugin', '/wp-admin/update-core.php', '/wp-admin/plugins.php?action=upgrade-plugin', '/wp-admin/themes.php?action2=update-theme'];
+            foreach ([[], ['read' => true], ['edit_posts' => true, 'upload_files' => true]] as $rights) {
+                $GLOBALS['shieldx_test_current_user_can'] = $rights;
+                foreach ($pages as $uri) {
+                    self::assertFalse($method->invoke(null, ['uri' => $uri, 'script' => (string) strtok($uri, '?')]), $uri);
+                }
+            }
+            foreach (['update_plugins', 'update_themes', 'update_core', 'install_plugins', 'install_themes'] as $right) {
+                $GLOBALS['shieldx_test_current_user_can'] = [$right => true];
+                foreach ($pages as $uri) {
+                    self::assertTrue($method->invoke(null, ['uri' => $uri, 'script' => (string) strtok($uri, '?')]), $right . ' ' . $uri);
+                }
+                self::assertFalse($method->invoke(null, ['uri' => '/', 'script' => '/index.php']));
+            }
+        }
+
+        /**
+         * Issue 1440: WordPress in a folder, and the network admin, have their own addresses for the update pages.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1440UpdatePagesOfAFolderAndOfANetworkHaveTheSameException(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $GLOBALS['shieldx_test_current_user_can'] = ['update_plugins' => true];
+            $GLOBALS['shieldx_test_admin_url'] = 'https://example.test/My%20Blog/wp-admin/';
+            $answer = static function (string $uri, ?string $script = null) use ($method): bool {
+                return $method->invoke(null, ['uri' => $uri, 'script' => $script ?? strtolower(rawurldecode((string) strtok($uri, '?')))]);
+            };
+            $check = static function (array $folders, bool $expected) use ($answer): void {
+                foreach ($folders as $folder) {
+                    foreach (['update.php?action=upgrade-plugin', 'update-core.php', 'plugins.php?action=update-selected', 'theme-install.php?action=install-theme'] as $page) {
+                        self::assertSame($expected, $answer($folder . $page), $folder . $page);
+                    }
+                }
+            };
+            $check(['/My%20Blog/wp-admin/'], true);
+            $other = [
+                '/wp-admin/', '/My%20Blog/', '/My%20Blog/x/wp-admin/', '/x/My%20Blog/wp-admin/', '/My%20Blog/wp-admin/x/', '/My%20Blog/My%20Blog/wp-admin/',
+                '/My%20Blog2/wp-admin/', '/My%20Blog/wp-admin/user/', '/My%20Blog/index.php/My%20Blog/wp-admin/',
+            ];
+            $check(array_merge($other, ['/My%20Blog/wp-admin/network/']), false);
+            // The file that runs still counts, the other pages are still inspected, and the right is still needed.
+            self::assertFalse($answer('/My%20Blog/wp-admin/update.php', '/my blog/index.php'));
+            self::assertFalse($answer('/My%20Blog/wp-admin/plugins.php'));
+            self::assertFalse($answer('/My%20Blog/wp-admin/edit.php?action=upgrade-plugin'));
+
+            eval('namespace { function is_multisite() { return true; } function network_admin_url($path = "") { return "https://example.test/My%20Blog/wp-admin/network/" . $path; } }');
+            $check(['/My%20Blog/wp-admin/', '/My%20Blog/wp-admin/network/'], true);
+            $check(array_merge($other, ['/wp-admin/network/', '/My%20Blog/wp-admin/network/x/']), false);
+            $GLOBALS['shieldx_test_current_user_can'] = ['read' => true];
+            $check(['/My%20Blog/wp-admin/', '/My%20Blog/wp-admin/network/'], false);
+        }
+
+        /** Issue 1440: the challenge endpoint answers before the inspection. Its address alone opens nothing. */
+        public function testIssue1440ChallengeAddressesDoNotSkipTheInspection(): void
+        {
+            $options = $GLOBALS['shieldx_test_options'] ?? null;
+            $GLOBALS['shieldx_test_options'][HumanChallengeSettings::OPTION_NAME] = ['provider' => 'cap', 'site_key' => 'sx-cap-test'];
+            $method = new \ReflectionMethod(Plugin::class, 'isInspectionBypassRequest');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            try {
+                foreach (['/shieldx-cap/x', '/SHIELDX-CAP/x', '/%73hieldx-cap/x', '/shieldx-cap/x%0a', '/index.php/shieldx-cap/x', '/?shieldx_cap_site=sx-cap-test&shieldx_cap_action=challenge&x=%0a'] as $uri) {
+                    self::assertFalse($method->invoke(null, ['uri' => $uri, 'script' => '/index.php']), $uri);
+                }
+            } finally {
+                $GLOBALS['shieldx_test_options'] = $options;
+            }
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Static source contract test.
+            $source = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/Core/Plugin.php');
+            self::assertLessThan(strpos($source, "[\$this, 'inspectRequest'], 0)"), strpos($source, '$this->humanChallenge()->boot();'), 'The endpoint must answer first.');
+        }
+
+        /**
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1440CronTokenOfAVisitorAddressIsNoProof(): void
+        {
+            define('ALTERNATE_WP_CRON', true);
+            $GLOBALS['shieldx_test_transients']['doing_cron'] = ['value' => '123.456', 'expires' => 0];
+            $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+
+            self::assertSame('123.456', get_transient('doing_cron'));
+            self::assertFalse(Plugin::isVerifiedCronSpawn(['uri' => '/wp-cron.php?doing_wp_cron=123.456']));
         }
 
         public function testPhpPathInfoCannotInheritStaticAssetInspectionBypass(): void
@@ -387,6 +506,7 @@ namespace ShieldX\Tests {
                 $method->setAccessible(true);
             }
 
+            $GLOBALS['shieldx_test_current_user_can'] = ['update_plugins' => true];
             self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/update.php?action=upload-plugin']));
             self::assertTrue($method->invoke(null, ['uri' => 'https://example.test/wp-admin/update.php?action=upload-plugin']));
             self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/update-core.php?action=do-core-upgrade']));

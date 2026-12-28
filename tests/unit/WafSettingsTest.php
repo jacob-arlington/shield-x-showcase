@@ -1127,4 +1127,15 @@ final class WafSettingsTest extends TestCase
         // Control: a list below the limit is unchanged.
         self::assertCount(900, (new WafSettings(['temporary_blocks' => array_slice($blocks, 0, 900)]))->all()['temporary_blocks']);
     }
+
+    /** Issue 1440: an exception for a plugin folder counts only when a file of that plugin runs. */
+    public function testIssue1440PluginExceptionNeedsAFileOfThatPlugin(): void
+    {
+        $settings = new WafSettings(['plugin_whitelist' => ['my-plugin']]);
+        $uri = '/wp-content/plugins/my-plugin/api.php';
+        self::assertSame('my-plugin', $settings->whitelistedPluginForRequest(['uri' => $uri . '/x', 'script' => $uri]));
+        self::assertSame('my-plugin', $settings->whitelistedPluginForRequest(['uri' => $uri]));
+        self::assertSame('', $settings->whitelistedPluginForRequest(['uri' => '/wp-content/plugins/my-plugin/none', 'script' => '/index.php']));
+        self::assertSame('', $settings->whitelistedPluginForRequest(['uri' => '/wp-content%252Fplugins/my-plugin/x', 'script' => '/index.php']));
+    }
 }

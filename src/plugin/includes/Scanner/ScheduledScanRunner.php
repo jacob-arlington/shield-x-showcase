@@ -12,6 +12,7 @@ use ShieldX\Core\NotificationMail;
 use ShieldX\Core\NotificationSettings;
 use ShieldX\Core\SchedulerBridge;
 use ShieldX\Security\AuditLogger;
+use ShieldX\Support\StageTiming;
 
 final class ScheduledScanRunner
 {
@@ -25,6 +26,8 @@ final class ScheduledScanRunner
     private const PROGRESS_MAX_SECONDS_PER_RUN = 24;
     /** The time when the Google Drive copy of an update backup is due in the same request. */
     private const PROGRESS_SHARED_SECONDS_PER_RUN = 16;
+    /** Runs in a row that the server may stop before the scan has saved any progress. */
+    private const MAX_STOPPED_RUNS = 5;
 
     /** @var LocalScanner */
     private $scanner;
@@ -37,6 +40,9 @@ final class ScheduledScanRunner
 
     /** @var array<string,string> */
     private $lockTokens = [];
+
+    /** @var array{stopped:int,forced:bool} Runs that the server stopped before this one, and whether a person started the scan. */
+    private $current = ['stopped' => 0, 'forced' => false];
 
     public function __construct(LocalScanner $scanner, ScheduledScanSettings $settings, ?AuditLogger $logger = null)
     {
@@ -300,6 +306,8 @@ final class ScheduledScanRunner
         $lockAcquired = false;
         $runStarted = microtime(true);
         $memoryAtStart = memory_get_usage(true);
+        $state = [];
+        StageTiming::begin();
 
         try {
             if (!$force && !$this->settings->enabled($type)) {
@@ -329,6 +337,29 @@ final class ScheduledScanRunner
             }
             if ($expectedScanId !== '' && $currentId !== $expectedScanId) {
                 return ['status' => 'skipped', 'reason' => 'stale_continuation', 'scan_type' => $type];
+            }
+
+            $this->current = ['stopped' => 0, 'forced' => $force || ($currentId !== '' && !empty($state['forced']))];
+            if ($currentId !== '') {
+                $mark = $this->scanner->progressMark($currentId);
+                // A run that ends by itself sets this number back to zero.
+                $stopped = max(0, (int) ($state['stopped_runs'] ?? 0));
+                if ($stopped > 0) {
+                    $this->safeLog('warning', 'scan.schedule_interrupted', ['scan_type' => $type, 'scan_id' => $currentId, 'stopped_runs' => $stopped]);
+                    $this->current['stopped'] = $mark === ($state['progress_mark'] ?? '') ? $stopped : 0;
+                }
+                if ($this->current['stopped'] >= self::MAX_STOPPED_RUNS) {
+                    $result = $this->giveUp($type, $currentId);
+
+                    return $result;
+                }
+                if ($mark === '' && !empty($state['starting']) && $type !== ScheduledScanSettings::TYPE_VULNERABILITY) {
+                    // The server stopped the first run before the scan existed.
+                    $currentId = '';
+                } else {
+                    // Without this write the scan still continues, but another stop cannot be counted.
+                    $this->writeStartedState($type, $currentId, $mark);
+                }
             }
 
             $result = $this->runScanForType($type, $currentId, $expectedScanId !== '');
@@ -399,6 +430,11 @@ final class ScheduledScanRunner
 
             return $result;
         } catch (\Throwable $error) {
+            $left = $lockAcquired ? $this->readProgressState($type) : [];
+            if (!empty($left['stopped_runs'])) {
+                // This run ended with an error of its own. The server did not stop it.
+                $this->writeProgressState($type, (string) ($left['scan_id'] ?? ''), !empty($state['retry_continuation']), !empty($left['forced']));
+            }
             $result = [
                 'scan_id' => '',
                 'status' => 'failed',
@@ -420,7 +456,47 @@ final class ScheduledScanRunner
                 $this->safeReleaseOwnedLock($type);
                 $this->scanner->releaseMemory();
             }
+            $stages = StageTiming::finish();
+            if ($lockAcquired) {
+                // An event of its own, because an email about a failed scan shows everything in its log entry.
+                $this->safeLog('info', 'scan.run_measured', [
+                    'scan_type' => $type,
+                    'scan_id' => (string) ($result['scan_id'] ?? ''),
+                    'status' => (string) ($result['status'] ?? ''),
+                    'batches' => (int) ($result['scheduled_batches_run'] ?? 0),
+                    'files_processed' => (int) ($result['files_processed'] ?? $result['files_total'] ?? 0),
+                    'files_total' => (int) ($result['files_total'] ?? 0),
+                ] + self::runCost($runStarted, $memoryAtStart) + [
+                    'memory_end_mb' => (int) round(memory_get_usage(true) / 1048576),
+                    'memory_limit' => (string) ini_get('memory_limit'),
+                    'stages' => $stages,
+                ]);
+            }
         }
+    }
+
+    /** The server stopped several runs before they could save anything. Trying again and again would only cost server time. */
+    private function giveUp(string $type, string $scanId): array
+    {
+        $this->deleteProgressState($type);
+        $result = [
+            'scan_id' => $scanId,
+            'status' => 'failed',
+            'reason' => 'runs_stopped',
+            'issues_found' => 0,
+            'error' => sprintf(
+                /* translators: %d: number of scan runs. */
+                __('The server stopped %d scan runs in a row before they could save progress. The next scheduled run starts a new scan. Ask your host about the PHP time and memory limits.', 'xerotact-shield-x-security'),
+                self::MAX_STOPPED_RUNS
+            ),
+            'scan_type' => $type,
+        ];
+        $notified = $this->safeSendNotification($result);
+        $this->safeRecordRun($result, $notified, $type);
+        $this->safeEnsureScheduled($type);
+        $this->safeLog('warning', 'scan.scheduled_failed', ['scan_type' => $type, 'scan_id' => $scanId, 'error' => $result['error'], 'notified' => $notified]);
+
+        return $result;
     }
 
     /**
@@ -443,7 +519,9 @@ final class ScheduledScanRunner
     private function safeSendNotification(array $result): bool
     {
         try {
-            return $this->sendNotification($result);
+            return StageTiming::run('notification', function () use ($result): bool {
+                return $this->sendNotification($result);
+            });
         } catch (\Throwable $error) {
             $this->safeLog('warning', 'scan.notification_failed', ['error' => $error->getMessage()]);
 
@@ -457,7 +535,10 @@ final class ScheduledScanRunner
     private function safeRecordRun(array &$result, bool $notified, string $type): void
     {
         try {
-            if (!$this->settings->recordRun($result, $notified, $type)) {
+            $saved = StageTiming::run('history', function () use ($result, $notified, $type): bool {
+                return $this->settings->recordRun($result, $notified, $type);
+            });
+            if (!$saved) {
                 throw new \RuntimeException('WordPress could not confirm the run history write.');
             }
         } catch (\Throwable $error) {
@@ -486,11 +567,20 @@ final class ScheduledScanRunner
                 || self::hasFinished($type, (string) $state['scan_id'])) {
                 continue;
             }
-            if (!empty($state['forced'])) {
-                self::scheduleContinuation($type, (string) $state['scan_id'], true);
-            } elseif ((SchedulerBridge::active() || get_option(\ShieldX\Core\Activator::CORE_SCAN_SCHEDULES))
-                && ScheduledScanSettings::fromWordPress()->enabled($type)) {
-                self::scheduleContinuation($type, (string) $state['scan_id'], false);
+            $settings = ScheduledScanSettings::fromWordPress();
+            if (empty($state['forced']) && ((!SchedulerBridge::active() && !get_option(\ShieldX\Core\Activator::CORE_SCAN_SCHEDULES))
+                || !$settings->enabled($type))) {
+                continue;
+            }
+            self::scheduleContinuation($type, (string) $state['scan_id'], !empty($state['forced']));
+            // A run that the server stopped could not write its own history.
+            if (!empty($state['stopped_runs'])
+                && strcmp((string) ($settings->section($type)['last_run_at'] ?? ''), (string) ($state['started_at'] ?? '')) < 0) {
+                $settings->recordRun([
+                    'scan_id' => (string) $state['scan_id'],
+                    'status' => 'paused',
+                    'error' => __('The server stopped the last scan run before it was finished. SHIELD-X continues the scan automatically.', 'xerotact-shield-x-security'),
+                ], false, $type);
             }
         }
     }
@@ -534,7 +624,13 @@ final class ScheduledScanRunner
         }
 
         if ($type === ScheduledScanSettings::TYPE_VULNERABILITY) {
-            $result = VulnerabilityScanner::fromWordPress()->scan();
+            $this->writeStartedState($type, $scanId !== '' ? $scanId : $this->newLockToken(), '', true);
+            try {
+                $result = VulnerabilityScanner::fromWordPress()->scan();
+            } finally {
+                // Only a run that the server stopped leaves its state for the hourly repair.
+                $this->deleteProgressState($type);
+            }
             $result['scan_id'] = '';
             $result['scope'] = 'vulnerability';
             $result['scope_label'] = 'Vulnerability scanner';
@@ -561,7 +657,7 @@ final class ScheduledScanRunner
     private function runProgressiveFileScan(string $type, array $scopes, string $scanId, bool $continuation, string $databaseDepth = 'quick'): array
     {
         $reserveId = function (string $id) use ($type): bool {
-            return $this->writeProgressState($type, $id);
+            return $this->writeStartedState($type, $id, '', true);
         };
         if ($scanId === '') {
             $job = $this->scanner->startProgressiveScan(
@@ -581,6 +677,7 @@ final class ScheduledScanRunner
             if ($scanId === '') {
                 return $this->progressWriteFailure($scanId);
             }
+            $this->writeStartedState($type, $scanId, $this->scanner->progressMark($scanId));
         }
 
         $result = $this->runProgressiveBatches($scanId);
@@ -645,6 +742,7 @@ final class ScheduledScanRunner
             if ($scanId === '') {
                 return $this->progressWriteFailure($scanId);
             }
+            $this->writeStartedState($type, $scanId, $this->scanner->progressMark($scanId));
             $retry = $this->runProgressiveBatches($scanId);
             if (in_array($retry['status'] ?? '', ['completed', 'partial'], true)) {
                 $this->deleteProgressState($type);
@@ -726,7 +824,22 @@ final class ScheduledScanRunner
         ];
     }
 
-    private function writeProgressState(string $type, string $scanId, bool $retry = false, bool $forced = false): bool
+    /**
+     * Save before the work starts that this run has to be repeated. The state stays like this only when the server stops the run.
+     */
+    private function writeStartedState(string $type, string $scanId, string $mark, bool $starting = false): bool
+    {
+        return $this->writeProgressState($type, $scanId, true, $this->current['forced'], [
+            'stopped_runs' => $this->current['stopped'] + 1,
+            'progress_mark' => $mark,
+            // In UTC, like the time of the run history.
+            'started_at' => gmdate('Y-m-d H:i:s'),
+            'starting' => $starting,
+        ]);
+    }
+
+    /** @param array<string,mixed> $started */
+    private function writeProgressState(string $type, string $scanId, bool $retry = false, bool $forced = false, array $started = []): bool
     {
         if ($scanId === '' || !function_exists('update_option')) {
             return false;
@@ -738,7 +851,7 @@ final class ScheduledScanRunner
             'retry_continuation' => $retry,
             'forced' => $forced,
             'updated_at' => self::formatTimestamp(time()),
-        ];
+        ] + $started;
         update_option($this->progressOptionName($type), $state, false);
         return $this->readProgressState($type) === $state;
     }

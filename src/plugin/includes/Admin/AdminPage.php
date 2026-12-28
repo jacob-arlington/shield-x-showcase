@@ -282,6 +282,7 @@ final class AdminPage
         'shieldx_restore_protected_skipped',
         'shieldx_restore_action_failed',
         'shieldx_restore_error',
+        'shieldx_restore_lockdown',
         'shieldx_restore_upload_canceled',
         'shieldx_transfer_verified',
         'shieldx_transfer_queue_cleared',
@@ -299,6 +300,7 @@ final class AdminPage
         'shieldx_db_backup_created',
         'shieldx_db_backup_restored',
         'shieldx_db_restore_late',
+        'shieldx_db_restore_notice',
         'shieldx_db_backups_cleaned',
         'shieldx_db_backups_deleted',
         'shieldx_db_backup_cleanup_files',
@@ -358,6 +360,7 @@ final class AdminPage
         'shieldx_import_notice',
         'shieldx_license_error',
         'shieldx_restore_error',
+        'shieldx_db_restore_notice',
         'shieldx_backup_error',
         'shieldx_google_drive_error',
         'shieldx_action_path',
@@ -4916,6 +4919,9 @@ final class AdminPage
                             <span>
                                 <strong><?php echo esc_html__('Enable login security', 'xerotact-shield-x-security'); ?></strong>
                                 <small><?php echo esc_html__('Adds authenticator 2FA and owner recovery controls.', 'xerotact-shield-x-security'); ?></small>
+                                <?php if (is_multisite()) : ?>
+                                    <small><?php echo esc_html__('Network administrators who use 2FA are always asked for their code, also when this is off.', 'xerotact-shield-x-security'); ?></small>
+                                <?php endif; ?>
                             </span>
                         </label>
                         <fieldset class="shieldx-field">
@@ -5882,6 +5888,13 @@ final class AdminPage
                             </span>
                         </label>
                         <div class="shieldx-toggle-fields" data-shieldx-toggle-fields>
+                            <label class="shieldx-hardening-option shieldx-panel--full">
+                                <input type="checkbox" name="limit_cart_refreshes_early" value="1" <?php checked(!empty($settings['limit_cart_refreshes_early'])); ?>>
+                                <span>
+                                    <strong><?php echo esc_html__('Keep shop pages open during cart refreshes', 'xerotact-shield-x-security'); ?></strong>
+                                    <small><?php echo esc_html__('For WooCommerce. Background cart refreshes stop at two thirds of the sustained limit, so product pages and the checkout can use the rest. The limit itself stays the same.', 'xerotact-shield-x-security'); ?></small>
+                                </span>
+                            </label>
                             <label class="shieldx-field">
                                 <span><?php echo esc_html__('Mode', 'xerotact-shield-x-security'); ?></span>
                                 <select name="request_rate_mode">
@@ -6077,6 +6090,9 @@ final class AdminPage
                             <input type="checkbox" name="lockdown_confirm" value="1">
                             <span><?php echo esc_html__('I understand enabling Lockdown changes filesystem protections and may pause normal updates until reverted or suspended.', 'xerotact-shield-x-security'); ?></span>
                         </label>
+                    <?php endif; ?>
+                    <?php if ($manifestExists && !$forceRevertAvailable && empty($lockdown['settings']['enabled']) && empty($lockdown['suspended'])) : ?>
+                        <p class="shieldx-inline-alert shieldx-inline-alert--warning"><?php echo esc_html__('Lockdown is off, but some files may still be read-only. Select "Disable / revert" to restore their original permissions.', 'xerotact-shield-x-security'); ?></p>
                     <?php endif; ?>
 
                     <div class="shieldx-form-actions shieldx-lockdown-actions">
@@ -8629,7 +8645,7 @@ final class AdminPage
     {
         $fields = array_intersect_key($settings, array_flip([
             'request_rate_enabled', 'request_rate_mode', 'request_limit', 'request_window_seconds',
-            'burst_limit', 'burst_window_seconds', 'endpoint_profiles',
+            'burst_limit', 'burst_window_seconds', 'limit_cart_refreshes_early', 'endpoint_profiles',
         ]));
         $encoded = wp_json_encode($fields);
 
@@ -8774,6 +8790,10 @@ final class AdminPage
             'request_window_seconds' => $this->postedInt('request_window_seconds', (int) $current['request_window_seconds']),
             'burst_limit' => $this->postedInt('burst_limit', (int) $current['burst_limit']),
             'burst_window_seconds' => $this->postedInt('burst_window_seconds', (int) $current['burst_window_seconds']),
+            // The form does not send this field while the rate monitor is off.
+            'limit_cart_refreshes_early' => $this->postedSwitch('request_rate_enabled')
+                ? $this->postedSwitch('limit_cart_refreshes_early')
+                : (bool) $current['limit_cart_refreshes_early'],
             'login_protection_enabled' => (bool) $current['login_protection_enabled'],
             'login_failure_limit' => (int) $current['login_failure_limit'],
             'login_window_seconds' => (int) $current['login_window_seconds'],
@@ -10762,6 +10782,9 @@ final class AdminPage
                 ),
                 'shieldx_restore_view' => $restoreId,
             ];
+            if (($result['reason'] ?? '') === 'filesystem_lockdown') {
+                $query['shieldx_restore_lockdown'] = '1';
+            }
             wp_safe_redirect(add_query_arg($this->protectRedirectQuery($query), admin_url('admin.php?page=shield-x-backup-restore')));
             exit;
         }
@@ -10826,6 +10849,9 @@ final class AdminPage
             ];
             if ((int) ($result['protected_files_skipped'] ?? 0) > 0) {
                 $query['shieldx_restore_protected_skipped'] = (string) (int) ($result['protected_files_skipped'] ?? 0);
+            }
+            if (!empty($result['database']['notice'])) {
+                $query['shieldx_db_restore_notice'] = AdminFlashNotice::flag('shieldx_db_restore_notice', (string) $result['database']['notice']);
             }
         }
 
@@ -11601,6 +11627,7 @@ final class AdminPage
             $message = (string) ($prepared['message'] ?? __('Database restore completed.', 'xerotact-shield-x-security'));
             $redirectUrl = add_query_arg($this->protectRedirectQuery($ok
                 ? ['shieldx_db_backup_restored' => (string) $prepared['backup_id']] + (empty($prepared['late_backup']) ? [] : ['shieldx_db_restore_late' => '1'])
+                    + (empty($prepared['notice']) ? [] : ['shieldx_db_restore_notice' => AdminFlashNotice::flag('shieldx_db_restore_notice', (string) $prepared['notice'])])
                 : ['shieldx_backup_error' => AdminFlashNotice::flag('shieldx_backup_error', $message)]),
                 admin_url('admin.php?page=shield-x-backup'));
             if ($ajax) {
@@ -12028,6 +12055,9 @@ final class AdminPage
             : ['shieldx_db_backup_restored' => (string) ($result['backup_id'] ?? '')];
         if (!empty($result['ok']) && !empty($result['automatic_backup_disabled'])) {
             $query['shieldx_db_restore_unprotected'] = '1';
+        }
+        if (!empty($result['ok']) && !empty($result['notice'])) {
+            $query['shieldx_db_restore_notice'] = AdminFlashNotice::flag('shieldx_db_restore_notice', (string) $result['notice']);
         }
 
         wp_safe_redirect(add_query_arg($this->protectRedirectQuery($query), admin_url('admin.php?page=shield-x-backup')));
@@ -13405,6 +13435,7 @@ final class AdminPage
             'request_window_seconds' => (int) $current['request_window_seconds'],
             'burst_limit' => (int) $current['burst_limit'],
             'burst_window_seconds' => (int) $current['burst_window_seconds'],
+            'limit_cart_refreshes_early' => (bool) $current['limit_cart_refreshes_early'],
             'login_protection_enabled' => $this->postedSwitch('login_protection_enabled'),
             'login_failure_limit' => $this->postedInt('login_failure_limit', (int) $current['login_failure_limit']),
             'login_window_seconds' => $this->postedInt('login_window_seconds', (int) $current['login_window_seconds']),
@@ -13874,6 +13905,7 @@ final class AdminPage
         $restoreProtectedSkipped = $this->queryInt('shieldx_restore_protected_skipped', 0);
         $restoreActionFailed = $this->queryText('shieldx_restore_action_failed');
         $restoreError = $this->queryText('shieldx_restore_error');
+        $databaseRestoreNotice = $this->queryText('shieldx_db_restore_notice');
         $restorePointDeleted = $this->queryFlag('shieldx_restore_point_deleted');
         $restorePointsCleaned = $this->queryFlag('shieldx_restore_points_cleaned');
         $restorePointsDeleted = $this->queryInt('shieldx_restore_points_deleted', 0);
@@ -14724,7 +14756,13 @@ final class AdminPage
                 <?php if ($restoreError !== '') : ?>
                     <div class="notice notice-error is-dismissible">
                         <p><?php echo esc_html($restoreError); ?></p>
+                        <?php if ($this->queryFlag('shieldx_restore_lockdown')) : ?>
+                            <p><a class="button" href="<?php echo esc_url(admin_url('admin.php?page=shield-x-lockdown')); ?>"><?php echo esc_html__('Open Filesystem Lockdown', 'xerotact-shield-x-security'); ?></a></p>
+                        <?php endif; ?>
                     </div>
+                <?php endif; ?>
+                <?php if ($databaseRestoreNotice !== '') : ?>
+                    <div class="notice notice-warning is-dismissible"><p><?php echo esc_html($databaseRestoreNotice); ?></p></div>
                 <?php endif; ?>
                 <?php if ($restoreActionFailed === 'started') : ?>
                     <div class="notice notice-warning is-dismissible">
@@ -24578,6 +24616,9 @@ final class AdminPage
             <?php $this->renderDetail(__('Files', 'xerotact-shield-x-security'), (string) ($scan['files_scanned'] ?? 0) . ' / ' . (string) ($scan['files_total'] ?? 0)); ?>
             <?php $this->renderDetail(__('Database checks', 'xerotact-shield-x-security'), !empty($scan['database_selected']) ? (string) ($scan['database_items_scanned'] ?? 0) . ' rows/hooks, ' . (string) ($scan['database_issues_found'] ?? 0) . ' issues' : __('Not selected', 'xerotact-shield-x-security')); ?>
             <?php $this->renderDetail(__('Skipped', 'xerotact-shield-x-security'), (string) ($scan['files_skipped'] ?? 0)); ?>
+            <?php if (!empty($scan['files_excluded'])) : ?>
+                <?php $this->renderDetail(__('Left out by file type settings', 'xerotact-shield-x-security'), (string) $scan['files_excluded']); ?>
+            <?php endif; ?>
             <?php $this->renderDetail(__('Hash checks', 'xerotact-shield-x-security'), (string) ($scan['files_hash_checked'] ?? 0)); ?>
             <?php $this->renderDetail(__('New / changed', 'xerotact-shield-x-security'), (string) ($scan['files_new'] ?? 0) . ' / ' . (string) ($scan['files_changed'] ?? 0)); ?>
             <?php $this->renderDetail(__('Duration', 'xerotact-shield-x-security'), (string) ($scan['duration_ms'] ?? 0) . ' ms'); ?>

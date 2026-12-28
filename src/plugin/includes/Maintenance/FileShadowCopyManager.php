@@ -23,7 +23,8 @@ final class FileShadowCopyManager
     private const EXCERPT_CONTEXT_LINES = 20;
     private const EXCERPT_LINE_BYTES = 4096;
     private const INDEX_CHUNK_BYTES = 1048576;
-    private const INDEX_STRING = '"(?:[^"\\\\]++|\\\\.)*+"';
+    /** A smaller index is read whole. That costs little and keeps it in one file. */
+    private const LARGE_INDEX_BYTES = 1048576;
 
     /** @var FileStorage */
     private $storage;
@@ -47,6 +48,21 @@ final class FileShadowCopyManager
 
     /** @var array<string,array<string,mixed>>|null Files that wait for a review, read without the lock. */
     private $pendingCache;
+
+    /** @var ShadowIndexFile|null Single entries of a large index. */
+    private $indexFile;
+
+    /** @var bool Whether single entries can be read from the open index file. */
+    private $indexFileOpen = false;
+
+    /** @var array<string,string|null>|null Changes of this scan batch. Null when the batch has the complete index in memory. */
+    private $batchChanges;
+
+    /** @var array<int,string> Names that the current change can touch. */
+    private $batchNames = [];
+
+    /** @var array{0:string,1:array<string,mixed>|null}|null The last single entry. A scan asks for the same file several times. */
+    private $lastItem;
 
     /** @var array<string,string> Previous copies held until the matching index is published. */
     private $shadowRollback = [];
@@ -138,7 +154,7 @@ final class FileShadowCopyManager
             return $this->result(false, 'The selected file change could not be tracked.', $path);
         }
 
-        $index = $this->withoutOlderName($this->index(), $path);
+        $index = $this->withoutOlderName($this->indexFor($path), $path);
         $item = self::unpack($index[$path] ?? '') ?? $this->emptyItem($path);
         $shadowAvailable = !empty($item['shadow_available']) && is_file($this->shadowPath($path));
         if ((string) ($item['trusted_hash'] ?? '') === '') {
@@ -268,6 +284,9 @@ final class FileShadowCopyManager
         }
         $work = function () use ($path, $operation, $createShadowDirectory): array {
             PrivateStoragePath::assertOutsideServedRoot($this->shadowDirectory());
+            if ($this->batchChanges !== null) {
+                $this->index();
+            }
             if ($this->indexCache === null) {
                 // These entries are not normalized, so a later step must not reuse them.
                 $this->committedIndex = null;
@@ -581,6 +600,42 @@ final class FileShadowCopyManager
         $this->indexBatchDepth++;
     }
 
+    /**
+     * An index batch for a scan. It only knows single files, so with a large index it does not read or write all of it.
+     */
+    public function beginScanBatch(): void
+    {
+        $this->beginIndexBatch();
+        $this->batchChanges = $this->openIndexFile() ? [] : null;
+    }
+
+    /** Whether a scan can work without the complete index in memory. */
+    public function readsSingleEntries(): bool
+    {
+        return $this->openIndexFile();
+    }
+
+    /** At the end of a scan: one complete index again, also for an older version of the plugin. */
+    public function mergeScanChanges(): void
+    {
+        if (ShadowIndexFile::changes($this->changesPath()) === null) {
+            return;
+        }
+        try {
+            $this->acquireIndexMutationLock();
+        } catch (ShadowIndexBusy $error) {
+            // Every reader also reads the separate changes. A later scan can merge them.
+            return;
+        }
+        try {
+            if ($this->openIndexFile() && $this->indexFile !== null) {
+                $this->indexFile->mergeChanges();
+            }
+        } finally {
+            $this->releaseIndexMutationLock();
+        }
+    }
+
     public function commitIndexBatch(): void
     {
         if ($this->indexBatchDepth <= 0) {
@@ -590,7 +645,11 @@ final class FileShadowCopyManager
         $this->indexBatchDepth--;
         if ($this->indexBatchDepth === 0) {
             try {
-                if ($this->indexDirty) {
+                if ($this->indexDirty && $this->batchChanges !== null && $this->indexFile !== null) {
+                    $this->indexFile->save($this->batchChanges);
+                    $this->finishShadowWrites(true);
+                    $this->indexDirty = false;
+                } elseif ($this->indexDirty) {
                     $items = is_array($this->indexCache) ? $this->indexCache : [];
                     $this->persistIndex($items);
                     $this->indexDirty = false;
@@ -639,6 +698,8 @@ final class FileShadowCopyManager
             throw new \RuntimeException('The shadow index lock changed.');
         }
         $this->indexMutationLock = $handle;
+        $this->indexFileOpen = false;
+        $this->lastItem = null;
         $this->indexCache = null;
         $this->pendingCache = null;
         if ($experimental) {
@@ -693,6 +754,9 @@ final class FileShadowCopyManager
             $this->indexCache = null;
             $this->committedIndex = null;
             $this->pendingCache = null;
+            $this->lastItem = null;
+            $this->indexFileOpen = false;
+            $this->indexFile = null;
         }
     }
 
@@ -705,6 +769,12 @@ final class FileShadowCopyManager
             fclose($this->indexMutationLock);
             $this->indexMutationLock = null;
             $this->indexCache = null;
+            $this->batchChanges = null;
+            $this->lastItem = null;
+            $this->indexFileOpen = false;
+            if ($this->indexFile !== null && DIRECTORY_SEPARATOR !== '/') {
+                $this->indexFile->closeHandle();
+            }
         }
     }
 
@@ -727,7 +797,7 @@ final class FileShadowCopyManager
             return $this->result(false, 'Could not write the shadow copy.', $path);
         }
 
-        $index = $this->withoutOlderName($this->index(), $path, false);
+        $index = $this->withoutOlderName($this->indexFor($path), $path, false);
         $previous = self::unpack($index[$path] ?? '');
         $item = $this->trustedItem($path, $previous, $hash, $this->fileSize($source),
             (string) ($metadata['modified_at'] ?? $this->fileModifiedAt($source)), $userId, $reason);
@@ -901,10 +971,15 @@ final class FileShadowCopyManager
         if ($this->pendingCache !== null) {
             return $this->pendingCache;
         }
-        $hash = '';
         $items = [];
         $experimental = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true;
-        foreach (array_filter($this->readIndexItems($experimental, $hash, '"pending"'), $pending) as $path => $item) {
+        list($stored, $changes) = $this->withChanges(function (string &$hash) use ($experimental): array {
+            return $this->readIndexItems($experimental, $hash, '"pending"');
+        });
+        foreach ($changes as $path => $packed) {
+            $stored[$path] = self::unpack((string) $packed);
+        }
+        foreach (array_filter($stored, $pending) as $path => $item) {
             $item = $this->checkedItem((string) $path, $item);
             if ($item !== null) {
                 $items[$item['path']] = $item;
@@ -965,12 +1040,21 @@ final class FileShadowCopyManager
         if (is_array($this->indexCache)) {
             return $this->indexCache;
         }
+        if ($this->batchChanges !== null) {
+            // Something in this batch needs every entry. Go on with the complete index.
+            $changes = $this->batchChanges;
+            $this->batchChanges = null;
+            $this->indexCache = array_filter(array_replace($this->index(), $changes), 'is_string');
+
+            return $this->indexCache;
+        }
         $experimental = defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true;
         $locked = is_resource($this->indexMutationLock);
         // Another worker can change the index at any time, so only identical bytes may use the decoded copy.
         if (!$experimental && $this->committedIndex !== null) {
             $path = $this->indexPath();
-            if (!is_link($path) && is_file($path) && @hash_file('sha256', $path) === $this->committedIndex['hash']) {
+            if (!is_link($path) && is_file($path) && ShadowIndexFile::changes($this->changesPath()) === null
+                && @hash_file('sha256', $path) === $this->committedIndex['hash']) {
                 return $this->indexCache = $this->committedIndex['items'];
             }
             // Free the old copy before another one is decoded.
@@ -1066,20 +1150,63 @@ final class FileShadowCopyManager
                 $packed[$path] = $stored !== '' ? $stored : (string) wp_json_encode($item);
             }
         };
-        if ($this->eachStoredEntry($add, $hash)) {
-            return $packed;
+        list(, $changes, $hash) = $this->withChanges(function (string &$hash) use (&$packed, $add, $strict): array {
+            $packed = [];
+            if (!$this->eachStoredEntry($add, $hash)) {
+                // Another form of the file: decode all of it.
+                $packed = [];
+                $hash = '';
+                $items = $this->readIndexItems($strict, $hash);
+                foreach (array_keys($items) as $path) {
+                    $item = $items[$path];
+                    unset($items[$path]);
+                    $add((string) $path, $item);
+                }
+            }
+
+            return [];
+        });
+        foreach ($changes as $path => $stored) {
+            unset($packed[$path]);
+            if ($stored !== null) {
+                $add((string) $path, self::unpack($stored), $stored);
+            }
         }
-        // Another form of the file: decode all of it.
-        $packed = [];
-        $hash = '';
-        $items = $this->readIndexItems($strict, $hash);
-        foreach (array_keys($items) as $path) {
-            $item = $items[$path];
-            unset($items[$path]);
-            $add((string) $path, $item);
+        if ($changes !== []) {
+            // The hash of the index file alone does not stand for these entries.
+            $hash = '';
         }
 
         return $packed;
+    }
+
+    /**
+     * Read the index together with the changes that a scan saved next to it.
+     *
+     * @param callable $read Gets a variable for the hash of the index file.
+     * @return array{0:array<string,mixed>,1:array<string,string|null>,2:string}
+     */
+    private function withChanges(callable $read): array
+    {
+        $locked = is_resource($this->indexMutationLock);
+        for ($try = 0; ; ++$try) {
+            $changes = ShadowIndexFile::changes($this->changesPath());
+            $hash = '';
+            $items = $read($hash);
+            if ($changes === null) {
+                return [$items, [], $hash];
+            }
+            if ($hash === '') {
+                $hash = (string) @hash_file('sha256', $this->indexPath());
+            }
+            if ($changes['index'] === $hash) {
+                return [$items, $changes['items'], $hash];
+            }
+            // Without the lock another worker can merge the changes between the two reads. Otherwise they are out of date.
+            if ($locked || $try >= 2) {
+                return [$items, [], $hash];
+            }
+        }
     }
 
     /** Pass every entry of the plain form that persistIndex() writes to a callback. False when the file has another form. */
@@ -1092,51 +1219,18 @@ final class FileShadowCopyManager
             return false;
         }
         try {
-            $digest = hash_init('sha256');
-            $buffer = '';
-            $offset = 0;
-            $read = static function () use ($handle, $digest, &$buffer, &$offset): bool {
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Stream the private index in bounded pieces.
-                $piece = feof($handle) ? '' : (string) fread($handle, self::INDEX_CHUNK_BYTES);
-                hash_update($digest, $piece);
-                $buffer = substr($buffer, $offset) . $piece;
-                $offset = 0;
-
-                return $piece !== '';
-            };
-            $read();
-            if (preg_match('/\A\{"format":"shieldx-shadow-index-v1","updated_at":"[^"\\\\]*","items":\{/', $buffer, $match) !== 1) {
-                return false;
-            }
-            $offset = strlen($match[0]);
-            $entry = '/\G(' . self::INDEX_STRING . '):(\{(?:[^{}\[\]"]++|' . self::INDEX_STRING . ')*+\})([,}])/s';
-            do {
-                while (preg_match($entry, $buffer, $match, 0, $offset) !== 1) {
-                    // The entry can continue in the next piece. One entry is never this large.
-                    if (strlen($buffer) - $offset > 2 * self::INDEX_CHUNK_BYTES || !$read()) {
-                        return false;
-                    }
-                }
-                $offset += strlen($match[0]);
-                $decoded = \ShieldX\Support\Json::decodeArrayRaw('{' . $match[1] . ':' . $match[2] . '}', 0);
-                if ($decoded === null || count($decoded) !== 1) {
+            $found = ShadowIndexFile::each($handle, static function (string $path, string $stored) use ($add): bool {
+                $item = \ShieldX\Support\Json::decodeArrayRaw($stored, 0);
+                if ($item === null) {
                     return false;
                 }
-                $add((string) key($decoded), current($decoded), $match[2]);
-            } while ($match[3] === ',');
-            while ($read()) {
-                if (strlen($buffer) > self::INDEX_CHUNK_BYTES * 2) {
-                    return false;
-                }
-            }
-            if (rtrim(substr($buffer, $offset)) !== '}') {
-                return false;
-            }
-            if (is_resource($this->indexMutationLock)) {
-                $hash = hash_final($digest);
-            }
+                $add($path, $item, $stored);
 
-            return true;
+                return true;
+            });
+            $hash = (string) $found;
+
+            return $found !== null;
         } finally {
             fclose($handle);
         }
@@ -1184,7 +1278,15 @@ final class FileShadowCopyManager
      */
     private function writeIndex(array $items): void
     {
-
+        $this->lastItem = null;
+        if ($this->batchChanges !== null) {
+            // indexFor() gave these entries. A name that is gone now was replaced by the current name of the file.
+            foreach ($this->batchNames as $name) {
+                $this->batchChanges[$name] = $items[$name] ?? null;
+            }
+            $this->indexDirty = true;
+            return;
+        }
         if ($this->indexBatchDepth > 0) {
             $this->indexCache = $items;
             $this->indexDirty = true;
@@ -1205,6 +1307,10 @@ final class FileShadowCopyManager
 
         if (!is_resource($this->indexMutationLock)) {
             throw new \RuntimeException('A coordinated shadow index write is unavailable.');
+        }
+        if ($this->indexFile !== null) {
+            $this->indexFile->close();
+            $this->indexFileOpen = false;
         }
         $directory = $this->shadowDirectory();
         $temporary = $directory . '/.index-' . bin2hex(random_bytes(16)) . '.tmp';
@@ -1254,6 +1360,8 @@ final class FileShadowCopyManager
             throw new \RuntimeException('The shadow index could not be committed.');
         }
         $this->finishShadowWrites(true);
+        // The new index contains these changes. Without this line they would be ignored, because its hash is different.
+        $this->removeStagingFile($this->changesPath());
         if ($this->committedIndex !== null) {
             $this->committedIndex = ['hash' => hash_final($digest), 'items' => $items];
         }
@@ -1278,7 +1386,71 @@ final class FileShadowCopyManager
      */
     private function item(string $relativePath): ?array
     {
-        return self::unpack($this->index()[$relativePath] ?? '');
+        if ($this->batchChanges !== null && array_key_exists($relativePath, $this->batchChanges)) {
+            return self::unpack((string) $this->batchChanges[$relativePath]);
+        }
+        if ($this->indexCache !== null || !$this->openIndexFile() || $this->indexFile === null) {
+            return self::unpack($this->index()[$relativePath] ?? '');
+        }
+        if ($this->lastItem === null || $this->lastItem[0] !== $relativePath) {
+            $item = self::unpack((string) $this->indexFile->get($relativePath));
+            $checked = $item === null ? null : $this->checkedItem($relativePath, $item);
+            $this->lastItem = [$relativePath, $checked];
+            if ($this->batchChanges !== null && $checked !== null && ($item['shadow_path'] ?? '') !== $checked['shadow_path']) {
+                // The copy has moved to its current name. Save that, or the copy is lost after the next change of the name.
+                $this->batchChanges[$relativePath] = self::pack($checked);
+                $this->indexDirty = true;
+            }
+        }
+
+        return $this->lastItem[1];
+    }
+
+    /** Open a large index for single entries. The result stays valid until the lock changes. */
+    private function openIndexFile(): bool
+    {
+        if ($this->indexFileOpen) {
+            return true;
+        }
+        $locked = is_resource($this->indexMutationLock);
+        // Without the lock Windows could not replace the file while it is open here.
+        if ((!$locked && DIRECTORY_SEPARATOR !== '/')
+            || (defined('SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS') && SHIELDX_EXPERIMENTAL_TARGETED_BACKUPS === true)) {
+            return false;
+        }
+        $path = $this->indexPath();
+        clearstatcache(true, $path);
+        if (!is_file($path) || filesize($path) < self::LARGE_INDEX_BYTES) {
+            return false;
+        }
+        $this->indexFile = $this->indexFile ?? new ShadowIndexFile();
+
+        return $this->indexFileOpen = $this->indexFile->open($path, $this->changesPath(), $locked, function (string $name): bool {
+            return $this->normalizeRelativePath($name) === $name && !$this->isIgnoredRuntimePath($name);
+        });
+    }
+
+    /**
+     * The entries that a change of this file can touch: all of them, or only its own names in a batch with single entries.
+     *
+     * @return array<string,string>
+     */
+    private function indexFor(string $path): array
+    {
+        if ($this->batchChanges === null) {
+            return $this->index();
+        }
+        $older = $this->rootPath() === WordPressPaths::root() ? ScanFile::olderName($path) : '';
+        $this->batchNames = $older === '' ? [$path] : [$path, $older];
+        $index = [];
+        foreach ($this->batchNames as $name) {
+            $item = $this->item($name);
+            if ($item !== null) {
+                $index[$name] = self::pack($item);
+            }
+        }
+
+        return $index;
     }
 
     /**
@@ -1448,6 +1620,12 @@ final class FileShadowCopyManager
     private function indexPath(): string
     {
         return $this->storage->sensitiveFile($this->shadowDirectory() . '/index.json', true);
+    }
+
+    /** Changes that a scan saved since the last complete write of the index. */
+    private function changesPath(): string
+    {
+        return $this->storage->sensitiveFile($this->shadowDirectory() . '/index-changes.jsonl', true);
     }
 
     private function rootPath(): string

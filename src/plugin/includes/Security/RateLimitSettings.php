@@ -11,7 +11,7 @@ use ShieldX\Core\RequestCache;
 /**
  * @phpstan-type NormalizedRateSettings array{
  *     request_rate_enabled:bool, request_rate_mode:string, request_limit:int, request_window_seconds:int,
- *     burst_limit:int, burst_window_seconds:int, login_protection_enabled:bool, login_failure_limit:int,
+ *     burst_limit:int, burst_window_seconds:int, limit_cart_refreshes_early:bool, login_protection_enabled:bool, login_failure_limit:int,
  *     login_window_seconds:int, login_lockout_seconds:int,
  *     endpoint_profiles:array<string,array{enabled:bool,mode:string,limit:int,window_seconds:int,burst_limit:int,burst_window_seconds:int}>
  * }
@@ -93,6 +93,12 @@ final class RateLimitSettings
     public function burstWindowSeconds(): int
     {
         return $this->settings['burst_window_seconds'];
+    }
+
+    /** Whether background cart refreshes stop before the sustained limit, so that pages can still use the rest. */
+    public function limitsCartRefreshesEarly(): bool
+    {
+        return $this->settings['limit_cart_refreshes_early'];
     }
 
     public function loginProtectionEnabled(): bool
@@ -256,6 +262,7 @@ final class RateLimitSettings
             'request_window_seconds' => self::boundedInt($settings['request_window_seconds'] ?? 60, 10, 3600),
             'burst_limit' => self::boundedInt($settings['burst_limit'] ?? 40, 5, 1000),
             'burst_window_seconds' => self::boundedInt($settings['burst_window_seconds'] ?? 10, 5, 300),
+            'limit_cart_refreshes_early' => self::toBool($settings['limit_cart_refreshes_early'] ?? false),
             'login_protection_enabled' => array_key_exists('login_protection_enabled', $settings)
                 ? self::toBool($settings['login_protection_enabled'])
                 : true,

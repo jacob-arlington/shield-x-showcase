@@ -53,7 +53,8 @@ final class FilesystemAdapter
             ];
         }
 
-        $ok = (bool) $filesystem->chmod($path, $mode, false);
+        // WordPress 7.0 can report success for a read-only file without changing it.
+        $ok = (bool) $filesystem->chmod($path, $mode, false) && self::settleMode($path, $mode, $root);
         clearstatcache(false, $path);
 
         if ($ok) {
@@ -89,6 +90,32 @@ final class FilesystemAdapter
         return strpos($path . '/', $root . '/') === 0;
     }
 
+    /**
+     * Read the real mode after a WordPress filesystem call and repair it when
+     * WordPress left it unchanged. The host may drop setuid, setgid or sticky
+     * bits, so only the access bits decide whether the change worked.
+     */
+    private static function settleMode(string $path, int $mode, string $root): bool
+    {
+        if (self::modeDifference($path, $mode, 07777) !== 0) {
+            self::nativeChmod($path, $mode, $root);
+        }
+
+        return self::modeDifference($path, $mode, 0777) === 0;
+    }
+
+    private static function modeDifference(string $path, int $mode, int $bits): int
+    {
+        clearstatcache(true, $path);
+        if (DIRECTORY_SEPARATOR === '\\') {
+            // Windows stores only the read-only flag, and only for files.
+            $bits = is_dir($path) ? 0 : 0200;
+        }
+        $current = @fileperms($path);
+
+        return $current === false ? $bits | 1 : ($current ^ $mode) & $bits;
+    }
+
     public static function nativeChmod(string $path, int $mode, string $root = ''): bool
     {
         if ($mode <= 0 || !self::permissionChangeAllowed($path, $root)) {
@@ -122,6 +149,9 @@ final class FilesystemAdapter
         }
 
         $ok = (bool) $filesystem->put_contents($path, $contents, $mode > 0 ? $mode : false);
+        if ($ok && $mode > 0) {
+            self::settleMode($path, $mode, '');
+        }
         clearstatcache(false, $path);
 
         if ($ok) {
@@ -162,6 +192,9 @@ final class FilesystemAdapter
         }
 
         $ok = (bool) $filesystem->copy($source, $destination, true, $mode > 0 ? $mode : false);
+        if ($ok && $mode > 0) {
+            self::settleMode($destination, $mode, '');
+        }
         clearstatcache(false, $destination);
 
         if ($ok) {

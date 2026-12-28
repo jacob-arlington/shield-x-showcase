@@ -91,6 +91,16 @@ try {
     $check(substr_count($installed, '[E=noabort:1]') === 2 && strpos($installed, '(load-styles|load-scripts)') !== false,
         'Unexpected rule scope.');
     $check($prepare() && file_get_contents($admin) === $installed, 'Repeated setup changed managed rules.');
+    // An earlier release may have written these rules with other line endings.
+    $linux = file_get_contents($root);
+    foreach ([[$root, $linux], [$admin, $installed]] as [$file, $text]) {
+        file_put_contents($file, preg_replace_callback('/# BEGIN SHIELD-X (?:admin )?plugin updates.*?# END [^\n]*\n/s', static function (array $match): string {
+            return str_replace("\n", "\r\n", $match[0]);
+        }, $text));
+    }
+    $windows = [file_get_contents($root), file_get_contents($admin)];
+    $check($windows[0] !== $linux && $windows[1] !== $installed, 'Line endings were not changed.');
+    $check($prepare() && [file_get_contents($root), file_get_contents($admin)] === $windows, 'Rules with other line endings were not recognised.');
     PluginUpdateProtection::remove();
     $check(!file_exists($admin) && file_get_contents($root) === $original, 'Created file not removed.');
     $mode = 'concurrent';

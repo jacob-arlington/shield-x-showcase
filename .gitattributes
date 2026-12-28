@@ -1,3 +1,8 @@
+# Shipped text always has LF. Rules inside these files are compared byte for byte with files on a site,
+# and a release is packed from this checkout. More exact rules below still apply.
+/src/plugin/** text=auto eol=lf
+/docker/extensions-plugin/** text=auto eol=lf
+
 # The release checks compare these root and plugin notices byte for byte.
 /LICENSE text eol=lf
 /THIRD_PARTY.txt text eol=lf

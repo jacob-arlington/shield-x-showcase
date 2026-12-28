@@ -1190,8 +1190,27 @@ final class Lockdown
         }
         $path = strtolower(RequestPath::decodeTwice($path !== '' ? $path : $uri));
         $path = preg_replace('/[\x00-\x1F\x7F]+/', '', $path) ?: '';
-        $path = RequestPath::stripExecutablePathInfo($path);
+        $paths = array_merge(
+            [RequestPath::stripExecutablePathInfo($path)],
+            RequestPath::scriptPaths($uri !== '' ? $uri : $path, (string) ($request['script'] ?? ''))
+        );
 
+        // An allowed folder counts only when every reading of the address stays outside the blocked folders.
+        $allowed = ['action' => 'allow'];
+        foreach (array_unique($paths) as $candidate) {
+            $decision = $this->assessPath($candidate);
+            if ($decision['action'] === 'block') {
+                return $decision;
+            }
+            $allowed = isset($decision['reason']) ? $decision : $allowed;
+        }
+
+        return $allowed;
+    }
+
+    /** @return array<string,mixed> */
+    private function assessPath(string $path): array
+    {
         if (!empty($this->settings->policy()['directory_index_off']) && $this->isDirectCoreAccess($path)) {
             return [
                 'action' => 'block',
@@ -4245,7 +4264,7 @@ HTACCESS;
 HTACCESS;
         }
 
-        return Hardening::allowNetworkFileHandler(implode("\n\n", $parts));
+        return Hardening::currentRootRules(Hardening::allowNetworkFileHandler(implode("\n\n", $parts)));
     }
 
     /** Read-only mode for a path: the current mode without write access, never wider. */
@@ -4283,6 +4302,7 @@ HTACCESS;
 
     private function blockIsEffective(string $contents, string $marker, string $block): bool
     {
+        [$contents, $block] = str_replace("\r\n", "\n", [$contents, $block]);
         $position = strpos($contents, $block);
         $offset = $marker === self::ROOT_MARKER ? Hardening::rootRulesOffset($contents) : null;
 
@@ -4552,7 +4572,7 @@ HTACCESS;
 
     private function markedBlock(string $marker, string $body): string
     {
-        return '# BEGIN ' . $marker . "\n" . trim($body) . "\n# END " . $marker;
+        return '# BEGIN ' . $marker . "\n" . trim(str_replace("\r\n", "\n", $body)) . "\n# END " . $marker;
     }
 
     private function fileHasMarker(string $path, string $marker): bool

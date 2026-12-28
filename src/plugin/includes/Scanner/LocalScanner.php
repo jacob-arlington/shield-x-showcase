@@ -15,6 +15,7 @@ use ShieldX\Storage\DurableJobStore;
 use ShieldX\Storage\FileStorage;
 use ShieldX\Storage\ResumableJobStore;
 use ShieldX\Storage\ScanResultStore;
+use ShieldX\Support\StageTiming;
 use ShieldX\Support\WordPressPaths;
 
 final class LocalScanner
@@ -308,7 +309,8 @@ final class LocalScanner
                 'unreadable_directories' => $discovery['unreadable_directories'],
                 'files_total' => count($files),
                 'files_scanned' => $filesScanned,
-                'files_skipped' => $filesSkipped + (int) ($discovery['excluded'] ?? 0),
+                'files_skipped' => $filesSkipped,
+                'files_excluded' => (int) ($discovery['excluded'] ?? 0),
                 'files_new' => $filesNew,
                 'files_changed' => $filesChanged,
                 'files_hash_checked' => $filesHashChecked,
@@ -349,7 +351,8 @@ final class LocalScanner
                 'truncated' => !empty($discovery['truncated']),
                 'files_total' => count($files),
                 'files_scanned' => $filesScanned,
-                'files_skipped' => $filesSkipped + (int) ($discovery['excluded'] ?? 0),
+                'files_skipped' => $filesSkipped,
+                'files_excluded' => (int) ($discovery['excluded'] ?? 0),
                 'files_new' => $filesNew,
                 'files_changed' => $filesChanged,
                 'files_hash_checked' => $filesHashChecked,
@@ -482,9 +485,11 @@ final class LocalScanner
             ];
         }
 
+        $stage = StageTiming::enter('batch');
         try {
             return $this->runLockedProgressiveScanBatch($scanId, $batchFiles, $maxSeconds, $databaseSeconds);
         } finally {
+            StageTiming::leave($stage);
             $this->packageAttempts = null;
             $this->scanResults = null;
             flock($lock, LOCK_UN);
@@ -547,7 +552,9 @@ final class LocalScanner
             $job['aggregate'] = $this->archiveProgressiveAggregate((array) ($job['aggregate'] ?? []));
             $job['results_external'] = true;
             if (!empty($job['discovery_pending'])) {
-                $job = $this->continueDiscovery($job, $started + max(0.1, $maxSeconds - 0.35));
+                $job = StageTiming::run('discovery', function () use ($job, $started, $maxSeconds): array {
+                    return $this->continueDiscovery($job, $started + max(0.1, $maxSeconds - 0.35));
+                });
                 if (!empty($job['discovery_pending'])) {
                     $job['shadow_copies_skipped'] = $this->shadowCopiesSkipped;
                     $job['batches'] = (int) ($job['batches'] ?? 0) + 1;
@@ -593,6 +600,7 @@ final class LocalScanner
                     throw new \RuntimeException('Scan queue ended before all expected files were read.');
                 }
 
+                $stage = StageTiming::enter('files');
                 try {
                     $batch = $shadowMode
                         ? $this->processShadowFileBatch($chunk, (string) $job['scan_id'], (string) ($job['scan_started_at'] ?? gmdate('c')))
@@ -603,6 +611,8 @@ final class LocalScanner
                         throw new \RuntimeException('The scan queue could not be rewound after shadow index contention.', 0, $error);
                     }
                     break;
+                } finally {
+                    StageTiming::leave($stage);
                 }
                 $aggregate = $this->mergeProgressiveAggregate($aggregate, $batch);
                 $inputProcessed = max(0, min(count($chunk), (int) ($batch['input_processed'] ?? count($chunk))));
@@ -674,7 +684,9 @@ final class LocalScanner
                         ? min($started + $maxSeconds, microtime(true) + $databaseSeconds) - self::CHECKPOINT_RESERVE_SECONDS
                         : $started + $maxSeconds;
                     while (true) {
-                        $databaseStep = $databaseEngine->step($databaseState, ProgressiveDatabaseScanner::BATCH_SIZE, $databaseDeadline);
+                        $databaseStep = StageTiming::run('database', static function () use ($databaseEngine, $databaseState, $databaseDeadline): array {
+                            return $databaseEngine->step($databaseState, ProgressiveDatabaseScanner::BATCH_SIZE, $databaseDeadline);
+                        });
                         $databaseState = $databaseStep['state'];
                         $databaseStatus = (string) ($databaseState['status'] ?? 'failed');
                         if ($databaseStatus === 'failed') {
@@ -708,6 +720,8 @@ final class LocalScanner
             $this->noteUnsavedWork($job);
 
             if ($cursor >= $total && !empty($job['database_done'])) {
+                // The end of the batch closes this stage.
+                StageTiming::enter('finish');
                 $resolution = $this->repository->resolveScannerIssuesFromResults(
                     $this->scanResults,
                     array_merge((array) ($job['completed_database_prefixes'] ?? []), $this->emptyBackupPrefixes($job)),
@@ -856,6 +870,7 @@ final class LocalScanner
         $job['batches'] = (int) ($job['batches'] ?? 0) + 1;
         $job['updated_at'] = gmdate('c');
         $this->writeScanJob($job);
+        $stage = StageTiming::enter('package_download');
         try {
             if ($core) {
                 $this->coreVerifier->prepareRelease();
@@ -865,6 +880,8 @@ final class LocalScanner
         } catch (\Throwable $error) {
             // Without the package its files are scanned by content and reported as not verified.
             unset($error);
+        } finally {
+            StageTiming::leave($stage);
         }
         // An answer, good or bad, is final for this scan. Only a stopped request may try once more.
         $job['package_attempts'][$key] = self::PACKAGE_ATTEMPTS;
@@ -897,6 +914,15 @@ final class LocalScanner
         $this->wantedPackage = ['key' => $key, 'path' => $path];
 
         return true;
+    }
+
+    /** Changes each time a scan saves its place. Empty when there is no saved scan with this ID. */
+    public function progressMark(string $scanId): string
+    {
+        $path = preg_match('/^[a-f0-9]{32}$/D', $scanId) === 1 ? $this->scanJobPath($scanId) : '';
+        $mark = $path !== '' && is_file($path) ? hash_file('sha256', $path) : '';
+
+        return is_string($mark) ? $mark : '';
     }
 
     /** Free the shadow index after the last batch of a scheduled run. Later jobs of the same process need the memory. */
@@ -1003,6 +1029,24 @@ final class LocalScanner
         $summary = $this->repository->summary();
         $summary['available'] = $summary['available'] ?? $this->repository->available();
         $summary['scopes'] = $this->availableScopes($withScopeCounts);
+
+        return $summary;
+    }
+
+    /**
+     * Summary for the status address and WP-CLI. Counting the files of a large site can take longer than the caller
+     * waits, so the counts stay in the answer as null, which means unknown. The last scan has the real numbers.
+     *
+     * @return array<string,mixed>
+     */
+    public function statusSummary(): array
+    {
+        $summary = $this->summary(false);
+        foreach ($summary['scopes'] as $index => $scope) {
+            $summary['scopes'][$index] += empty($scope['database'])
+                ? ['file_count' => null, 'count_truncated' => null]
+                : ['file_count' => 0, 'count_label' => 'Database checks'];
+        }
 
         return $summary;
     }
@@ -1745,6 +1789,7 @@ final class LocalScanner
             return false;
         }
 
+        $stage = StageTiming::enter('official_check');
         try {
             return $this->coreVerifier->isOfficialCoreMatch(
                 $path,
@@ -1754,6 +1799,8 @@ final class LocalScanner
             $this->coreVerificationUnavailable = true;
 
             return false;
+        } finally {
+            StageTiming::leave($stage);
         }
     }
 
@@ -1771,6 +1818,7 @@ final class LocalScanner
             return false;
         }
 
+        $stage = StageTiming::enter('official_check');
         try {
             return $this->pluginVerifier->isOfficialPluginMatch(
                 $path,
@@ -1778,6 +1826,8 @@ final class LocalScanner
             );
         } catch (\Throwable $error) {
             return false;
+        } finally {
+            StageTiming::leave($stage);
         }
     }
 
@@ -2235,7 +2285,9 @@ final class LocalScanner
                         }
                     }
                     if ($precheck) {
-                        $queue = $this->prepareProgressiveFileQueue($group);
+                        $queue = StageTiming::run('unchanged_check', function () use ($group): array {
+                            return $this->prepareProgressiveFileQueue($group);
+                        });
                         $group = $queue['files'];
                         $state['skipped'] += $queue['files_prechecked_skipped'];
                         $state['records'] += $queue['baseline_records_loaded'];
@@ -2268,7 +2320,7 @@ final class LocalScanner
         }
 
         $aggregate = isset($job['aggregate']) && is_array($job['aggregate']) ? $job['aggregate'] : $this->emptyProgressiveAggregate();
-        $aggregate['files_skipped'] = $state['skipped'] + $state['excluded'];
+        $aggregate['files_skipped'] = $state['skipped'];
         $aggregate['baseline_records_loaded'] = $state['records'];
         $aggregate['active_issue_paths_loaded'] = $state['active'];
 
@@ -2281,6 +2333,8 @@ final class LocalScanner
         $job['files_byte_offset'] = 0;
         $job['files_total'] = $state['queued'];
         $job['files_discovered'] = $state['found_count'] - $state['excluded'];
+        // These files are not part of the total, so they are not counted as skipped.
+        $job['files_excluded'] = $state['excluded'];
         $job['files_prechecked_skipped'] = $state['skipped'];
         $job['cursor'] = 0;
         $job['aggregate'] = $aggregate;
@@ -2643,6 +2697,7 @@ final class LocalScanner
             $streamComplete = true;
             $stored = true;
             $outOfTime = false;
+            $stage = StageTiming::enter('rules');
             if (!empty($payload['content_stream']) && method_exists($this->engine, 'evaluateFileStreamProgress')) {
                 $saved = $streamOffsets[$path] ?? [];
                 $valid = ($saved['hash'] ?? '') === $hash && ($saved['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION;
@@ -2652,6 +2707,7 @@ final class LocalScanner
                 $payload['scan_indicators'] = $valid ? (array) ($saved['scan_indicators'] ?? []) : [];
                 $stream = $this->engine->evaluateFileStreamProgress($payload, $deadline, $streamOffset);
                 if (!empty($stream['read_failed'])) {
+                    StageTiming::leave($stage);
                     $filesSkipped++;
                     $addFileBytes($file);
                     $inputProcessed = $fileIndex + 1;
@@ -2677,6 +2733,7 @@ final class LocalScanner
             } else {
                 $evaluatedIssues = $this->engine->evaluateFile($payload);
             }
+            StageTiming::leave($stage);
             $outOfTime = $outOfTime || $this->engine->ranOutOfTime();
             foreach ($evaluatedIssues as $issue) {
                 $issue['content_hash'] = $hash;
@@ -3158,6 +3215,14 @@ final class LocalScanner
             $this->repository->resolveScannerIssuesForInspectedPaths($activeThreatIds, $inspectedPaths);
         }
         $this->repository->resolveScannerIssuesForInspectedPaths([], $this->engine->retiredFalsePositivePaths());
+        if ($this->shadowCopies) {
+            try {
+                StageTiming::run('shadow_copies', [$this->shadowCopies, 'mergeScanChanges']);
+            } catch (\Throwable $error) {
+                // The changes stay saved next to the index, so the scan result is complete.
+                \ShieldX\Support\ErrorLog::write('SHIELD-X could not merge the shadow index changes: ' . $error->getMessage());
+            }
+        }
 
         $filesTotal = (int) ($job['files_discovered'] ?? $job['files_total'] ?? 0);
         $filesScanned = (int) ($aggregate['files_scanned'] ?? 0);
@@ -3183,6 +3248,7 @@ final class LocalScanner
             'files_total' => $filesTotal,
             'files_scanned' => $filesScanned,
             'files_skipped' => (int) ($aggregate['files_skipped'] ?? 0),
+            'files_excluded' => (int) ($job['files_excluded'] ?? 0),
             'files_new' => (int) ($aggregate['files_new'] ?? 0),
             'files_changed' => (int) ($aggregate['files_changed'] ?? 0),
             'files_hash_checked' => (int) ($aggregate['files_hash_checked'] ?? 0),
@@ -3818,6 +3884,16 @@ final class LocalScanner
      */
     private function writeScanJob(array $job): void
     {
+        StageTiming::run('checkpoint', function () use ($job): void {
+            $this->storeScanJob($job);
+        });
+    }
+
+    /**
+     * @param array<string,mixed> $job
+     */
+    private function storeScanJob(array $job): void
+    {
         $scanId = (string) ($job['scan_id'] ?? '');
         $path = $this->scanJobPath($scanId, true);
         if ($path === '') {
@@ -3890,8 +3966,8 @@ final class LocalScanner
     }
 
     /**
-     * One index file lists every shadow copy and is read whole, which takes about ten times its size. A malware
-     * scan must finish on a site where that does not fit, so it then works without new shadow copies.
+     * One index file lists every shadow copy. A malware scan must finish on a site where it does not fit in memory,
+     * so it then works without new shadow copies.
      */
     private function shadowIndexFits(): bool
     {
@@ -3904,6 +3980,10 @@ final class LocalScanner
         clearstatcache(true, $index);
         $size = is_file($index) ? (int) filesize($index) : 0;
 
+        // With single entries only their places are in memory, about a sixth of the file size, and a few pieces of the file.
+        if ($this->memoryBeforeShadows + (int) ($size / 4) + 12582912 < $limit && $this->shadowCopies->readsSingleEntries()) {
+            return true;
+        }
         // The packed index needs about 1.7 times its file size, writing included. The spare room is for the entries that
         // one batch adds. A small index needs less of it.
         return $this->memoryBeforeShadows + $size * 3 + min(16777216, 5242880 + $size * 10) < $limit;
@@ -4006,7 +4086,7 @@ final class LocalScanner
             return false;
         }
 
-        $this->shadowCopies->beginIndexBatch();
+        StageTiming::run('shadow_copies', [$this->shadowCopies, 'beginScanBatch']);
 
         return true;
     }
@@ -4014,7 +4094,7 @@ final class LocalScanner
     private function commitShadowIndexBatch(bool $started): void
     {
         if ($started && $this->shadowCopies) {
-            $this->shadowCopies->commitIndexBatch();
+            StageTiming::run('shadow_copies', [$this->shadowCopies, 'commitIndexBatch']);
         }
     }
 
@@ -4033,7 +4113,10 @@ final class LocalScanner
             return false;
         }
 
-        if (!$this->shadowCopies->needsTrustedCopy($path, $hash)) {
+        $needed = StageTiming::run('shadow_copies', function () use ($path, $hash): bool {
+            return $this->shadowCopies->needsTrustedCopy($path, $hash);
+        });
+        if (!$needed) {
             return false;
         }
         if ($openFinding) {
@@ -4041,7 +4124,9 @@ final class LocalScanner
             return false;
         }
 
-        $result = $this->shadowCopies->ensureTrusted($path, $absolutePath, $hash, $metadata);
+        $result = StageTiming::run('shadow_copies', function () use ($path, $absolutePath, $hash, $metadata): array {
+            return $this->shadowCopies->ensureTrusted($path, $absolutePath, $hash, $metadata);
+        });
         if (empty($result['ok']) && $this->shadowGap() !== []) {
             $this->noteShadowGap();
         }

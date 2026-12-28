@@ -369,11 +369,14 @@ final class WafSettings
         }
 
         $base = self::pluginsBasePath();
+        $script = (string) ($request['script'] ?? '');
         foreach ($this->pluginWhitelist() as $slug) {
             $pluginDirectory = $base . '/' . $slug . '/';
             $singleFilePlugin = $base . '/' . $slug . '.php';
 
-            if (strpos($path, $pluginDirectory) === 0 || $path === $singleFilePlugin) {
+            // The file that really runs must belong to the plugin too. WordPress itself answers an address without a file.
+            if ((strpos($path, $pluginDirectory) === 0 || $path === $singleFilePlugin)
+                && ($script === '' || strpos($script, $pluginDirectory) === 0 || $script === $singleFilePlugin)) {
                 return $slug;
             }
         }

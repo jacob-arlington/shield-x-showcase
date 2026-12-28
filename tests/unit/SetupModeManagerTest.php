@@ -38,6 +38,81 @@ final class SetupModeManagerTest extends TestCase
     }
 
     /**
+     * Issue 1451: a missing setting can take its value from another setting. The profile must still be saved, and undone.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testIssue1451ProfilesCanBeAppliedToOlderHardeningSettings(): void
+    {
+        defined('ARRAY_A') || define('ARRAY_A', 'ARRAY_A');
+        $name = HardeningSettings::OPTION_NAME;
+        $GLOBALS['wpdb'] = new class {
+            public $prefix = 'wp_';
+            public $options = 'wp_options';
+            public $last_error = '';
+
+            public function prepare($sql, ...$names)
+            {
+                return $names;
+            }
+
+            public function get_results($names, $format)
+            {
+                $value = get_option($names[0], null);
+                return $value === null ? [] : [['option_name' => $names[0], 'option_value' => serialize($value), 'autoload' => 'no']];
+            }
+        };
+        $updates = new \ReflectionMethod(SetupModeManager::class, 'hardeningUpdates');
+        if (PHP_VERSION_ID < 80100) {
+            $updates->setAccessible(true);
+        }
+        $older = [
+            'no saved option' => null,
+            '1.0.x' => ['hide_wordpress_signature' => true, 'security_headers_enabled' => true, 'hsts_enabled' => false, 'disable_file_edit' => true, 'admin_gate_enabled' => false, 'admin_gate_key' => 'my-door'],
+            '2.0.x' => ['block_xmlrpc' => false, 'block_author_scans' => false, 'admin_gate_enabled' => true, 'admin_gate_key' => 'my-door'],
+            '2.0.x with author protection' => ['block_author_scans' => true, 'admin_gate_key' => 'my-door'],
+            'ignored Jetpack choice' => ['block_xmlrpc' => false, 'allow_jetpack_xmlrpc' => true, 'block_author_scans' => false, 'admin_gate_key' => 'my-door'],
+        ];
+        foreach ($older as $label => $raw) {
+            foreach (['normal', 'extreme', 'panic'] as $mode) {
+                delete_option($name);
+                if ($raw !== null) {
+                    update_option($name, $raw, false);
+                }
+                RequestCache::clear();
+                $current = HardeningSettings::fromWordPress();
+                $desired = new HardeningSettings($updates->invoke(new SetupModeManager(), $current, SetupModeManager::profile($mode)['settings']));
+                $plan = \ShieldX\Maintenance\HardeningOptionChange::plan($current, $desired);
+                $stored = unserialize(base64_decode($plan['after']['value']), ['allowed_classes' => false]);
+                $stored += ['admin_gate_key' => $desired->adminGateKey()];
+                self::assertSame($desired->all(), (new HardeningSettings($stored))->all(), $label . ' ' . $mode);
+                self::assertSame($current->blockUserEnumeration(), (new HardeningSettings($stored))->blockUserEnumeration(), $label);
+
+                // The undo knows every written field, so it takes them all away again.
+                $undone = $stored;
+                foreach ($plan['scope']['fields'] as $field) {
+                    if (count($field['path']) > 1) {
+                        continue;
+                    }
+                    unset($undone[$field['path'][0]]);
+                    if ($field['before']['exists']) {
+                        $undone[$field['path'][0]] = $field['before']['value'];
+                    }
+                }
+                self::assertSame($current->blockUserEnumeration(), (new HardeningSettings($undone))->blockUserEnumeration(), $label);
+                self::assertSame(array_key_exists('block_user_enumeration', (array) $raw), array_key_exists('block_user_enumeration', $undone), $label);
+            }
+        }
+        // Turning author protection off alone keeps the other protection.
+        update_option($name, ['block_author_scans' => true, 'admin_gate_key' => 'my-door'], false);
+        RequestCache::clear();
+        $current = HardeningSettings::fromWordPress();
+        $plan = \ShieldX\Maintenance\HardeningOptionChange::plan($current, new HardeningSettings(array_replace($current->all(), ['block_author_scans' => false])));
+        self::assertSame(['block_author_scans', 'block_user_enumeration'], ScopedOptionChange::paths($plan['scope']));
+    }
+
+    /**
      * Issue 1434: a finished scan must not stop a Setup profile, and its history does not belong to the saved change.
      *
      * @runInSeparateProcess
@@ -275,6 +350,19 @@ final class SetupModeManagerTest extends TestCase
         RequestCache::clear();
         $preview = (new SetupModeManager())->preview('extreme');
         self::assertStringContainsString('85 / 25s to 25 / 10s', implode(' ', $preview['will_change']['Rate Limiting']));
+    }
+
+    public function testModesKeepTheCartRefreshSwitch(): void
+    {
+        foreach ([true, false] as $on) {
+            update_option(RateLimitSettings::OPTION_NAME, ['limit_cart_refreshes_early' => $on, 'request_limit' => 120]);
+            RequestCache::clear();
+            $state = (new SetupModeManager())->apply('extreme', ['create_restore_point' => false]);
+            self::assertContains('Rate Limiting', $state['managed_areas']);
+            RequestCache::clear();
+            self::assertSame(90, RateLimitSettings::fromWordPress()->requestLimit());
+            self::assertSame($on, RateLimitSettings::fromWordPress()->limitsCartRefreshesEarly());
+        }
     }
 
     public function testRefusedSettingsAreExcludedFromManagedAreas(): void

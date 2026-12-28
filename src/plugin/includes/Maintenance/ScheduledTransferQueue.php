@@ -274,7 +274,10 @@ final class ScheduledTransferQueue
             return ['status' => 'skipped', 'reason' => 'drive_disabled'];
         }
         $destination = self::destination();
-        foreach ($state['pending'] ?? [] as $id => $item) {
+        $pending = $state['pending'] ?? [];
+        // The names start with the time, so a parent goes before the points that need it.
+        ksort($pending, SORT_STRING);
+        foreach ($pending as $id => $item) {
             if (!is_array($item) || self::damaged($item)) {
                 continue;
             }
@@ -315,6 +318,13 @@ final class ScheduledTransferQueue
                 // Commit verification with the queue removal. An older transfer cannot replace this proof.
                 if (self::matchesRun($hook, (string) $id, self::lastRun($hook))) {
                     $state['verified_run_id'] = (string) $id;
+                }
+                foreach ($state['pending'] as $child => $waiting) {
+                    // Its parent may be this one. Do not let it wait for a retry that can be hours away.
+                    if (is_array($waiting) && !self::damaged($waiting) && !self::blocked($waiting)
+                        && filter_var($waiting['waiting_for_parent'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+                        $state['pending'][$child] = ['attempts' => 0, 'due' => time()] + $waiting;
+                    }
                 }
                 $result['status'] = 'completed';
             } elseif (self::blocked($result, 'transfer_blocked')) {

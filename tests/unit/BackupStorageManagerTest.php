@@ -1269,6 +1269,112 @@ namespace ShieldX\Tests {
             self::assertSame([], glob(dirname($path) . '/*-shieldx-db-download.tmp'));
         }
 
+        public static function driveOutages(): array
+        {
+            return [
+                'sign-in revoked' => ['signin', 'Token has been expired or revoked.'],
+                'Drive full' => ['quota', "The user's Drive storage quota has been exceeded."],
+                'Google down' => ['down', 'Backend Error'],
+            ];
+        }
+
+        /**
+         * Issues 1449 and 1466: ten scheduled runs during an outage keep one chain, show the real reason,
+         * and are uploaded oldest first when Drive returns.
+         *
+         * @dataProvider driveOutages
+         */
+        public function testTenRunsDuringADriveOutageKeepOneChainAndUploadInOrder(string $outage, string $reason): void
+        {
+            BackupStorageSettings::fromWordPress()->save(['mode' => 'both']);
+            $google = GoogleDriveSettings::fromWordPress();
+            self::assertTrue($google->saveConnected('fixture', 'a@example.test', 'root-folder'));
+            $storage = new FileStorage($this->baseDir);
+            $http = $this->fakeGoogleHttp();
+            $active = '';
+            $gone = '';
+            $answer = static function (int $code, string $reason, string $message): array {
+                return ['code' => $code, 'body' => json_encode(['error' => ['code' => $code, 'message' => $message, 'errors' => [['reason' => $reason]]]])];
+            };
+            $client = static function (string $method, string $url, array $args) use ($http, $answer, &$active, &$gone, $reason): array {
+                if ($active === 'signin') {
+                    return strpos($url, '/token') !== false ? ['code' => 400, 'body' => json_encode(['error' => 'invalid_grant', 'error_description' => $reason])]
+                        : $answer(401, 'authError', $reason);
+                }
+                if ($active === 'down' || ($active === 'quota' && $method !== 'GET' && strpos($url, '/upload/') !== false)) {
+                    return $answer($active === 'down' ? 500 : 403, $active === 'down' ? 'backendError' : 'storageQuotaExceeded', $reason);
+                }
+                if ($gone !== '' && strpos($url, '/files/' . $gone . '?') !== false) {
+                    return $answer(404, 'notFound', 'File not found.');
+                }
+                return $http($method, $url, $args);
+            };
+            $hook = \ShieldX\Maintenance\ScheduledRestorePointRunner::HOOK;
+            $manager = static function () use ($storage, $client): BackupStorageManager {
+                $google = GoogleDriveSettings::fromWordPress();
+                return new BackupStorageManager($storage, BackupStorageSettings::fromWordPress(), $google, new GoogleDriveClient($google, $client));
+            };
+            $destination = ScheduledTransferQueue::destination();
+            $points = [];
+            $id = static function (int $number): string {
+                return sprintf('restore-20260628-01%02d03-%032x', $number, 100 - $number);
+            };
+            $deliver = static function (string $point) use ($manager, $destination, &$points): array {
+                return $manager()->deliverScheduled($point, $points[$point], $destination);
+            };
+            $points[$id(0)] = $this->partsPoint($storage, $id(0), 1, '', false);
+            self::assertSame('uploaded', $deliver($id(0))['remote_status']);
+            self::assertTrue($manager()->scheduledBaseAvailable($id(0)));
+
+            $active = $outage;
+            for ($run = 1; $run <= 10; ++$run) {
+                self::assertTrue($manager()->scheduledBaseAvailable($id($run - 1)), 'Run ' . $run . ' keeps its baseline.');
+                self::assertTrue($manager()->newPointCanUseBase($id($run - 1)));
+                $points[$id($run)] = $this->partsPoint($storage, $id($run), 1, $id($run - 1), false);
+                $result = $deliver($id($run));
+                self::assertNotSame('uploaded', $result['remote_status']);
+                self::assertStringContainsString($reason, $result['storage_message'], 'Run ' . $run);
+                self::assertStringContainsString($reason, GoogleDriveSettings::fromWordPress()->all()['last_error']);
+                self::assertTrue(ScheduledTransferQueue::captured($hook, $id($run), $result));
+            }
+            self::assertCount(10, ScheduledTransferQueue::pending($hook));
+
+            // Drive returns. Only the first point is due. A failed retry of 2.8.4 can have moved it to the end of the queue.
+            $active = '';
+            $queue = get_option($hook . '_transfers');
+            $first = ['due' => time() - 1] + $queue['pending'][$id(1)];
+            unset($queue['pending'][$id(1)]);
+            $queue['pending'][$id(1)] = $first;
+            foreach ($queue['pending'] as $point => $item) {
+                $queue['pending'][$point]['due'] = $point === $id(1) ? time() - 1 : time() + 20000;
+            }
+            update_option($hook . '_transfers', $queue, false);
+            $sent = [];
+            for ($run = 1; $run <= 10; ++$run) {
+                $result = ScheduledTransferQueue::retry($hook, $deliver, '', true);
+                self::assertSame('completed', $result['status'], $result['message'] ?? '');
+                $sent[] = $result['restore_id'];
+            }
+            self::assertSame(array_map($id, range(1, 10)), $sent);
+            self::assertSame([], ScheduledTransferQueue::pending($hook));
+            self::assertSame('', GoogleDriveSettings::fromWordPress()->all()['last_error']);
+
+            // A parent that Drive confirms as deleted is still reported as such, and the next run is a full copy.
+            $files = $this->driveCatalog($storage)['restore_points'][$id(10)];
+            $gone = (string) ($files['archive_google_file_id'] ?: $files['files'][0]['google_file_id']);
+            $points[$id(11)] = $this->partsPoint($storage, $id(11), 1, $id(10), false);
+            $result = $deliver($id(11));
+            self::assertStringContainsString('incremental parent could not be verified', $result['storage_message']);
+            self::assertTrue($result['waiting_for_parent']);
+            self::assertTrue(ScheduledTransferQueue::captured($hook, $id(11), $result));
+            self::assertFalse($manager()->scheduledBaseAvailable($id(11)));
+
+            delete_transient('shieldx_unsendable_' . $id(11));
+            foreach ([$hook . '_transfers', BackupStorageSettings::OPTION_NAME, GoogleDriveSettings::OPTION_NAME] as $option) {
+                delete_option($option);
+            }
+        }
+
         public function testSynchronousUploadKeepsParentOfNewIncrementalPoint(): void
         {
             $storage = new FileStorage($this->baseDir);

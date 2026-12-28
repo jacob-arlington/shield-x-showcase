@@ -1269,5 +1269,69 @@ namespace ShieldX\Tests {
                 self::assertSame(1 + $known, $peers);
             }
         }
+
+        /**
+         * Issue 1447: one site's switch must not remove the second factor of a network administrator.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1447NetworkAdministratorKeepsTwoFactorOnEverySite(): void
+        {
+            eval('namespace {
+                function is_multisite() { return true; }
+                function is_main_site() { return true; }
+                function is_super_admin($id = false) { return ($id === false ? $GLOBALS["shieldx_test_current_user_id"] : $id) === 7; }
+            }');
+            $GLOBALS['shieldx_test_filter_callbacks'] = [];
+            $GLOBALS['shieldx_test_action_callbacks'] = [];
+            $security = new LoginSecurity(new LoginSecuritySettings(['enabled' => false]));
+            $security->boot();
+            self::assertArrayHasKey('authenticate', $GLOBALS['shieldx_test_filter_callbacks']);
+            self::assertArrayHasKey('login_form', $GLOBALS['shieldx_test_action_callbacks']);
+            self::assertArrayNotHasKey('admin_notices', $GLOBALS['shieldx_test_action_callbacks']);
+
+            $networkAdmin = get_userdata(7);
+            $_POST = [];
+            self::assertSame('shieldx_2fa_prompt', $security->enforceTwoFactor($networkAdmin, 'admin', 'password')->get_error_code());
+            self::assertFalse($security->applicationPasswordsAvailableForUser(true, $networkAdmin));
+            $_POST['shieldx_totp_code'] = TwoFactor::totp('JBSWY3DPEHPK3PXP');
+            self::assertSame($networkAdmin, $security->enforceTwoFactor($networkAdmin, 'admin', 'password'));
+
+            // The switch still counts for everybody else, and for a network administrator without 2FA.
+            $_POST = [];
+            $GLOBALS['shieldx_test_user_meta'][9] = ['shieldx_2fa_enabled' => '1'];
+            self::assertSame(get_userdata(9), $security->enforceTwoFactor(get_userdata(9), 'magic', 'password'));
+            self::assertTrue($security->applicationPasswordsAvailableForUser(true, get_userdata(9)));
+            $GLOBALS['shieldx_test_user_meta'][7] = [];
+            self::assertSame($networkAdmin, $security->enforceTwoFactor($networkAdmin, 'admin', 'password'));
+        }
+
+        /**
+         * Issue 1447: a site administrator can send recovery tokens to the own mailbox. Such a token is not the second
+         * factor of a network administrator. A token that a network administrator sent still works.
+         *
+         * @runInSeparateProcess
+         * @preserveGlobalState disabled
+         */
+        public function testIssue1447SiteRecoveryTokenDoesNotOpenANetworkAdministratorAccount(): void
+        {
+            eval('namespace {
+                function is_multisite() { return true; }
+                function is_main_site() { return true; }
+                function is_super_admin($id = false) { return ($id === false ? $GLOBALS["shieldx_test_current_user_id"] : $id) === 7; }
+            }');
+            $GLOBALS['shieldx_test_user_meta'][9] = ['shieldx_2fa_enabled' => '1'];
+            foreach ([[9, 7, false], [9, 9, true], [7, 7, true]] as [$sender, $user, $works]) {
+                $GLOBALS['shieldx_test_current_user_id'] = $sender;
+                $settings = new LoginSecuritySettings(['recovery_email' => 'recovery@example.test']);
+                $_POST = ['shieldx_recovery_token' => $settings->rotateOwnerRecoveryToken(LoginSecuritySettings::hashOwnerRecoveryIp('203.0.113.9'))];
+                $GLOBALS['shieldx_test_current_user_id'] = 0;
+                $result = (new LoginSecurity($settings))->enforceTwoFactor(get_userdata($user), 'x', 'password');
+                self::assertSame($works, $result === get_userdata($user), $sender . ' for ' . $user);
+            }
+            // A token saved by an older version has no mark.
+            self::assertFalse((new LoginSecuritySettings(['owner_recovery_token_hash' => str_repeat('a', 64)]))->ownerRecoveryTokenFitsNetworkAdministrators());
+        }
     }
 }

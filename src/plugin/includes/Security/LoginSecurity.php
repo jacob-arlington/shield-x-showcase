@@ -9,6 +9,7 @@ defined('ABSPATH') || exit;
 use ShieldX\Core\EmailTemplate;
 use ShieldX\Core\NotificationManager;
 use ShieldX\Support\CryptoBox;
+use ShieldX\Support\RequestPath;
 
 final class LoginSecurity
 {
@@ -90,6 +91,11 @@ final class LoginSecurity
     public function boot(): void
     {
         if (!$this->settings->enabled()) {
+            if (function_exists('is_multisite') && is_multisite()) {
+                // One sign-in opens the whole network, so this site's switch does not count for a network administrator.
+                $this->addTwoFactorHooks();
+            }
+
             return;
         }
 
@@ -97,10 +103,7 @@ final class LoginSecurity
             add_action('admin_notices', [$this, 'renderSecretStorageUnavailableNotice']);
         }
 
-        add_action('login_form', [$this, 'renderLoginField']);
-        add_filter('authenticate', [$this, 'enforceTwoFactor'], 1000, 3);
-        add_filter('wp_is_application_passwords_available_for_user', [$this, 'applicationPasswordsAvailableForUser'], 10, 2);
-        add_filter('rest_authentication_errors', [$this, 'blockRestApplicationPasswordForTwoFactorUsers'], 20);
+        $this->addTwoFactorHooks();
         add_filter('rest_authentication_errors', [$this, 'requireEnrolmentForRest'], 101);
         add_action('init', [$this, 'maybeRedirectAdminSetup'], -3000);
         add_action('admin_post_shieldx_enrol_authenticator', [$this, 'enrolCurrentUser']);
@@ -113,6 +116,25 @@ final class LoginSecurity
             add_action('login_footer', [$this, 'renderMagicLoginEntry']);
             add_action('login_form_shieldx_magic_login', [$this, 'handleMagicLoginRequest']);
         }
+    }
+
+    private function addTwoFactorHooks(): void
+    {
+        add_action('login_form', [$this, 'renderLoginField']);
+        add_filter('authenticate', [$this, 'enforceTwoFactor'], 1000, 3);
+        add_filter('wp_is_application_passwords_available_for_user', [$this, 'applicationPasswordsAvailableForUser'], 10, 2);
+        add_filter('rest_authentication_errors', [$this, 'blockRestApplicationPasswordForTwoFactorUsers'], 20);
+    }
+
+    /** False when Login Security is off for this account on this site. */
+    private function twoFactorApplies(int $userId): bool
+    {
+        return $this->settings->enabled() || ($this->isNetworkAdministrator($userId) && $this->isTwoFactorEnabled($userId));
+    }
+
+    private function isNetworkAdministrator(int $userId): bool
+    {
+        return $userId > 0 && function_exists('is_multisite') && is_multisite() && is_super_admin($userId);
     }
 
     public function renderSecretStorageUnavailableNotice(): void
@@ -1262,7 +1284,7 @@ final class LoginSecurity
         }
 
         foreach ($this->usersByLoginOrEmail($identifier) as $user) {
-            if ($this->isTwoFactorProtectedUserObject($user) && $this->isTwoFactorEnabled((int) $user->ID)) {
+            if ($this->twoFactorApplies((int) $user->ID) && $this->isTwoFactorEnabled((int) $user->ID)) {
                 return true;
             }
         }
@@ -1294,7 +1316,7 @@ final class LoginSecurity
      */
     public function enforceTwoFactor($user, $username, $password)
     {
-        if (!$this->settings->enabled() || $this->isWpError($user) || !$this->isUserObject($user)) {
+        if ($this->isWpError($user) || !$this->isUserObject($user) || !$this->twoFactorApplies((int) $user->ID)) {
             return $user;
         }
 
@@ -1365,12 +1387,8 @@ final class LoginSecurity
      */
     public function applicationPasswordsAvailableForUser($available, $user): bool
     {
-        if (!$this->settings->enabled() || !$this->isUserObject($user)) {
-            return (bool) $available;
-        }
-
-        $userId = $this->userObjectId($user);
-        if ($userId <= 0 || !$this->isTwoFactorProtectedUserObject($user)) {
+        $userId = $this->isUserObject($user) ? $this->userObjectId($user) : 0;
+        if ($userId <= 0 || !$this->twoFactorApplies($userId) || !$this->isTwoFactorProtectedUserObject($user)) {
             return (bool) $available;
         }
 
@@ -1383,13 +1401,13 @@ final class LoginSecurity
      */
     public function blockRestApplicationPasswordForTwoFactorUsers($result)
     {
-        if (!$this->settings->enabled() || $this->isWpError($result) || !$this->requestUsesBasicAuth()) {
+        if ($this->isWpError($result) || !$this->requestUsesBasicAuth()) {
             return $result;
         }
 
         $userId = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
         $user = $userId > 0 && function_exists('get_userdata') ? get_userdata($userId) : null;
-        if ($userId <= 0 || !$this->isTwoFactorProtectedUserObject($user)) {
+        if ($userId <= 0 || !$this->twoFactorApplies($userId) || !$this->isTwoFactorProtectedUserObject($user)) {
             return $result;
         }
 
@@ -1831,7 +1849,8 @@ final class LoginSecurity
     private function consumeOwnerRecoveryTokenForUser($user, string $token): bool
     {
         $ip = $this->serverRemoteAddress();
-        if ($token === '' || !$this->settings->matchesOwnerRecoveryToken($token, $ip) || !$this->isSubjectUserObject($user)) {
+        if ($token === '' || !$this->settings->matchesOwnerRecoveryToken($token, $ip) || !$this->isSubjectUserObject($user)
+            || ($this->isNetworkAdministrator((int) $user->ID) && !$this->settings->ownerRecoveryTokenFitsNetworkAdministrators())) {
             return false;
         }
 
@@ -1855,7 +1874,9 @@ final class LoginSecurity
 
         foreach ($hashes as $index => $hash) {
             if (TwoFactor::verifyRecoveryCode($code, $hash)) {
-                if (!$this->claimSingleUseToken('recovery_code', (string) $userId . '|' . $hash, self::RECOVERY_CODE_CLAIM_TTL)) {
+                if (!TwoFactor::onSharedSite(function () use ($userId, $hash): bool {
+                    return $this->claimSingleUseToken('recovery_code', (string) $userId . '|' . $hash, self::RECOVERY_CODE_CLAIM_TTL);
+                })) {
                     return false;
                 }
 
@@ -1986,7 +2007,9 @@ final class LoginSecurity
         $path = explode('?', $requestUri, 2)[0];
 
         // Custom login addresses load wp-login.php and set WordPress's own page name.
-        return basename($path) === 'wp-login.php' || ($GLOBALS['pagenow'] ?? '') === 'wp-login.php';
+        $script = RequestPath::runningScript($_SERVER);
+
+        return basename($script !== '' ? $script : $path) === 'wp-login.php' || ($GLOBALS['pagenow'] ?? '') === 'wp-login.php';
     }
 
     private function currentSessionToken(): string
@@ -2404,7 +2427,9 @@ final class LoginSecurity
             return false;
         }
 
-        $record = get_transient($this->twoFactorFailureTransientKey($userId));
+        $record = TwoFactor::onSharedSite(function () use ($userId) {
+            return get_transient($this->twoFactorFailureTransientKey($userId));
+        });
 
         return is_array($record) && (int) ($record['lock_until'] ?? 0) > time();
     }
@@ -2417,7 +2442,9 @@ final class LoginSecurity
 
         $key = $this->twoFactorFailureTransientKey($userId);
         $now = time();
-        $record = get_transient($key);
+        $record = TwoFactor::onSharedSite(static function () use ($key) {
+            return get_transient($key);
+        });
         $count = is_array($record) ? (int) ($record['count'] ?? 0) : 0;
         $expiresAt = is_array($record) ? (int) ($record['expires_at'] ?? 0) : 0;
         $lockUntil = is_array($record) ? (int) ($record['lock_until'] ?? 0) : 0;
@@ -2437,17 +2464,21 @@ final class LoginSecurity
             ]);
         }
 
-        set_transient($key, [
-            'count' => $count,
-            'expires_at' => $expiresAt,
-            'lock_until' => $lockUntil,
-        ], max(self::TWO_FACTOR_FAILURE_WINDOW, self::TWO_FACTOR_LOCK_SECONDS));
+        TwoFactor::onSharedSite(static function () use ($key, $count, $expiresAt, $lockUntil): bool {
+            return set_transient($key, [
+                'count' => $count,
+                'expires_at' => $expiresAt,
+                'lock_until' => $lockUntil,
+            ], max(self::TWO_FACTOR_FAILURE_WINDOW, self::TWO_FACTOR_LOCK_SECONDS));
+        });
     }
 
     private function clearTwoFactorFailures(int $userId): void
     {
         if (function_exists('delete_transient')) {
-            delete_transient($this->twoFactorFailureTransientKey($userId));
+            TwoFactor::onSharedSite(function () use ($userId): bool {
+                return delete_transient($this->twoFactorFailureTransientKey($userId));
+            });
         }
     }
 

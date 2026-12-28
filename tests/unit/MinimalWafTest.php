@@ -1814,6 +1814,23 @@ final class MinimalWafTest extends TestCase
         self::assertFalse($result['would_block']);
     }
 
+    /** The server runs admin-ajax.php and wp-login.php also when the address has more text behind the file name. */
+    public function testScriptPatternsAlsoMatchAnAddressWithTextBehindTheFile(): void
+    {
+        $waf = new MinimalWaf(MinimalWaf::defaultRules(), new WafSettings(['mode' => 'enforce']));
+        foreach ([
+            'admin-ajax.php?action=my_backup' => 'SX-WAF-WP-006', 'admin-ajax.php/x?action=my_backup' => 'SX-WAF-WP-006',
+            'admin-ajax.php/x/y.css?a=1&action=site_export' => 'SX-WAF-WP-006', '/admin-ajax.php/?action=my_import' => 'SX-WAF-WP-006',
+            '../wp-login.php/x?reauth=1&reauth=1&' => 'SX-WAF-WP-005', 'admin-ajax.php/x?action=heartbeat' => '', 'post.php/admin-ajax?action=my_backup' => '',
+        ] as $uri => $rule) {
+            $result = $waf->evaluate(['uri' => '/wp-admin/' . $uri, 'query_string' => explode('?', $uri)[1], 'user_agent' => 'Mozilla/5.0', 'method' => 'GET']);
+            self::assertSame($rule !== '', array_intersect(['SX-WAF-WP-005', 'SX-WAF-WP-006'], $result['rules']) !== [], $uri);
+            if ($rule !== '') {
+                self::assertContains($rule, $result['rules'], $uri);
+            }
+        }
+    }
+
     public function testApplicationSignalNormalWordPressAdminRestAndAjaxDoNotMatch(): void
     {
         $waf = new MinimalWaf();
@@ -2693,6 +2710,162 @@ final class MinimalWafTest extends TestCase
         }
     }
 
+    /** Runs $test as a signed-in user of this site with these rights and security tokens. */
+    private function asEditor(array $rights, array $nonces, callable $test): void
+    {
+        $auth = [
+            'shieldx_test_current_user_id' => 42,
+            'shieldx_test_cookie_user' => 42,
+            'shieldx_test_current_user_can' => $rights,
+            'shieldx_test_valid_nonces' => $nonces,
+        ];
+        $previous = [$_SERVER, $_POST, $_FILES, array_intersect_key($GLOBALS, $auth)];
+        try {
+            foreach ($auth as $key => $value) {
+                $GLOBALS[$key] = $value;
+            }
+            $test();
+        } finally {
+            [$_SERVER, $_POST, $_FILES] = $previous;
+            foreach ($auth as $key => $value) {
+                unset($GLOBALS[$key]);
+            }
+            foreach ($previous[3] as $key => $value) {
+                $GLOBALS[$key] = $value;
+            }
+        }
+    }
+
+    /** Issue 1441: every name of a field for several files is checked, at every depth. */
+    public function testIssue1441EveryNameOfAMultiFileFieldIsChecked(): void
+    {
+        $server = $_SERVER;
+        $post = $_POST;
+        $settings = new WafSettings(['mode' => 'enforce']);
+        $check = static function (array $files, array $form = []) use ($settings): array {
+            $_SERVER = ['REQUEST_URI' => '/wp-admin/admin-ajax.php', 'REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'multipart/form-data; boundary=test', 'HTTP_USER_AGENT' => 'Mozilla'];
+            $_POST = $form;
+            $_FILES = $files;
+            $request = MinimalWaf::requestFromGlobals($settings);
+            return [$request['body'], (new MinimalWaf(null, $settings))->evaluate($request)];
+        };
+        $field = static function ($names): array {
+            $like = static function ($value) use ($names) {
+                return is_array($names) ? array_map(static function ($name) use ($value) {
+                    return is_array($name) ? array_fill_keys(array_keys($name), $value) : $value;
+                }, $names) : $value;
+            };
+            return ['name' => $names, 'type' => $like('image/jpeg'), 'tmp_name' => $like('/tmp/x'), 'error' => $like(0), 'size' => $like(12)];
+        };
+        try {
+            foreach ([
+                'one name' => 'shell.php.jpg',
+                'list' => ['a.jpg', 'shell.php.jpg'],
+                'named keys' => ['front' => 'a.jpg', 'back' => 'shell.phtml'],
+                'two levels' => ['form' => ['a' => 'a.jpg', 'b' => 'shell.php']],
+                'quote in the name' => ['a.jpg', 'a".php'],
+            ] as $label => $names) {
+                self::assertContains('SX-WAF-CRS-011', $check(['photos' => $field($names)])[1]['blocking_rules'], $label);
+            }
+            // The type and the size stand next to their own name.
+            $files = ['photos' => ['name' => ['a' => ['x' => 'one.jpg', 'y' => 'two.pdf']], 'type' => ['a' => ['x' => 'image/jpeg', 'y' => 'application/pdf']], 'size' => ['a' => ['x' => 11, 'y' => 22]]]];
+            self::assertStringContainsString("field=photos[a][x] filename=\"one.jpg\" type=\"image/jpeg\" size=11\nfield=photos[a][y] filename=\"two.pdf\" type=\"application/pdf\" size=22", $check($files)[0]);
+
+            // The last of many names counts, also after a long form.
+            $many = array_map(static function (int $i): string { return 'photo-' . $i . '.jpg'; }, range(1, 600));
+            self::assertSame([], $check(['photos' => $field($many)])[1]['blocking_rules']);
+            $many[] = 'shell.php.jpg';
+            self::assertContains('SX-WAF-CRS-011', $check(['photos' => $field($many)])[1]['blocking_rules']);
+            self::assertContains('SX-WAF-CRS-011', $check(['photos' => $field(['a.jpg', 'shell.php.jpg'])], ['note' => str_repeat('ordinary text ', 3000)])[1]['rules']);
+            // More names than can be checked is never an unseen pass.
+            $many = array_fill(0, 600, str_repeat('photo', 20) . '.jpg');
+            $many[] = 'shell.php.jpg';
+            self::assertContains(MinimalWaf::TRUNCATED_BODY_RULE, $check(['photos' => $field($many)])[1]['blocking_rules']);
+
+            // Ordinary uploads, and empty file inputs of a form.
+            foreach ([['IMG 1.jpg', 'my "best" photo.png', 'Rechnung 2.pdf'], ['', ''], ['variation' => ['12' => 'red.webp', '13' => '']]] as $names) {
+                self::assertSame([], $check(['photos' => $field($names)], ['title' => 'Holiday'])[1]['blocking_rules']);
+            }
+        } finally {
+            $_SERVER = $server;
+            $_POST = $post;
+            $_FILES = [];
+        }
+    }
+
+    /** Issue 1458: a link such as ../about/ in the text of a post is no attack when a verified writer saves the post. */
+    public function testIssue1458VerifiedWritersCanSaveRelativeLinks(): void
+    {
+        $settings = new WafSettings(['mode' => 'enforce']);
+        $waf = new MinimalWaf(null, $settings);
+        $text = '<p><a href="../../about/">About</a> and <a href="..\\..\\old">old</a>, see /etc/passwd</p>';
+        $origin = ['HTTP_ORIGIN' => 'https://example.test'];
+        $rest = $origin + ['REQUEST_URI' => '/wp-json/wp/v2/posts/12?_locale=user', 'CONTENT_TYPE' => 'application/json', 'HTTP_X_WP_NONCE' => 'rest-token'];
+        $json = function (array $data, array $server = []) use ($waf, $settings, $rest): bool {
+            return in_array('SX-WAF-CRS-002', $waf->evaluate($this->requestWithRawBody($server + $rest, (string) json_encode($data), $settings))['blocking_rules'], true);
+        };
+        $form = function (string $page, array $fields, array $server = []) use ($waf, $settings, $origin): bool {
+            $server += $origin + ['REQUEST_URI' => '/wp-admin/' . $page, 'CONTENT_TYPE' => 'application/x-www-form-urlencoded'];
+            $_POST = $fields;
+            // WordPress adds slashes to the form fields. The raw body stays as it was sent.
+            array_walk_recursive($_POST, static function (&$value): void {
+                $value = addslashes($value);
+            });
+            $request = $this->requestWithRawBody($server, http_build_query($fields), $settings, $_POST);
+            return in_array('SX-WAF-CRS-002', $waf->evaluate($request)['blocking_rules'], true);
+        };
+        $nonces = ['wp_rest' => 'rest-token', 'update-post_12' => 'post-token', 'heartbeat-nonce' => 'beat-token', 'elementor_ajax' => 'builder-token', 'add-post' => 'draft-token'];
+        $classic = ['action' => 'editpost', 'post_ID' => '12', '_wpnonce' => 'post-token', 'post_title' => 'A ../../ title', 'content' => $text, 'excerpt' => $text];
+        $beat = ['action' => 'heartbeat', '_nonce' => 'beat-token', 'data' => ['wp_autosave' => ['post_id' => '12', 'content' => $text]]];
+        $page = static function (string $elements, string $status = 'draft'): array {
+            return ['action' => 'elementor_ajax', '_nonce' => 'builder-token', 'actions' => json_encode(['save_builder' => ['action' => 'save_builder', 'data' => ['status' => $status, 'elements' => [['text' => $elements]]]]])];
+        };
+
+        $this->asEditor(['edit_posts' => true], $nonces, function () use ($json, $form, $text, $classic, $beat, $page): void {
+            foreach ([['content' => $text], ['content' => ['raw' => $text]], ['title' => $text, 'excerpt' => $text, 'status' => 'draft']] as $data) {
+                self::assertFalse($json($data));
+            }
+            self::assertFalse($json(['content' => str_repeat($text, 600)]), 'A post that is longer than the inspected part.');
+            self::assertFalse($json(['content' => $text], ['REQUEST_URI' => '/wp-json/wp/v2/pages/12/autosaves']));
+            self::assertFalse($json(['content' => $text], ['REQUEST_URI' => '/index.php?rest_route=%2Fwp%2Fv2%2Fbook%2F12']));
+            self::assertFalse($form('post.php', $classic));
+            self::assertFalse($form('post.php', ['action' => 'post-quickdraft-save', '_wpnonce' => 'draft-token', 'post_title' => 'x', 'content' => $text]));
+            self::assertFalse($form('admin-ajax.php', $beat));
+            self::assertFalse($form('admin-ajax.php', $page($text)));
+
+            // Every other field, address and request type stays checked.
+            $path = '../../../../etc/passwd';
+            foreach ([['meta' => ['file' => $path]], ['content' => 'x', 'template' => $path], ['content' => ['raw' => 'x', 'file' => $path]], ['meta' => ['content' => $path]], ['content' => [$path]], ['a' => ['content' => 'x'], 'b' => $path]] as $data) {
+                self::assertTrue($json($data), (string) json_encode($data));
+            }
+            foreach (['comments', 'users/42', 'settings', 'plugins'] as $route) {
+                self::assertTrue($json(['content' => $path], ['REQUEST_URI' => '/wp-json/wp/v2/' . $route]), $route);
+            }
+            self::assertTrue($json(['content' => $path], ['REQUEST_URI' => '/wp-json/shop/v1/import']));
+            self::assertTrue($json(['content' => $path], ['REQUEST_URI' => '/wp-json/wp/v2/posts/12?rest_route=/shop/v1/import']));
+            self::assertTrue($json(['content' => 'x'], ['REQUEST_URI' => '/wp-json/wp/v2/posts/12?file=' . $path]));
+            self::assertTrue($json(['content' => 'x'], ['HTTP_REFERER' => 'https://example.test/' . $path]));
+            self::assertTrue($form('post.php', ['page_template' => $path] + $classic));
+            self::assertTrue($form('post.php', ['content' => ['x' => $path]] + $classic));
+            self::assertTrue($form('post.php', ['_wpnonce' => 'wrong'] + $classic));
+            self::assertTrue($form('post.php', ['action' => 'delete'] + $classic));
+            self::assertTrue($form('admin-ajax.php', ['data' => ['other' => ['content' => $path]]] + $beat));
+            self::assertTrue($form('admin-ajax.php', ['action' => 'my_plugin_load', 'content' => $path]));
+            self::assertTrue($form('admin-ajax.php', $page('x', $path)));
+
+            // The proof is complete or it does not count.
+            self::assertTrue($json(['content' => $text], ['HTTP_X_WP_NONCE' => 'wrong']));
+            self::assertTrue($json(['content' => $text], ['HTTP_ORIGIN' => 'https://other.test']));
+            $GLOBALS['shieldx_test_cookie_user'] = 0;
+            self::assertTrue($json(['content' => $text]));
+            self::assertTrue($form('post.php', $classic));
+        });
+        $this->asEditor(['read' => true], $nonces, function () use ($json, $form, $text, $classic): void {
+            self::assertTrue($json(['content' => $text]));
+            self::assertTrue($form('post.php', $classic));
+        });
+    }
+
     /** Reads a request like WordPress does, with a given raw body. */
     private function requestWithRawBody(array $server, string $body, WafSettings $settings, array $post = []): array
     {
@@ -2960,6 +3133,26 @@ final class MinimalWafTest extends TestCase
             }
         }
     }
+
+    /** Issue 1440: a virtual patch also protects the file when the address does not show it. */
+    public function testIssue1440VirtualPatchUsesTheFileThatRuns(): void
+    {
+        $waf = new MinimalWaf([[
+            'id' => 'SX-VP-TEST.001', 'category' => 'virtual_patch', 'severity' => 'high', 'score' => 100, 'fields' => ['body'], 'patterns' => ['~evil_value~'],
+            'methods' => ['POST'], 'path_prefixes' => ['/wp-content/plugins/foo/api.php'], 'action' => 'block',
+        ]], new WafSettings(['mode' => 'enforce']));
+        $request = ['uri' => '/short', 'path' => '/short', 'method' => 'POST', 'body' => 'evil_value'];
+        self::assertSame('block', $waf->evaluate($request + ['script' => '/wp-content/plugins/foo/api.php'])['action']);
+        self::assertNotSame('block', $waf->evaluate($request + ['script' => '/index.php'])['action']);
+
+        $server = $_SERVER;
+        try {
+            $_SERVER['SCRIPT_NAME'] = '/wp-content/plugins/foo/api.php';
+            self::assertSame('/wp-content/plugins/foo/api.php', MinimalWaf::requestFromGlobals(null, false)['script']);
+        } finally {
+            $_SERVER = $server;
+        }
+    }
 }
 
 /** Serves a given text as php://input. */
@@ -2995,4 +3188,5 @@ final class MinimalWafRawBodyStream
     {
         return [];
     }
+
 }

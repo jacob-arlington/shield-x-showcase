@@ -338,6 +338,47 @@ namespace ShieldX\Tests {
             self::assertSame(941, get_option($key)['session_idle_timeout']);
         }
 
+        public function testCartRefreshSwitchIsSavedByItsFormAndKeptByTheLockoutForm(): void
+        {
+            $key = \ShieldX\Security\RateLimitSettings::OPTION_NAME;
+            $backups = \ShieldX\Maintenance\RestorePointSettings::OPTION_NAME;
+            $priorBackups = get_option($backups, null);
+            $class = \ShieldX\Admin\AdminPage::class;
+            $page = (new \ReflectionClass($class))->newInstanceWithoutConstructor();
+            $proposal = new \ReflectionMethod($class, 'postedRateLimitProposal');
+            $revision = new \ReflectionMethod($class, 'loginRateRevision');
+            if (PHP_VERSION_ID < 80100) {
+                $proposal->setAccessible(true);
+                $revision->setAccessible(true);
+            }
+            $prior = $_POST;
+            try {
+                foreach ([[['request_rate_enabled' => '1', 'limit_cart_refreshes_early' => '1'], false, true],
+                    [['request_rate_enabled' => '1'], true, false], [[], true, true], [[], false, false]] as [$post, $before, $after]) {
+                    $_POST = $post;
+                    $current = (new \ShieldX\Security\RateLimitSettings(['limit_cart_refreshes_early' => $before]))->all();
+                    self::assertSame($after, $proposal->invoke($page, $current)['limit_cart_refreshes_early']);
+                }
+                $_POST = $prior;
+                update_option($key, ['limit_cart_refreshes_early' => true, 'login_failure_limit' => 5]);
+                // This test is about the setting; automatic backups have their own tests.
+                update_option($backups, ['enabled' => false]);
+                RequestCache::clear();
+                $url = $this->submitForm('saveLoginSecuritySettings', 'shieldx_save_login_security', [
+                    'shieldx_login_settings_section' => 'lockout', 'login_protection_enabled' => '1', 'login_failure_limit' => '7',
+                    'shieldx_login_rate_revision' => $revision->invoke(null, \ShieldX\Security\RateLimitSettings::fromWordPress()->all()),
+                ]);
+                self::assertStringContainsString('shieldx_targeted_status=unprotected', $url);
+                self::assertSame(7, get_option($key)['login_failure_limit']);
+                self::assertTrue(get_option($key)['limit_cart_refreshes_early']);
+            } finally {
+                $_POST = $prior;
+                delete_option($key);
+                $priorBackups === null ? delete_option($backups) : update_option($backups, $priorBackups);
+                RequestCache::clear();
+            }
+        }
+
         public function testExplicitZeroDisablesMagicLogin(): void
         {
             $key = \ShieldX\Security\LoginSecuritySettings::OPTION_NAME;

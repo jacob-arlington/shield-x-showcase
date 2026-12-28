@@ -844,6 +844,8 @@ final class SetupModeManager
         $current = RateLimitSettings::fromWordPress()->all();
         $updates = self::rateUpdates($profile);
         $updates['endpoint_profiles'] = (array) ($current['endpoint_profiles'] ?? []);
+        // No mode sets this switch, so it stays as the administrator left it.
+        $updates['limit_cart_refreshes_early'] = $current['limit_cart_refreshes_early'];
         $settings = RateLimitSettings::fromWordPress();
         $settings->save($updates);
         RequestCache::forgetOption(RateLimitSettings::OPTION_NAME);

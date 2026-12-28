@@ -165,9 +165,25 @@ final class LoginSecuritySettings
             'owner_recovery_token_expires_at' => gmdate('c', $createdAt + self::OWNER_RECOVERY_TOKEN_TTL),
             'owner_recovery_token_used_at' => '',
             'owner_recovery_token_ip_hash' => self::sanitizeHash($ipHash),
+            'owner_recovery_token_network' => self::issuedByNetworkAdministrator(),
         ]);
 
         return $saved ? $token : '';
+    }
+
+    /** On a network, a token that a site administrator requested must not replace the 2FA code of a network administrator. */
+    public function ownerRecoveryTokenFitsNetworkAdministrators(): bool
+    {
+        return !empty($this->settings['owner_recovery_token_network']);
+    }
+
+    private static function issuedByNetworkAdministrator(): bool
+    {
+        if (!function_exists('is_multisite') || !is_multisite()) {
+            return false;
+        }
+
+        return (defined('WP_CLI') && WP_CLI) || is_super_admin();
     }
 
     public function ensureEmergencyRecoveryToken(): string
@@ -309,6 +325,7 @@ final class LoginSecuritySettings
             'owner_recovery_token_expires_at' => self::normalizeOwnerRecoveryExpiresAt($settings),
             'owner_recovery_token_used_at' => self::sanitizeDate((string) ($settings['owner_recovery_token_used_at'] ?? '')),
             'owner_recovery_token_ip_hash' => self::sanitizeHash((string) ($settings['owner_recovery_token_ip_hash'] ?? '')),
+            'owner_recovery_token_network' => self::toBool($settings['owner_recovery_token_network'] ?? false),
             'emergency_recovery_token' => $emergencyToken,
             'emergency_recovery_token_hash' => $emergencyHash,
             'emergency_recovery_token_created_at' => $emergencyCreatedAt,

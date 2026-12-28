@@ -500,7 +500,10 @@ final class AddonRegistry
             return sprintf(__('%s is switched off: this server cannot check its signature. PHP needs the OpenSSL extension for that.', 'xerotact-shield-x-security'), $name);
         }
 
-        $repair = __('Install the extension again to repair it. SHIELD-X then starts it again by itself.', 'xerotact-shield-x-security');
+        // A stopped or older Updates extension cannot repair anything, so name the package and the place.
+        $repair = class_exists('\\ShieldXUpdates\\UpdatesPlugin', false) && method_exists('\\ShieldXUpdates\\UpdatesPlugin', 'damagedAddons')
+            ? __('Open SHIELD-X > Updates and select Repair. SHIELD-X then starts it again by itself.', 'xerotact-shield-x-security')
+            : __('To repair it, upload the latest xerotact-shield-x-extensions.zip under Plugins > Add New Plugin > Upload Plugin and replace the current version. SHIELD-X then starts it again by itself.', 'xerotact-shield-x-security');
         if ($error === 'package_not_listed') {
             /* translators: %s: extension name. */
             return sprintf(__('%s is switched off: it is missing from the list of installed extensions.', 'xerotact-shield-x-security'), $name) . ' ' . $repair;

@@ -180,6 +180,7 @@ includes/Maintenance/SetupScopeDownload.php
 includes/Maintenance/SetupScopeJournal.php
 includes/Maintenance/SetupScopeRestore.php
 includes/Maintenance/ShadowIndexBusy.php
+includes/Maintenance/ShadowIndexFile.php
 includes/Maintenance/ShadowRestoreBackup.php
 includes/Maintenance/ShadowReviewFileChanged.php
 includes/Maintenance/ShadowReviewHistory.php
@@ -208,6 +209,7 @@ includes/Scanner/CoreFileVerifier.php
 includes/Scanner/DatabaseRemediation.php
 includes/Scanner/DatabaseScanner.php
 includes/Scanner/LocalScanner.php
+includes/Scanner/PhpCodeFlow.php
 includes/Scanner/PluginFileVerifier.php
 includes/Scanner/ProgressiveDatabaseScanner.php
 includes/Scanner/ScanFile.php
@@ -276,6 +278,7 @@ includes/Support/PublicFeedHttp.php
 includes/Support/RequestPath.php
 includes/Support/RuntimeCacheInvalidator.php
 includes/Support/SiteIdentity.php
+includes/Support/StageTiming.php
 includes/Support/WordPressPaths.php
 includes/WPCLI/AdminGate.php
 includes/WPCLI/CommandOutput.php

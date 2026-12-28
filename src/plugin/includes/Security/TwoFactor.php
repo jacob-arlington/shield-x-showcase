@@ -53,7 +53,28 @@ final class TwoFactor
         $fingerprint = hash('sha256', self::normalizeSecret($secret) . '|' . preg_replace('/\D+/', '', $code) . '|' . (string) $counter);
         $key = 'shieldx_totp_used_' . hash('sha256', $scope . '|' . $fingerprint);
 
-        return self::claimTotpReplayGuard($key);
+        return self::onSharedSite(static function () use ($key): bool {
+            return self::claimTotpReplayGuard($key);
+        });
+    }
+
+    /**
+     * An account belongs to the whole network. Keep its used codes and failed codes in one place, the main site.
+     *
+     * @return mixed
+     */
+    public static function onSharedSite(callable $task)
+    {
+        if (!function_exists('is_multisite') || !is_multisite() || is_main_site()) {
+            return $task();
+        }
+
+        switch_to_blog(get_main_site_id());
+        try {
+            return $task();
+        } finally {
+            restore_current_blog();
+        }
     }
 
     private static function claimTotpReplayGuard(string $key): bool

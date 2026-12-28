@@ -1568,9 +1568,20 @@ final class BackupStorageManager
     {
         $destination = $this->driveDestination();
         $pending = ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK);
-        if (isset($pending[$id])) {
-            return empty($pending[$id]['blocked']) && empty($pending[$id]['waiting_for_parent'])
-                && ($pending[$id]['destination'] ?? '') === $destination;
+        for ($seen = []; isset($pending[$id]) && !isset($seen[$id]); $id = $parent) {
+            $seen[$id] = true;
+            if (!empty($pending[$id]['blocked']) || ($pending[$id]['destination'] ?? '') !== $destination || $this->unsendable($id)) {
+                return false;
+            }
+            if (empty($pending[$id]['waiting_for_parent'])) {
+                return true;
+            }
+            // It waits because a parent is not on Drive yet, or because a check failed. Only a lost parent needs a full copy.
+            $manifest = $this->readJson($this->storage->restoreManifest($this->restorePointDirectory() . '/' . $id));
+            $parent = ($manifest['restore_id'] ?? '') === $id ? (string) ($manifest['base_restore_id'] ?? '') : '';
+            if ($parent === '') {
+                return false;
+            }
         }
         $entry = $this->restorePointCatalogEntry($id);
         return ($entry['destination'] ?? '') === $destination && !$this->remoteChainMissing($id);
@@ -1624,7 +1635,7 @@ final class BackupStorageManager
         $pending = ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK);
         $unsent = [];
         while ($id !== '' && !isset($points[$id])
-            && (!isset($pending[$id]) || ($queued && !ScheduledTransferQueue::needsAttention($pending[$id])))) {
+            && (!isset($pending[$id]) || ($queued && !ScheduledTransferQueue::needsAttention(['waiting_for_parent' => false] + $pending[$id])))) {
             $directory = $this->restorePointDirectory() . '/' . $id;
             $manifest = isset($unsent[$id]) ? [] : $this->readJson($this->storage->restoreManifest($directory));
             if (($manifest['restore_id'] ?? '') !== $id) {
@@ -1713,8 +1724,19 @@ final class BackupStorageManager
                 if (!empty($check['step_limit'])) {
                     return $check;
                 }
-                // Only a confirmed deletion or changed file is final. An outage or a slow answer is not.
-                $lost = ($check['status'] ?? '') === 'missing' || !empty($check['receipt_mismatch']);
+                // Only a confirmed deletion, a changed file or a damaged record is final. An outage or a slow answer is not.
+                // An answer about Google has a status. Without one, the saved record itself does not match.
+                $lost = $check !== [] && !$this->catalogReadFailed && (!isset($check['status']) || $check['status'] === 'missing');
+                if ($check !== [] && !$lost) {
+                    return ['ok' => false, 'waiting_for_parent' => false, 'message' => (string) ($check['message'] ?? '')];
+                }
+                $queued = $check === [] ? (ScheduledTransferQueue::pending(ScheduledRestorePointRunner::HOOK)[$id] ?? null) : null;
+                if ($queued !== null && !ScheduledTransferQueue::needsAttention(['waiting_for_parent' => false] + $queued)) {
+                    // The parent waits for its own upload. What stopped that one also holds this one.
+                    $reason = trim((string) ($this->googleSettings->all()['last_error'] ?? ''));
+                    return ['ok' => false, 'waiting_for_parent' => true, 'message' => $reason !== '' ? $reason
+                        : __('The parent backup is not on Google Drive yet. This upload continues by itself after the parent is uploaded.', 'xerotact-shield-x-security')];
+                }
                 return ['ok' => false, 'waiting_for_parent' => true, 'lost' => $lost, 'message' => __('An incremental parent could not be verified on this Drive. Upload the parent or create a new full backup.', 'xerotact-shield-x-security')];
             }
             $seen[$id] = true;
@@ -2109,7 +2131,10 @@ final class BackupStorageManager
                 // The next point must be a new full copy.
                 (new RestorePointManager($this->storage, new DatabaseBackupManager(null, $this->storage)))->dropDriveBaselines();
             }
-            $result['waiting_for_parent'] = true;
+            $result['waiting_for_parent'] = !empty($parents['waiting_for_parent']);
+            if (!$result['waiting_for_parent']) {
+                $this->googleSettings->recordStatus('upload_failed', $parents['message']);
+            }
             return $this->withStorageState($result, $this->settings->mode(), 'paused', $parents['message']);
         }
 

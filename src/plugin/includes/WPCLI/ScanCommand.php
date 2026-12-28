@@ -52,7 +52,7 @@ final class ScanCommand
 
     private function status(bool $json): void
     {
-        $scanner = LocalScanner::fromWordPress()->summary();
+        $scanner = LocalScanner::fromWordPress()->statusSummary();
         if (empty($scanner['available'])) {
             $message = 'Scan storage is unavailable.';
             if ($json) {

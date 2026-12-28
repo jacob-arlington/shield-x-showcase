@@ -2223,6 +2223,51 @@ final class MaintenanceTest extends TestCase
         self::assertDoesNotMatchRegularExpression('/CREATE TABLE|DELETE FROM/i', implode("\n", $wpdb->queries));
     }
 
+    public function testBackupOfManyMediumTablesCanBeReadAndRestoredAgain(): void
+    {
+        $storage = new FileStorage($this->baseDir . '/storage-medium-tables');
+        $storage->ensure();
+        $wpdb = new MaintenanceFakeWpdb();
+        $row = ['option_id' => 0] + array_fill_keys(array_map(static function (int $i): string {
+            return 'c' . $i;
+        }, range(1, 40)), '1');
+        // Less than 16 MB as saved pages, more than 16 MB as a formatted list.
+        for ($index = 1; $index <= 17000; $index++) {
+            $wpdb->backupRows[] = ['option_id' => $index] + $row;
+        }
+        $memory = (string) ini_get('memory_limit');
+        ini_set('memory_limit', '1G');
+        $manager = new DatabaseBackupManager($wpdb, $storage);
+        $id = (string) $manager->startProgressiveBackup(['wp_options', 'wp_posts'], 0, false, true)['backup_id'];
+        do {
+            $state = $manager->runProgressiveBackupBatch($id, 1000, 8);
+        } while (($state['status'] ?? '') === 'running');
+
+        self::assertSame(['completed', 34000], [$state['status'], $state['rows_exported']]);
+        self::assertNotSame([], $manager->siteArchiveIdentity((string) $state['path'], $id));
+        self::assertIsArray($manager->backupById($id, false));
+        $restored = $manager->restore($id, ['wp_options']);
+        self::assertSame([true, 17000], [$restored['ok'], $restored['rows_restored']]);
+        ini_set('memory_limit', $memory);
+    }
+
+    public function testBackupThatCouldNeverBeReadAgainIsReportedAsFailed(): void
+    {
+        $storage = new FileStorage($this->baseDir . '/storage-oversized-list');
+        $storage->ensure();
+        $wpdb = new MaintenanceFakeWpdb();
+        $wpdb->createSuffix = " COMMENT='" . str_repeat('x', 17000000) . "'";
+        $manager = new DatabaseBackupManager($wpdb, $storage);
+        $id = (string) $manager->startProgressiveBackup(['wp_options'], 0, false, true)['backup_id'];
+        do {
+            $state = $manager->runProgressiveBackupBatch($id, 1000, 8);
+        } while (($state['status'] ?? '') === 'running');
+
+        self::assertSame('failed', $state['status']);
+        self::assertStringContainsString('too large to be read again', $state['message']);
+        self::assertSame([], glob($storage->baseDir() . '/db-backups/*.zip'));
+    }
+
     public function testProgressiveDatabaseBackupCheckpointsNumericPrimaryKeyCursor(): void
     {
         $storage = new FileStorage($this->baseDir . '/storage-progressive-keyset');
@@ -8630,6 +8675,9 @@ final class MaintenanceFakeWpdb
     /** @var int */
     public $backupRowsDelayMicroseconds = 0;
 
+    /** @var string */
+    public $createSuffix = '';
+
     /** @var array<int,array<string,mixed>>|null */
     public $backupRows;
 
@@ -8819,7 +8867,7 @@ final class MaintenanceFakeWpdb
         if (stripos($query, 'SHOW CREATE TABLE `wp_options`') !== false) {
             return [
                 'Table' => 'wp_options',
-                'Create Table' => 'CREATE TABLE `wp_options` (`option_id` bigint unsigned NOT NULL)',
+                'Create Table' => 'CREATE TABLE `wp_options` (`option_id` bigint unsigned NOT NULL)' . $this->createSuffix,
             ];
         }
 

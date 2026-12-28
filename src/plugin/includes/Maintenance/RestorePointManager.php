@@ -2924,7 +2924,9 @@ final class RestorePointManager
             if (empty($databaseResult['ok'])) {
                 return [
                     'ok' => false,
-                    'message' => 'Restore point aborted because the database restore failed before file changes were applied.',
+                    'message' => !empty($databaseResult['other_site_tables'])
+                        ? (string) $databaseResult['message']
+                        : 'Restore point aborted because the database restore failed before file changes were applied.',
                     'restore_id' => $manifestRestoreId,
                     'files_restored' => 0,
                     'files_removed' => 0,
@@ -3140,7 +3142,7 @@ final class RestorePointManager
                 if (!is_array($backup) || (string) ($backup['row_export_mode'] ?? '') !== 'complete'
                     || $tables === [] || $path === '' || !is_file($path) || !is_readable($path)) { return 0; }
                 foreach ($tables as $table) { if (is_array($table) && !empty($table['truncated'])) { return 0; } }
-                return $this->databaseBackups->manualRestoreDatabaseReady($backup) ? count($tables) : 0;
+                return $this->databaseBackups->manualRestoreDatabaseReady($backup) ? count($this->databaseBackups->restoreTableNames($tables)) : 0;
             });
         } catch (\Throwable $error) { $tableCount = 0; }
 
@@ -5216,7 +5218,7 @@ final class RestorePointManager
         if (self::fileNotes($manifest) !== []) {
             $notices[] = self::fileNotice($manifest);
         }
-        // The database backup names network tables it left out. Repeat only that part.
+        // The database backup names the tables it left out. Repeat only that part.
         $database = (string) ($manifest['database_backup']['message'] ?? '');
         $created = 'Database backup created. ';
         if (strpos($database, $created) === 0) {

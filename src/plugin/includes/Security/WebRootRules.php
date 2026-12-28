@@ -252,8 +252,9 @@ HTACCESS;
         }
         $requests = [];
         foreach ($urls as $url) {
+            // Ask for a compressed answer as browsers do, because page caches keep a separate file for it.
             [$target, $headers] = Hardening::loopbackTarget($url);
-            $requests[$url] = ['url' => $target, 'type' => 'GET', 'headers' => $headers + ['Cache-Control' => 'no-cache']];
+            $requests[$url] = ['url' => $target, 'type' => 'GET', 'headers' => $headers + ['Cache-Control' => 'no-cache', 'Accept-Encoding' => 'gzip']];
         }
         try {
             $responses = $class::request_multiple($requests, [

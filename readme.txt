@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.8.4
+Stable tag: 2.9.0
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -12,13 +12,13 @@ Local-first WordPress security for shared hosting: PHP firewall, malware and vul
 
 == Description ==
 
-**SHIELD-X is a local-first WordPress security plugin built for shared hosting.** It combines a PHP firewall (WAF), malware and vulnerability scanning, two-factor login, hardening and database backups with restore points in one plugin. It needs no server access and no cloud account. SHIELD-X is made by [XEROTACT](https://xerotact.com/about/).
+**Xerotact SHIELD-X Security is a free, local-first WordPress security plugin built for shared hosting.** The core plugin includes a PHP firewall (WAF), malware and vulnerability scans, two-factor authentication (2FA), login protection, hardening, database backups and restore points. You can use these features without a paid license or a cloud account. SHIELD-X is made by [XEROTACT](https://xerotact.com/about/).
 
 SHIELD-X gives you a clearer way to protect your WordPress site without turning security into a server-admin job. From one workspace, you can see what is happening, spot what needs attention, and take practical next steps with confidence.
 
 Start with the guided Setup Assistant, then choose the protections that fit your site. SHIELD-X is built for everyday WordPress sites and shared hosting: it works with normal WordPress tools, starts conservatively, and lets you review what it finds before you enable stronger actions.
 
-= What you get with SHIELD-X =
+= What you get with the free SHIELD-X plugin =
 
 * A guided security baseline that helps you get protected quickly.
 * A firewall that watches suspicious traffic in Log only mode first, with temporary and permanent blocking available when you are ready.
@@ -27,18 +27,18 @@ Start with the guided Setup Assistant, then choose the protections that fit your
 * Practical hardening for safer file access, security headers, and common WordPress attack surfaces.
 * Restore points and database backups before important changes, plus clear activity and security-posture views to help you stay in control.
 
-= Extend SHIELD-X when you need more =
+= Eight optional premium add-ons =
 
-SHIELD-X is useful on its own. Optional SHIELD-X add-ons let you extend it as your site and workflow grow:
+The [Annual plan](https://xerotact.com/product/shield-x-subscription/) and the one-time [Lifetime license](https://xerotact.com/product/shield-x-lifetime/) each include all eight premium add-ons for one WordPress site.
 
-* **Notifications** sends important security events to the right people through instant alerts or email digests.
-* **Cloudflare** audits and, after an administrator reviews the change set, manages a selected Cloudflare zone's edge-security baseline with encrypted API-token storage and rollback snapshots.
-* **Pulse** monitors uptime, speed, content changes, traffic, mail, and WordPress cron health.
-* **Recovery** adds an isolated recovery workflow for serious incidents and safer full-site restores.
-* **Scheduler** automates recurring SHIELD-X tasks with WordPress cron or system cron.
-* **Updates** delivers protected SHIELD-X and add-on updates inside WordPress.
-
-The add-ons are included in the paid SHIELD-X plans for one site: the [Annual plan](https://xerotact.com/product/shield-x-subscription/) or the one-time [Lifetime licence](https://xerotact.com/product/shield-x-lifetime/).
+* **AI Gateway** explains a selected finding or prepares a security report when you ask, using your own OpenRouter account.
+* **Threat Intelligence** downloads new firewall rules from a signed feed. New rules start in monitor mode and can block traffic only after you approve them.
+* **Notifications** sends immediate security alerts or groups events into email digests.
+* **Cloudflare** audits a connected zone and lets you review and apply changes to its security settings.
+* **Pulse** monitors uptime, speed, content changes, traffic, email and WordPress cron health.
+* **Recovery** provides an isolated workflow for incident recovery and full-site restores.
+* **Scheduler** manages recurring SHIELD-X tasks using WordPress cron or system cron.
+* **Updates** lets you check for and install licensed add-on updates in WordPress.
 
 = Your data stays with your site =
 
@@ -57,7 +57,7 @@ SHIELD-X stores its security records locally by default. Optional services and a
 
 SHIELD-X does not send visitor profiler records, WAF logs, scanner findings, database backups, restore points, or site recovery tokens to SHIELD-X.
 
-Some optional scanner features can contact third-party services selected or triggered by a site administrator:
+The following features can contact external services when an administrator uses or enables them.
 
 * **WPVulnerability API**: The Vulnerability Scanner uses WPVulnerability by default when an administrator runs or schedules a vulnerability scan with feed refresh enabled. Requests are sent to `https://www.wpvulnerability.net/core/{version}/`, `https://www.wpvulnerability.net/plugin/{slug}/`, `https://www.wpvulnerability.net/theme/{slug}/`, and software endpoints such as `https://www.wpvulnerability.net/php/{version}/`, `https://www.wpvulnerability.net/apache/{version}/`, or `https://www.wpvulnerability.net/mysql/{version}/` when SHIELD-X can detect those local versions. These requests include the installed WordPress version, installed plugin/theme slugs, and detected runtime component versions in the URL path so SHIELD-X can fetch matching advisory records. No visitor logs, WAF events, database backups, restore points, or recovery tokens are sent. Service information: https://www.wpvulnerability.com/. Privacy information: https://www.wpvulnerability.com/privacy/.
 * **Custom JSON feed**: If the administrator enters a custom SHIELD-X advisory feed URL, SHIELD-X downloads JSON from that URL and caches it locally. The site owner is responsible for reviewing the custom feed provider's terms and privacy policy.
@@ -69,6 +69,14 @@ Some optional scanner features can contact third-party services selected or trig
 * **WordPress.org APIs and release archives**: SHIELD-X uses normal WordPress.org plugin/theme/core update metadata through WordPress APIs during vulnerability inventory checks, and downloads official WordPress release archives and official WordPress.org plugin packages when an administrator requests a core or plugin hash refresh/comparison. After an update, a scan or file review can download the matching official core package, or the package of a plugin whose official hashes the administrator had already prepared. These packages are cached locally to build clean file hashes and reduce scanner false positives. WordPress.org privacy policy: https://wordpress.org/about/privacy/.
 
 The Vulnerability Scanner can be set to **Local cache only** to avoid live advisory feed requests.
+
+= Services used by the premium add-ons =
+
+The premium add-ons come in a separate package that is not part of the WordPress.org download. When they are installed and in use, they can also contact these services:
+
+* **OpenRouter (AI Gateway)**: Connecting an account sends your OpenRouter API key to `https://openrouter.ai` to check the key, usage and available models. When an administrator confirms a review, the evidence shown in the preview is sent to OpenRouter and the selected model provider. Depending on the review, this can be a complete flagged file, or redacted firewall evidence that includes the visitor's IP address. Scans never send files automatically. Terms: https://openrouter.ai/terms. Privacy information: https://openrouter.ai/privacy.
+* **Xerotact update server (Threat Intelligence and Updates)**: These add-ons send the license key, this site's instance URL and the add-on version to `https://xerotact.com/update-server/`. Threat Intelligence checks every six hours and also sends the identifier of each rule set it requests. Xerotact terms: https://xerotact.com/terms-conditions/. Xerotact privacy policy: https://xerotact.com/privacy-policy/.
+* **Cloudflare Easy Setup (Cloudflare)**: When an administrator starts Easy Setup, the license key, this site's instance and callback URLs, and short-lived sign-in values are sent to `https://connect.xerotact.com`. The add-on then exchanges the authorization with `https://dash.cloudflare.com`. Cloudflare access tokens are not sent to Xerotact. The Cloudflare and Xerotact terms and privacy links above apply.
 
 == Bundled third-party code ==
 
@@ -121,6 +129,14 @@ When an optional extension is missing, SHIELD-X shows the affected extension on 
 
 == Frequently Asked Questions ==
 
+= Is SHIELD-X free? =
+
+Yes. The WordPress.org plugin includes a firewall, malware and vulnerability scans, 2FA, login protection, hardening, database backups and restore points. You can use the free plugin without a paid license.
+
+= Which features require a paid plan? =
+
+Annual and Lifetime each include the same eight optional add-ons for one site. These are AI Gateway, Threat Intelligence, Notifications, Cloudflare, Pulse, Recovery, Scheduler and Updates. The free plugin already includes database backups and restore points. The Recovery add-on provides a separate full-site recovery workflow.
+
 = How does the firewall handle editor saves and alternate cron? =
 
 For signed-in users with unfiltered_html, a valid editor nonce and a matching origin (scheme, host and port) exempt the editor body from SQL injection and cross-site scripting checks. Other rule families and request surfaces are still inspected. Visitor redirects generated by ALTERNATE_WP_CRON are inspected. A verified local WordPress cron spawn qualifies for the cron exemption.
@@ -131,7 +147,7 @@ You can sign in and visit the front end. Opening the dashboard takes you to your
 
 = Does SHIELD-X require a cloud account? =
 
-No. Core WAF, scanner, hardening, login security, backups, restore points, and logs are local. Vulnerability advisory feeds are optional and configurable by the site administrator.
+No cloud account is required for the core plugin. Vulnerability advisory feeds are optional and configurable. Some optional integrations require an external account. AI Gateway uses your own OpenRouter account and the Cloudflare add-on requires a connected Cloudflare zone.
 
 = Does the WAF block traffic by default? =
 
@@ -214,6 +230,22 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.9.0 =
+
+* Security fixes: the hidden login page, the login challenge and the request limits recognize every way to write an address. The firewall checks every file name of an upload with several files. On a network, the administrator of one site can no longer switch off the 2FA check of a network administrator.
+* When two WordPress sites share one database, backups and restores leave out the tables of the other site. Back up each site separately.
+* Fix full restores after a Setup profile was applied, with emoji on older database settings, and after a slow step or a short connection drop. A missing table no longer blocks a database restore.
+* Fix full backups that stopped, and database backups that could not be restored, on sites with many medium-sized tables. Make a new database backup after updating.
+* Full restores of large sites need far fewer requests and finish much sooner. The restore page shows during every step that it still works.
+* File scans find more backdoors, upload scripts and hidden administrators. A file that only mentions a risky function, for example in a comment, is shown as Medium instead of High. The first scan after updating reads every file again.
+* File scans need less memory, and a scheduled scan that the server stopped continues by itself.
+* New optional setting "Keep shop pages open during cart refreshes" under Hardening, Rate Limiting: WooCommerce cart refreshes in many open tabs no longer use up the whole request limit. The setting is off until you turn it on.
+* Switching Lockdown off on WordPress 7.0 makes all files writable again.
+* "Block sensitive files" no longer blocks compressed pages of a page cache, and "Block direct core access" works when WordPress has its own folder.
+* Authors and editors can save relative links and code examples while the firewall is in Enforce mode.
+* Scheduled backups stay small while Google Drive is full or signed out, and show the real reason.
+* One failing advisory no longer stops the vulnerability check, and short severity letters are understood.
+
 = 2.8.4 =
 
 * New optional Hardening setting "Protect paths outside WordPress": the web server itself refuses hidden files, error logs, keys and leftover installers, and answers missing images and .well-known paths without starting WordPress. The setting is off until you turn it on. SHIELD-X puts the earlier rules back when an important address stops working.
@@ -233,36 +265,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * The Google Drive copy of an update backup finishes much sooner on sites where a server job runs the scheduled tasks every few minutes. An interrupted copy still continues where it stopped.
 * The page selector below the restore point history no longer touches the buttons beside it, on desktop and on phones.
 
-= 2.8.1 =
-
-* Security fix for WordPress networks: only network administrators can change the files and settings that all sites share.
-* A damaged or missing file of an extension no longer stops the site. Only that extension is switched off, and SHIELD-X says which file to repair.
-* Fix Setup profiles that could not be applied after a scheduled scan had run.
-* Fix database restores with mixed character sets, emoji or unusual column names, and backups made before a move from MySQL 5.7 to 8.
-* Updates no longer wait for Google Drive. SHIELD-X saves the backup on your site first, and sends the copy to Google Drive afterwards.
-* The first SHIELD-X page after an update opens faster on large sites. The check of the newest backup runs in the background where the server allows it.
-* Fix extensions that disappeared for up to an hour when several SHIELD-X pages were opened right after a login.
-* Scheduled database scans finish in far fewer runs. Large downloads run apart from file checks, scans no longer start together, and the log shows the time and memory of each scan.
-* Busy logs and unusual file names no longer stop a backup. Scheduled Google Drive uploads of large backups continue in steps.
-* A copy of settings only no longer counts as a site backup, and an incomplete backup is shown as "Partial".
-* A page that was open while someone else saved can no longer overwrite the newer settings. Reload SHIELD-X pages that were open during the update.
-* Pressing Enter in a field saves the form, the Overview chart counts each blocked request once, and log times use the time zone of the site.
-* Pulse reads larger pages, and its alerts for site words and browser mix can be closed.
-* Fields, tables and cards in the admin pages fit small and large screens, and long addresses are shown in full.
-
-= 2.8.0 =
-
-* New admin design with better contrast and phone layouts, and a save bar that shows unsaved changes.
-* Restore points now copy the whole WordPress folder, then only changes. The first backup after updating takes longer and needs more space. Pictures, videos and archives stay optional, and every backup says what it leaves out.
-* Backup limits always keep the newest usable full backup. Encrypted update copies are removed with their restore point.
-* Much faster Google Drive uploads for large sites. Interrupted transfers continue where they stopped, and backups only in Drive can be deleted.
-* Faster, lighter admin pages on large sites.
-* A staging copy beside the live site gets its own backup folder, and every site of a network gets the default protection.
-* Fix two-factor sign-in with special characters, recovery codes lost during a lockout, Magic Login on other devices, and ways to see usernames.
-* Fix full restores on MySQL 8, blocked picture uploads through the REST API, and emergency recovery without HTTPS.
-* Infected files hidden with "Ignore once" are reported again, and ignored vulnerabilities are no longer counted. The first scan after updating reads every file.
-
 == Upgrade Notice ==
+
+= 2.9.0 =
+
+Security fixes for the hidden login page, uploads and network sites, more reliable restores, and better malware detection. The first scan after updating reads every file again.
 
 = 2.8.4 =
 

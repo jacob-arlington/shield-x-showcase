@@ -56,9 +56,7 @@ final class RequestPath
      */
     public static function cleanPaths(string $uri): array
     {
-        // An address may contain a host. A leading "//" is part of the path here, not a host.
-        $uri = (string) preg_replace('~^[a-z][a-z0-9+.-]*://[^/?\#]*~i', '', $uri);
-        $path = (string) preg_replace('~[?\#].*$~s', '', $uri);
+        $path = self::pathPart($uri);
         $decoded = '/' . ltrim((string) preg_replace('~/{2,}~', '/', strtolower(str_replace('\\', '/', self::decodeTwice($path)))), '/');
         // ".." after a PHP file or in a REST route can be a part that the server or WordPress does not resolve. So also use
         // the path as a server reads it (decoded once), cut after the first PHP file, and with ".." left in place.
@@ -89,6 +87,50 @@ final class RequestPath
         return array_values(array_unique($result));
     }
 
+    /** An address may contain a host. A leading "//" is part of the path here, not a host. */
+    private static function pathPart(string $uri): string
+    {
+        return (string) preg_replace('~[?\#].*$~s', '', (string) preg_replace('~^[a-z][a-z0-9+.-]*://[^/?\#]*~i', '', $uri));
+    }
+
+    /**
+     * The PHP file that the web server runs for this request, in lower case, or an empty text when the server does not
+     * tell it. Text after the file name is not part of it.
+     *
+     * @param array<string,mixed> $server
+     */
+    public static function runningScript(array $server): string
+    {
+        foreach (['SCRIPT_NAME', 'PHP_SELF'] as $key) {
+            $value = $server[$key] ?? '';
+            // The command line gives a file without a leading slash here, and some CGI servers give the PHP program itself.
+            if (is_string($value) && strpos($value, '/') === 0
+                && preg_match('~^.*?/[^/]+\.php[0-9]?(?=/|$)~is', (string) preg_replace('~/{2,}~', '/', $value), $matches) === 1) {
+                return strtolower($matches[0]);
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * Every path that can name the PHP file behind an address, and the file that really runs when it is known. A block
+     * must look for one match in this list. An exception must fit all of them.
+     *
+     * @return array<int,string>
+     */
+    public static function scriptPaths(string $uri, string $script = ''): array
+    {
+        $paths = array_merge(self::cleanPaths($uri), $script !== '' ? self::cleanPaths($script) : []);
+        // Windows ignores dots and spaces at the end of a file name.
+        $path = (string) preg_replace('~(\.php[0-9]?)[. ]+(?=/|$)~', '$1', self::clean(self::pathPart($uri)));
+        $paths[] = (string) preg_replace('~^(.*?/[^/]+\.php[0-9]?)/.*$~s', '$1', $path);
+        // A folder name can end in ".php" too, so also use the last file name.
+        $paths[] = self::stripExecutablePathInfo($path);
+
+        return array_values(array_unique($paths));
+    }
+
     /** @return array<int,string> */
     private static function pathsInsideFolders(string $clean): array
     {
@@ -108,6 +150,7 @@ final class RequestPath
         return $paths;
     }
 
+    /** Cuts after the LAST script name. Use scriptPaths() to decide which file runs. */
     public static function stripExecutablePathInfo(string $path): string
     {
         $path = str_replace('\\', '/', $path);

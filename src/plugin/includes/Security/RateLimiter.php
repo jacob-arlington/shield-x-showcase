@@ -160,13 +160,17 @@ final class RateLimiter
         if ($refresh) {
             $base['profile'] = 'woocommerce_refresh';
         }
+        // Only the background cart refresh stops early. The order review belongs to the checkout and keeps the full limit.
+        $cartLimit = $refresh && $request['query_string'] === 'wc-ajax=get_refreshed_fragments' && $this->settings->limitsCartRefreshesEarly()
+            ? intdiv($limit * 2, 3)
+            : 0;
 
         $now = time();
         $key = $profile === 'global'
             ? hash('sha256', $ip)
             : hash('sha256', $ip . '|' . $profile);
 
-        return $this->withState(function (array &$state, bool $writable) use ($base, $ip, $key, $now, $mode, $limit, $windowSeconds, $burstLimit, $burstWindowSeconds, $profile, $refresh): array {
+        return $this->withState(function (array &$state, bool $writable) use ($base, $ip, $key, $now, $mode, $limit, $windowSeconds, $burstLimit, $burstWindowSeconds, $profile, $refresh, $cartLimit): array {
             $this->maybePruneState($state, $now);
             $this->pruneRequestClient($state, $key, $now);
 
@@ -189,7 +193,9 @@ final class RateLimiter
             $currentBurstEvents = self::pruneTimestamps($currentEvents, $now - $burstWindowSeconds);
             $alreadyWindowLimited = $otherCount + count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'] >= $limit;
             $alreadyBurstLimited = count($currentBurstEvents) + (int) $currentEventState['burst_overflow_count'] >= $burstLimit;
-            $eventState = ($alreadyWindowLimited || $alreadyBurstLimited)
+            $refreshCount = count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'];
+            $alreadyCartLimited = $cartLimit > 0 && $refreshCount >= $cartLimit;
+            $eventState = ($alreadyWindowLimited || $alreadyBurstLimited || $alreadyCartLimited)
                 ? $currentEventState
                 : $this->requestEventState($active, $now, true);
             $events = $eventState['events'];
@@ -198,7 +204,7 @@ final class RateLimiter
             $burstEvents = self::pruneTimestamps($events, $now - $burstWindowSeconds);
             $count = $otherCount + count($windowEvents) + (int) $eventState['request_overflow_count'] + ($alreadyWindowLimited ? 1 : 0);
             $burstCount = count($burstEvents) + (int) $eventState['burst_overflow_count'] + ($alreadyBurstLimited ? 1 : 0);
-            $limited = $alreadyWindowLimited || $alreadyBurstLimited || $count > $limit || $burstCount > $burstLimit;
+            $limited = $alreadyWindowLimited || $alreadyBurstLimited || $alreadyCartLimited || $count > $limit || $burstCount > $burstLimit;
             $reason = '';
             $retryAfter = 0;
 
@@ -223,6 +229,21 @@ final class RateLimiter
                 ));
             }
 
+            if ($alreadyCartLimited) {
+                if ($reason === '') {
+                    $reason = 'cart_refresh';
+                    $count = $refreshCount + 1;
+                    $base['limit'] = $cartLimit;
+                }
+                $retryAfter = max($retryAfter, self::secondsUntilExpired(
+                    $currentEventState['request_overflow_buckets'],
+                    $currentWindowEvents,
+                    $refreshCount - $cartLimit + 1,
+                    $windowSeconds,
+                    $now
+                ));
+            }
+
             $lastLimitedAt = (int) ($client['last_limited_at'] ?? 0);
             $lastReason = (string) ($client['last_reason'] ?? '');
             $logEvent = $limited && ($lastLimitedAt <= $now - 60 || $lastReason !== $reason);
@@ -235,7 +256,7 @@ final class RateLimiter
                 'last_reason' => $limited ? $reason : (string) ($client['last_reason'] ?? ''),
             ]);
 
-            if (($alreadyWindowLimited || $alreadyBurstLimited) && !$logEvent) {
+            if (($alreadyWindowLimited || $alreadyBurstLimited || $alreadyCartLimited) && !$logEvent) {
                 $updatedClient['last_seen'] = (int) ($client['last_seen'] ?? $now);
                 $updatedClient['last_limited_at'] = (int) ($client['last_limited_at'] ?? 0);
                 $updatedClient['last_reason'] = (string) ($client['last_reason'] ?? '');
@@ -520,7 +541,7 @@ final class RateLimiter
     {
         $method = strtoupper((string) ($request['method'] ?? 'GET'));
         $uri = (string) ($request['uri'] ?? '');
-        $path = strtolower(str_replace('\\', '/', RequestPath::decodeTwice(self::requestPath($request, $uri))));
+        $paths = RequestPath::scriptPaths($uri !== '' ? $uri : self::requestPath($request, $uri), (string) ($request['script'] ?? ''));
         $query = isset($request['query_string']) && is_scalar($request['query_string'])
             ? (string) $request['query_string']
             : '';
@@ -530,22 +551,22 @@ final class RateLimiter
         $queryValues = [];
         parse_str($query, $queryValues);
 
-        if ($method === 'POST' && preg_match('~/wp-login\.php$~', $path) === 1) {
+        if ($method === 'POST' && preg_grep('~/wp-login\.php$~', $paths) !== []) {
             if (in_array(self::requestActionName($request, $query), ['lostpassword', 'retrievepassword', 'resetpass', 'rp'], true)) {
                 return 'password_reset';
             }
             return 'login_post';
         }
-        if ($method === 'POST' && preg_match('~/xmlrpc\.php$~', $path) === 1) {
+        if ($method === 'POST' && preg_grep('~/xmlrpc\.php$~', $paths) !== []) {
             return 'xmlrpc_post';
         }
         $restRoute = isset($queryValues['rest_route']) && is_scalar($queryValues['rest_route'])
             ? strtolower((string) $queryValues['rest_route'])
             : '';
-        if (preg_match('~/wp-json/wp/v2/users(?:/|$)~', $path) === 1 || preg_match('~^/?wp/v2/users(?:/|$)~', $restRoute) === 1) {
+        if (preg_grep('~/wp-json/wp/v2/users(?:/|$)~', $paths) !== [] || preg_match('~^/?wp/v2/users(?:/|$)~', $restRoute) === 1) {
             return 'rest_user_enumeration';
         }
-        if ($method === 'POST' && preg_match('~/wp-comments-post\.php$~', $path) === 1) {
+        if ($method === 'POST' && preg_grep('~/wp-comments-post\.php$~', $paths) !== []) {
             return 'comment_submission';
         }
         if ($method === 'GET' && isset($queryValues['s']) && is_scalar($queryValues['s']) && trim((string) $queryValues['s']) !== '') {
@@ -574,8 +595,9 @@ final class RateLimiter
         }
 
         $path = self::requestPath($request, $uri);
-        $path = $path !== '' ? strtolower(RequestPath::decodeTwice($path)) : strtolower(RequestPath::decodeTwice($uri));
-        $path = str_replace('\\', '/', $path);
+        // The server decodes an address only once. Decoding it twice here would skip the limit for another page.
+        $path = str_replace('\\', '/', strtolower(rawurldecode($path !== '' ? $path : $uri)));
+        $script = (string) ($request['script'] ?? '');
 
         if (in_array($path, [RequestPath::adminEndpointPath('admin-ajax.php'), RequestPath::adminEndpointPath('admin-post.php')], true)) {
             $action = self::requestActionName($request, $query);
@@ -590,7 +612,7 @@ final class RateLimiter
             '/wp-admin/load-scripts.php',
         ];
 
-        if (in_array($path, $skipExact, true) || \ShieldX\Core\Plugin::isVerifiedCronSpawn($request)) {
+        if ((in_array($path, $skipExact, true) && ($script === '' || $script === $path || ($path === '/robots.txt' && basename($script) === 'index.php'))) || \ShieldX\Core\Plugin::isVerifiedCronSpawn($request)) {
             return true;
         }
 
@@ -1665,6 +1687,26 @@ final class RateLimiter
         $oldest = min($events);
 
         return max(1, ($oldest + $windowSeconds) - $now + 1);
+    }
+
+    /**
+     * Seconds until the given number of the oldest requests has left the window.
+     *
+     * @param array<int,int> $buckets Newest time => number of older requests.
+     * @param array<int,int> $events
+     */
+    private static function secondsUntilExpired(array $buckets, array $events, int $number, int $windowSeconds, int $now): int
+    {
+        ksort($buckets, SORT_NUMERIC);
+        foreach ($buckets as $newest => $count) {
+            $number -= $count;
+            if ($number <= 0) {
+                return max(1, $newest + $windowSeconds - $now + 1);
+            }
+        }
+        sort($events, SORT_NUMERIC);
+
+        return max(1, ($events[$number - 1] ?? $now) + $windowSeconds - $now + 1);
     }
 
     /**

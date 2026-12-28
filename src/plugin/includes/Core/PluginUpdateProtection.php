@@ -208,12 +208,35 @@ RULES;
         }
     }
 
+    /** The rules as this version writes them, whatever line endings the package was built with. */
+    private static function rules(bool $admin): string
+    {
+        return str_replace("\r\n", "\n", $admin ? self::ADMIN_RULES : self::RULES);
+    }
+
+    /** Our unchanged block as it stands in the file. An earlier version may have written it with other line endings. */
+    private static function ownedBlock(string $bytes, bool $admin): ?string
+    {
+        if (substr_count($bytes, $admin ? self::ADMIN_MARKER : self::MARKER) !== 2) {
+            return null;
+        }
+        $prefix = $admin && strpos($bytes, self::CREATED) !== false ? self::CREATED : '';
+        foreach ([self::rules($admin), str_replace("\n", "\r\n", self::rules($admin))] as $rules) {
+            $offset = strpos($bytes, $prefix . $rules);
+            if ($offset !== false && ($offset === 0 || $bytes[$offset - 1] === "\n")) {
+                return $prefix . $rules;
+            }
+        }
+
+        return null;
+    }
+
     private static function sync(bool $install, bool $admin = false): bool
     {
         $relative = $admin ? 'wp-admin/.htaccess' : '.htaccess';
         $path = ABSPATH . $relative;
         $marker = $admin ? self::ADMIN_MARKER : self::MARKER;
-        $rules = $admin ? self::ADMIN_RULES : self::RULES;
+        $rules = self::rules($admin);
         try {
             $parent = ScopedLocalFile::parentIdentity($path);
             $current = ScopedLocalFile::read($path);
@@ -221,9 +244,8 @@ RULES;
             if ($admin && ($current === null || strpos($bytes, self::CREATED) !== false)) {
                 $rules = self::CREATED . $rules;
             }
-            $offset = strpos($bytes, $rules);
-            $owned = $offset !== false && ($offset === 0 || $bytes[$offset - 1] === "\n")
-                && substr_count($bytes, $marker) === 2;
+            $block = self::ownedBlock($bytes, $admin);
+            $owned = $block !== null;
             if (!$owned && strpos($bytes, $marker) !== false) {
                 return false; // A locally edited block belongs to the administrator.
             }
@@ -243,8 +265,8 @@ RULES;
                 if ($install) {
                     Hardening::verifyWordPressRewriteRules($rules);
                 }
-                $next = $install ? $rules . $bytes : str_replace($rules, '', $bytes);
-                if (!$install && $admin && $bytes === self::CREATED . self::ADMIN_RULES) {
+                $next = $install ? $rules . $bytes : str_replace((string) $block, '', $bytes);
+                if (!$install && $admin && $bytes === $block && strpos($block, self::CREATED) === 0) {
                     ScopedLocalFile::removeAt($path, $parent, $current);
                     return true;
                 }

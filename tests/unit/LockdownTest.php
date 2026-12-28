@@ -49,6 +49,27 @@ final class LockdownTest extends TestCase
         }
     }
 
+    /** Issue 1467: the rules in the site root must name the folder that WordPress has for itself. */
+    public function testIssue1467RootRulesNameTheWordPressFolder(): void
+    {
+        $folder = basename(rtrim((string) ABSPATH, '/'));
+        $body = new \ReflectionMethod(Lockdown::class, 'rootProtectHtaccessBody');
+        if (PHP_VERSION_ID < 80100) {
+            $body->setAccessible(true);
+        }
+        try {
+            update_option('home', 'https://example.test');
+            update_option('siteurl', 'https://example.test/' . $folder);
+            $rules = $body->invoke($this->lockdown(new LockdownSettings([])), ['directory_index_off' => true]);
+            self::assertStringContainsString('  RewriteRule ^' . preg_quote($folder) . "/wp-includes/[^/]+\\.php(/|$) - [F,L]", $rules);
+            self::assertStringContainsString('  RewriteRule ^' . preg_quote($folder) . "/wp-admin/includes/ - [F,L]", $rules);
+        } finally {
+            delete_option('home');
+            delete_option('siteurl');
+        }
+        self::assertStringContainsString("  RewriteRule ^wp-admin/includes/ - [F,L]", $body->invoke($this->lockdown(new LockdownSettings([])), ['directory_index_off' => true]));
+    }
+
     /** @var string */
     private $rootDir;
 
@@ -1328,6 +1349,116 @@ final class LockdownTest extends TestCase
         }
     }
 
+    public function testRevertRestoresFilesThatWordPressSevenLeavesReadOnly(): void
+    {
+        $file = $this->rootDir . '/wp-admin/includes/update.php';
+        $settings = new LockdownSettings();
+        $previousFilesystem = $GLOBALS['wp_filesystem'] ?? null;
+        $GLOBALS['wp_filesystem'] = $this->wordPressSevenFilesystem();
+        try {
+            $lockdown = $this->lockdown($settings);
+            self::assertTrue($lockdown->apply(['read_only_enabled' => true, 'no_exec_enabled' => false, 'directory_index_off' => false],
+                true, 'shieldx_test_lockdown_apply', 'valid-lockdown-nonce')['ok']);
+            self::assertSame('0444', $this->permission($file));
+
+            $result = $lockdown->revert();
+
+            self::assertTrue($result['ok'], (string) $result['message']);
+            self::assertSame('0644', $this->permission($file));
+            self::assertFileDoesNotExist($lockdown->manifestPath());
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previousFilesystem;
+        }
+    }
+
+    public function testRetryRepairsFilesLeftReadOnlyByAnEarlierFailedRevert(): void
+    {
+        $file = $this->rootDir . '/wp-admin/includes/update.php';
+        $settings = new LockdownSettings();
+        $previousFilesystem = $GLOBALS['wp_filesystem'] ?? null;
+        $GLOBALS['wp_filesystem'] = $this->wordPressSevenFilesystem();
+        try {
+            $lockdown = $this->lockdown($settings);
+            self::assertTrue($lockdown->apply(['read_only_enabled' => true, 'no_exec_enabled' => false, 'directory_index_off' => false],
+                true, 'shieldx_test_lockdown_apply', 'valid-lockdown-nonce')['ok']);
+            // The state that 2.8.4 leaves: folders are writable again, files are not, and Lockdown is off.
+            chmod(dirname($file), 0755);
+            $unlisted = dirname($file) . '/owner-choice.php';
+            file_put_contents($unlisted, "<?php\n");
+            chmod($unlisted, 0444);
+            self::assertTrue($settings->markDisabled('reverted_partial', 'Files could not be restored.'));
+
+            $result = $this->lockdown(new LockdownSettings((array) get_option(LockdownSettings::OPTION_NAME)))->revert();
+
+            self::assertTrue($result['ok'], (string) $result['message']);
+            self::assertSame('0644', $this->permission($file));
+            self::assertSame('0444', $this->permission($unlisted), 'A file outside the manifest must keep its mode.');
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previousFilesystem;
+        }
+    }
+
+    public function testFilesystemAdapterReportsTheRealMode(): void
+    {
+        $file = $this->rootDir . '/wp-admin/includes/update.php';
+        $outside = $this->workspace . '/outside.php';
+        file_put_contents($outside, "<?php\n");
+        chmod($file, 0444);
+        chmod($outside, 0444);
+        $previousFilesystem = $GLOBALS['wp_filesystem'] ?? null;
+        $GLOBALS['wp_filesystem'] = $this->wordPressSevenFilesystem();
+        try {
+            $adapter = new FilesystemAdapter();
+            self::assertTrue($adapter->chmod($file, 0644, $this->rootDir)['ok']);
+            self::assertSame('0644', $this->permission($file));
+            self::assertFalse($adapter->chmod($outside, 0644, $this->rootDir)['ok']);
+            self::assertSame('0444', $this->permission($outside));
+
+            // A mode that already holds is a success, also when nothing had to change.
+            self::assertTrue($adapter->chmod($file, 0644, $this->rootDir)['ok']);
+            // Special bits that the host drops do not turn a working change into an error.
+            self::assertTrue($adapter->chmod(dirname($file), 02755, $this->rootDir)['ok']);
+
+            // WordPress reports success and PHP cannot change a pseudo file either.
+            if (is_dir('/proc/self')) {
+                $result = $adapter->chmod('/proc/self/status', 0600, '/proc');
+                self::assertFalse($result['ok']);
+                self::assertSame('chmod_failed', $result['code']);
+            }
+        } finally {
+            $GLOBALS['wp_filesystem'] = $previousFilesystem;
+        }
+    }
+
+    /** WordPress 7.0 treats a 0444 file as if it already had mode 0644. */
+    private function wordPressSevenFilesystem(): object
+    {
+        return new class {
+            public function chmod($path, $mode = false, $recursive = false): bool
+            {
+                unset($recursive);
+                if (strpos((string) $path, '/proc/') === 0) {
+                    return true;
+                }
+                clearstatcache(true, (string) $path);
+
+                return (fileperms((string) $path) & 0777 | 0644) === $mode || chmod((string) $path, (int) $mode);
+            }
+
+            public function put_contents($path, $contents, $mode = false): bool
+            {
+                return file_put_contents((string) $path, (string) $contents) !== false && $this->chmod($path, $mode);
+            }
+
+            public function delete($path, $recursive = false, $type = false): bool
+            {
+                unset($recursive, $type);
+
+                return unlink((string) $path);
+            }
+        };
+    }
+
     private function lockdown(LockdownSettings $settings): Lockdown
     {
         $storage = new FileStorage($this->rootDir . '/wp-content/uploads/.shieldx');
@@ -1377,5 +1508,23 @@ final class LockdownTest extends TestCase
         $perms = fileperms($path);
 
         return $perms === false ? '' : substr(sprintf('%o', $perms), -4);
+    }
+
+    /** Issue 1440: an allowed folder in the address must not open a blocked file. */
+    public function testIssue1440LockdownChecksTheFileThatRuns(): void
+    {
+        $lockdown = $this->lockdown(new LockdownSettings([
+            'enabled' => true,
+            'policy' => ['no_exec_enabled' => true, 'allowlist' => ['wp-content/uploads/tool']],
+        ]));
+        $check = static function (string $uri, string $script = '') use ($lockdown): array {
+            return $lockdown->assessRequest(['uri' => $uri, 'script' => $script]);
+        };
+        self::assertSame('lockdown_allowlist', $check('/wp-content/uploads/tool/a.php')['reason'] ?? '');
+        self::assertSame('lockdown_allowlist', $check('/wp-content/uploads/tool/a.php/x', '/wp-content/uploads/tool/a.php')['reason'] ?? '');
+        self::assertSame('allow', $check('/page/', '/index.php')['action']);
+        self::assertSame('block', $check('/wp-content/uploads/tool/../shell.php')['action']);
+        self::assertSame('block', $check('/wp-content/uploads/tool/a.php', '/wp-content/uploads/shell.php')['action']);
+        self::assertSame('block', $check('//wp-content//uploads/shell.php/x.php')['action']);
     }
 }

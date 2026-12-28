@@ -91,4 +91,30 @@ final class TwoFactorTest extends TestCase
         $GLOBALS['shieldx_test_options'][$lockKey]['until'] = time() - 1;
         self::assertTrue(TwoFactor::verifyTotpOnce($secret, $code, 'login:7', 59, 0));
     }
+
+    /**
+     * Issue 1447: a code that was used on one site of a network must not work again on another site.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testIssue1447UsedCodesCountForTheWholeNetwork(): void
+    {
+        eval('namespace {
+            function is_multisite() { return true; }
+            function get_main_site_id() { return 1; }
+            function is_main_site() { return $GLOBALS["sx_blog"] === 1; }
+            function switch_to_blog($id) { $GLOBALS["sx_stack"][] = $GLOBALS["sx_blog"]; $GLOBALS["sx_sites"][$GLOBALS["sx_blog"]] = $GLOBALS["shieldx_test_transients"] ?? []; $GLOBALS["sx_blog"] = $id; $GLOBALS["shieldx_test_transients"] = $GLOBALS["sx_sites"][$id] ?? []; }
+            function restore_current_blog() { switch_to_blog(array_pop($GLOBALS["sx_stack"])); array_pop($GLOBALS["sx_stack"]); }
+        }');
+        $GLOBALS['sx_blog'] = 1;
+        $GLOBALS['sx_stack'] = [];
+        $GLOBALS['shieldx_test_transients'] = [];
+        $secret = 'JBSWY3DPEHPK3PXP';
+        $code = TwoFactor::totp($secret);
+        self::assertTrue(TwoFactor::verifyTotpOnce($secret, $code, 'totp:7'));
+        switch_to_blog(2);
+        self::assertFalse(TwoFactor::verifyTotpOnce($secret, $code, 'totp:7'));
+        self::assertSame(2, $GLOBALS['sx_blog']);
+    }
 }

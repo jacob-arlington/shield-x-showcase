@@ -563,7 +563,8 @@ final class BackupPolicyTest extends TestCase
         self::assertSame(['backup.upload_queue_cleared' => [50, 60], 'restore_point.upload_queue_cleared' => [50, 60]], $audited);
     }
 
-    public function testWaitingChildCannotBecomeNextScheduledBase(): void
+    /** Issue 1449: a point that only waits for its parent stays a base. A parent that is unknown or stopped ends the chain. */
+    public function testWaitingChildIsTheNextScheduledBaseOnlyWhileItsParentCanStillBeUploaded(): void
     {
         $hook = ScheduledRestorePointRunner::HOOK;
         $manager = new BackupStorageManager($this->storage);
@@ -571,7 +572,25 @@ final class BackupPolicyTest extends TestCase
         self::assertTrue(ScheduledTransferQueue::captured($hook, 'normal', $capture));
         self::assertTrue($manager->scheduledBaseAvailable('normal'));
         self::assertTrue(ScheduledTransferQueue::captured($hook, 'child', $capture + ['waiting_for_parent' => true]));
-        self::assertFalse($manager->scheduledBaseAvailable('child'));
+        self::assertFalse($manager->scheduledBaseAvailable('child'), 'Its parent is not known.');
+
+        $this->storage->ensure();
+        foreach (['child' => 'normal', 'grandchild' => 'child'] as $id => $parent) {
+            $directory = $this->storage->baseDir() . '/restore-points/' . $id;
+            self::assertTrue(mkdir($directory, 0700, true));
+            file_put_contents($directory . '/manifest.json', json_encode(['restore_id' => $id, 'snapshot_mode' => 'incremental', 'base_restore_id' => $parent]));
+        }
+        self::assertTrue(ScheduledTransferQueue::captured($hook, 'grandchild', $capture + ['waiting_for_parent' => true]));
+        self::assertTrue($manager->scheduledBaseAvailable('child'));
+        self::assertTrue($manager->scheduledBaseAvailable('grandchild'));
+
+        set_transient('shieldx_unsendable_child', 1, 60);
+        self::assertFalse($manager->scheduledBaseAvailable('grandchild'), 'The parent of the child is lost on Drive.');
+        delete_transient('shieldx_unsendable_child');
+        self::assertTrue(ScheduledTransferQueue::captured($hook, 'normal', $capture + ['transfer_blocked' => true]));
+        self::assertFalse($manager->scheduledBaseAvailable('grandchild'), 'The first point is damaged.');
+        self::assertTrue(ScheduledTransferQueue::captured($hook, 'normal', ['destination' => str_repeat('a', 64)] + $capture));
+        self::assertFalse($manager->scheduledBaseAvailable('grandchild'), 'The first point belongs to another Drive.');
     }
 
     /** Issue 1415: a queued upload continues after one minute, and a stopped worker never leaves it without a plan. */

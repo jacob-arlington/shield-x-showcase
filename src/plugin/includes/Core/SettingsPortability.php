@@ -43,7 +43,7 @@ final class SettingsPortability
     public const SHARED_MODULES = ['hardening', 'lockdown', 'scheduled_backups', 'scheduled_restore_points', 'backup_storage', 'restore_policy'];
     private const RATE_FIELDS = [
         'request_rate_enabled', 'request_rate_mode', 'request_limit', 'request_window_seconds',
-        'burst_limit', 'burst_window_seconds', 'login_protection_enabled', 'login_failure_limit',
+        'burst_limit', 'burst_window_seconds', 'limit_cart_refreshes_early', 'login_protection_enabled', 'login_failure_limit',
         'login_window_seconds', 'login_lockout_seconds', 'endpoint_profiles',
     ];
 

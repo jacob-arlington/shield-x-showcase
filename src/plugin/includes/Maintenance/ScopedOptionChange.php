@@ -25,6 +25,12 @@ final class ScopedOptionChange
         }
 
         $updated = self::project($raw, SetupFieldDiff::capture($expected, $desired)) + $required;
+        // A missing or ignored field can follow another field. Store it when that would change its value.
+        foreach ($normalize($updated) as $field => $value) {
+            if (array_key_exists($field, $desired) && $value !== $desired[$field] && !is_array($value) && !is_array($desired[$field])) {
+                $updated[$field] = $desired[$field];
+            }
+        }
         if ($normalize($updated) !== $desired) {
             throw new \RuntimeException('The requested changes could not be projected onto the stored settings.');
         }

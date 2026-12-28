@@ -21,6 +21,8 @@ final class RateLimitSettingsTest extends TestCase
         self::assertTrue($settings->loginProtectionEnabled());
         self::assertSame(5, $settings->loginFailureLimit());
         self::assertArrayHasKey('login_lockout_seconds', $all);
+        self::assertFalse($settings->limitsCartRefreshesEarly());
+        self::assertFalse((new RateLimitSettings(['request_limit' => 60]))->all()['limit_cart_refreshes_early'], 'Settings saved by an older version keep the old behavior.');
     }
 
     public function testInvalidValuesAreBoundedAndModeFallsBackToLogOnly(): void
@@ -53,5 +55,12 @@ final class RateLimitSettingsTest extends TestCase
 
         self::assertSame(3600, $settings->loginWindowSeconds());
         self::assertSame(3600, $settings->loginLockoutSeconds());
+    }
+
+    public function testSettingsImportAcceptsEveryRateSetting(): void
+    {
+        $accepted = (new \ReflectionClass(\ShieldX\Core\SettingsPortability::class))->getConstant('RATE_FIELDS');
+
+        self::assertSame(array_keys((new RateLimitSettings())->all()), $accepted);
     }
 }

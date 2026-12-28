@@ -4279,7 +4279,7 @@ final class Plugin
         $rules = $this->waf()->rules();
         $ruleSummary = $this->waf()->ruleSummary();
         $rateLimitSummary = $this->rateLimiter()->summary();
-        $scannerSummary = $this->scanner()->summary();
+        $scannerSummary = $this->scanner()->statusSummary();
         $scannerSummary['schedule'] = $this->scheduledScanSummary(false);
         $scannerSummary['vulnerability'] = VulnerabilityScanner::fromWordPress()->status();
         $addonSummary = AddonRegistry::fromWordPress()->summary();
@@ -5199,28 +5199,21 @@ final class Plugin
     {
         $uri = (string) ($request['uri'] ?? '');
         $path = self::inspectionBypassPath($uri);
+        $script = (string) ($request['script'] ?? '');
 
         if (self::isVerifiedCronSpawn($request)) {
             return true;
         }
 
-        if (in_array($path, AddonRegistry::fromWordPress()->externalPaths(), true)) {
-            return true;
-        }
-
-        if (strpos($path, '/shieldx-cap/') === 0 || strpos($path, '/index.php/shieldx-cap/') === 0) {
-            return true;
-        }
-
-        if (HumanChallenge::fromWordPress()->isLocalStandaloneEndpointRequest($uri)) {
-            return true;
-        }
+        // The challenge endpoint, the external runners and the add-on endpoints answer before this inspection and then stop.
+        // A request that still arrives here is one that WordPress answers, so its address earns no exception.
 
         if (self::isStaticAssetInspectionBypassUri($uri) && (string) ($request['query_string'] ?? '') === '') {
             return true;
         }
 
-        if (self::isWordPressUpdateRequest($path, $uri)) {
+        // WordPress runs the start code of every plugin before it asks for a sign-in, so a visitor gets no exception here.
+        if (($script === '' || $script === $path) && self::isWordPressUpdateRequest($path, $uri) && self::currentUserCanUpdateOrInstall()) {
             return true;
         }
 
@@ -5238,7 +5231,9 @@ final class Plugin
     {
         $uri = (string) ($request['uri'] ?? '');
         if (basename(explode('?', $uri, 2)[0]) !== 'wp-cron.php'
-            || !function_exists('site_url') || !function_exists('get_transient')) {
+            || !function_exists('site_url') || !function_exists('get_transient')
+            // In this mode the token is part of the address that a visitor sees, and WordPress never opens wp-cron.php itself.
+            || (defined('ALTERNATE_WP_CRON') && ALTERNATE_WP_CRON)) {
             return false;
         }
         $cronPath = wp_parse_url(site_url('wp-cron.php'), PHP_URL_PATH);
@@ -5373,12 +5368,13 @@ final class Plugin
 
     private static function isWordPressUpdateRequest(string $path, string $uri): bool
     {
-        if (in_array($path, ['/wp-admin/update.php', '/wp-admin/update-core.php'], true)) {
-            return true;
-        }
-
-        if (!in_array($path, ['/wp-admin/plugins.php', '/wp-admin/plugin-install.php', '/wp-admin/themes.php', '/wp-admin/theme-install.php'], true)) {
+        $page = basename($path);
+        if (!in_array($page, ['update.php', 'update-core.php', 'plugins.php', 'plugin-install.php', 'themes.php', 'theme-install.php'], true)
+            || !in_array($path, self::adminPagePaths($page), true)) {
             return false;
+        }
+        if (in_array($page, ['update.php', 'update-core.php'], true)) {
+            return true;
         }
 
         $query = [];
@@ -5391,6 +5387,29 @@ final class Plugin
             $action = isset($query[$key]) && is_scalar($query[$key]) ? (string) $query[$key] : '';
             $action = strtolower((string) preg_replace('/[^a-z0-9_-]+/', '', $action));
             if (in_array($action, self::wordpressUpdateActions(), true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @return array<int,string> The addresses of an admin page on this site and in its network, also when WordPress runs in a folder. */
+    private static function adminPagePaths(string $page): array
+    {
+        $paths = [RequestPath::adminEndpointPath($page)];
+        if (function_exists('is_multisite') && is_multisite() && function_exists('network_admin_url')) {
+            $paths[] = self::inspectionBypassPath((string) network_admin_url($page));
+        }
+
+        return $paths;
+    }
+
+    /** WordPress knows the signed-in user before "init". On a network only the network administrator has these rights. */
+    private static function currentUserCanUpdateOrInstall(): bool
+    {
+        foreach (['update_plugins', 'update_themes', 'update_core', 'install_plugins', 'install_themes'] as $capability) {
+            if (function_exists('current_user_can') && current_user_can($capability)) {
                 return true;
             }
         }

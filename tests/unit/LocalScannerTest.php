@@ -1893,6 +1893,56 @@ final class LocalScannerTest extends TestCase
         return new ScheduledScanRunner($scanner, $settings);
     }
 
+    public function testSkippedFilesNeverExceedTheTotal(): void
+    {
+        file_put_contents($this->contentDir . '/plugins/example/one.php', '<?php echo 1;');
+        file_put_contents($this->contentDir . '/plugins/example/two.php', '<?php echo 2;');
+        foreach (range(1, 5) as $index) {
+            file_put_contents($this->contentDir . '/plugins/example/image-' . $index . '.png', 'image');
+        }
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir,
+            $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+        $quick = $scanner->runQuickScan(50, ['plugins']);
+        $job = $scanner->startProgressiveScan(50, ['plugins']);
+        $progressive = $scanner->runProgressiveScanBatch((string) $job['scan_id'], 10, 5)['result'];
+
+        self::assertSame([2, 2, 0, 5], [$quick['files_total'], $quick['files_scanned'], $quick['files_skipped'], $quick['files_excluded']]);
+        self::assertSame([2, 0, 2, 5], [$progressive['files_total'], $progressive['files_scanned'], $progressive['files_skipped'], $progressive['files_excluded']]);
+    }
+
+    public function testEachScheduledRunLogsTheCostOfItsStages(): void
+    {
+        $this->interruptedScan($scanner);
+        $storage = new FileStorage($this->rootDir . '/storage');
+        $settings = new ScheduledScanSettings(['sections' => ['file' => ['enabled' => false, 'scopes' => ['plugins']]]]);
+        $logger = new \ShieldX\Security\AuditLogger($storage);
+        $runner = new ScheduledScanRunner($scanner, $settings, $logger);
+        $id = $runner->run(true)['scan_id'];
+        self::assertSame('completed', $runner->run(true, 'file', $id)['status']);
+        $logger->flush();
+
+        $records = [];
+        foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($this->rootDir . '/storage', \FilesystemIterator::SKIP_DOTS)) as $file) {
+            foreach (file($file->getPathname()) as $line) {
+                $record = strpos($line, '"scan.run_measured"') !== false ? json_decode($line, true) : null;
+                if (is_array($record)) {
+                    $records[] = $record['context'];
+                }
+            }
+        }
+        self::assertSame(['running', 'completed'], array_column($records, 'status'));
+        self::assertSame([$id, $id], array_column($records, 'scan_id'));
+        self::assertSame(1301, $records[1]['files_total']);
+        self::assertArrayHasKey('discovery', $records[0]['stages']);
+        self::assertArrayHasKey('unchanged_check', $records[0]['stages']);
+        foreach ($records as $record) {
+            self::assertGreaterThan(0, $record['stages']['rules']['calls']);
+            self::assertEqualsWithDelta($record['seconds'], array_sum(array_column($record['stages'], 'seconds')), 0.3);
+        }
+        self::assertArrayHasKey('checkpoint', $records[0]['stages']);
+        self::assertArrayHasKey('finish', $records[1]['stages']);
+    }
+
     public function testFinishedScanCannotBeReplayedAfterRefusedCursorDeletion(): void
     {
         $runner = $this->interruptedScan();
@@ -2203,6 +2253,189 @@ final class LocalScannerTest extends TestCase
         self::assertSame('failed', $last['status']);
         self::assertSame('scan_blocked', $last['reason']);
         self::assertLessThanOrEqual(6, $i);
+    }
+
+    /** Run a scan that the server stops at a moment inside it: everything saved after that moment is undone. */
+    private function stoppedRun(LocalScanner $scanner, ScheduledScanRunner $runner, object $repository, string $moment, array $args): void
+    {
+        $storage = $this->rootDir . '/storage';
+        $saved = [];
+        $repository->hooks = [$moment => function () use (&$saved, $storage): void {
+            if ($saved === []) {
+                $saved = [$GLOBALS['shieldx_test_options'], $GLOBALS['shieldx_test_cron_events'], $this->storedFiles($storage)];
+            }
+        }];
+        $runner->run(...$args);
+        $repository->hooks = [];
+        self::assertNotSame([], $saved, 'The run did not reach the moment.');
+        self::assertNotEmpty($saved[0]['shieldx_scheduled_scan_lease_file'] ?? [], 'The run still held its lock.');
+        [$GLOBALS['shieldx_test_options'], $GLOBALS['shieldx_test_cron_events'], $files] = $saved;
+        // The lock of a stopped run expires.
+        unset($GLOBALS['shieldx_test_options']['shieldx_scheduled_scan_lease_file']);
+        foreach ($this->storedFiles($storage) as $path => $contents) {
+            isset($files[$path]) ?: unlink($path);
+        }
+        foreach ($files as $path => $contents) {
+            file_put_contents($path, $contents);
+        }
+        $scanner->releaseMemory();
+    }
+
+    /** @return array<string,string> */
+    private function storedFiles(string $root): array
+    {
+        $files = [];
+        if (is_dir($root)) {
+            foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS)) as $file) {
+                $files[$file->getPathname()] = (string) file_get_contents($file->getPathname());
+            }
+        }
+
+        return $files;
+    }
+
+    /** @return array{0:LocalScanner,1:ScheduledScanRunner,2:object} */
+    private function stoppableScan(): array
+    {
+        $this->interruptedScan();
+        $repository = new class extends ScanRepository {
+            /** @var array<string,callable> */
+            public $hooks = [];
+
+            public function startScan(string $scanId, string $type): void
+            {
+                isset($this->hooks['start']) && ($this->hooks['start'])();
+            }
+
+            public function fileRecord(string $path): ?array
+            {
+                isset($this->hooks['file']) && ($this->hooks['file'])();
+
+                return null;
+            }
+
+            public function resolveScannerIssuesFromResults(\ShieldX\Storage\ScanResultStore $results, array $completedPrefixes, int $cursor, string $scanStartedAt): array
+            {
+                return ['cursor' => $cursor, 'done' => true];
+            }
+        };
+        $scanner = new LocalScanner($repository, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, new FileStorage($this->rootDir . '/storage'));
+
+        return [$scanner, new ScheduledScanRunner($scanner, new ScheduledScanSettings(['sections' => ['file' => ['enabled' => false, 'scopes' => ['plugins']]]])), $repository];
+    }
+
+    public function testIssue1454AScanThatTheServerStoppedIsContinued(): void
+    {
+        foreach (['start', 'file'] as $moment) {
+            [$scanner, $runner, $repository] = $this->stoppableScan();
+            $this->stoppedRun($scanner, $runner, $repository, $moment, [true]);
+            [$id] = $this->scheduledJob();
+            self::assertNotSame('', $id);
+            self::assertFalse(wp_next_scheduled(ScheduledScanRunner::MANUAL_CONTINUATION, ['file', $id]));
+            // The run could not write its own history. The hourly repair says what happened and plans the next run.
+            sleep(1);
+            ScheduledScanRunner::retryContinuation();
+            self::assertNotFalse(wp_next_scheduled(ScheduledScanRunner::MANUAL_CONTINUATION, ['file', $id]), $moment);
+            self::assertSame('paused', get_option('shieldx_scheduled_scan_last_run_file')['last_status'], $moment);
+            for ($i = 0, $result = $runner->run(true, 'file', $id); $result['status'] === 'running' && $i < 5; ++$i) {
+                $result = $runner->run(true, 'file', $result['scan_id']);
+            }
+            self::assertSame('completed', $result['status'], $moment . ' ' . ($result['error'] ?? '') . ($result['reason'] ?? ''));
+            // A finished scan is not started again.
+            ScheduledScanRunner::retryContinuation();
+            self::assertEmpty(get_option('shieldx_scheduled_scan_progress_file'));
+            self::assertSame('stale_continuation', $runner->run(true, 'file', $id)['reason']);
+        }
+    }
+
+    public function testIssue1454ARunThatStillWorksIsNotStartedTwice(): void
+    {
+        [, $runner, $repository] = $this->stoppableScan();
+        $planned = null;
+        $second = null;
+        $repository->hooks = ['file' => function () use (&$planned, &$second, $runner): void {
+            if ($planned === null) {
+                $planned = false;
+                ScheduledScanRunner::retryContinuation();
+                [$id] = $this->scheduledJob();
+                $planned = wp_next_scheduled(ScheduledScanRunner::MANUAL_CONTINUATION, ['file', $id]);
+                $second = (clone $runner)->run(true, 'file', $id)['status'];
+            }
+        }];
+        $runner->run(true);
+        self::assertFalse($planned);
+        self::assertSame('skipped', $second);
+    }
+
+    public function testIssue1454AScanThatAlwaysDiesStopsAfterFiveRuns(): void
+    {
+        [$scanner, $runner, $repository] = $this->stoppableScan();
+        $this->stoppedRun($scanner, $runner, $repository, 'file', [true]);
+        [$id] = $this->scheduledJob();
+        for ($run = 2; $run <= 5; ++$run) {
+            $this->stoppedRun($scanner, $runner, $repository, 'file', [true, 'file', $id]);
+            self::assertSame($run, get_option('shieldx_scheduled_scan_progress_file')['stopped_runs']);
+        }
+        $result = $runner->run(true, 'file', $id);
+        self::assertSame('failed', $result['status']);
+        self::assertSame('runs_stopped', $result['reason']);
+        self::assertSame('failed', get_option('shieldx_scheduled_scan_last_run_file')['last_status']);
+        self::assertEmpty(get_option('shieldx_scheduled_scan_progress_file'));
+        wp_clear_scheduled_hook(ScheduledScanRunner::MANUAL_CONTINUATION, ['file', $id]);
+        ScheduledScanRunner::retryContinuation();
+        self::assertFalse(wp_next_scheduled(ScheduledScanRunner::MANUAL_CONTINUATION, ['file', $id]));
+        // The next planned scan starts fresh.
+        self::assertSame('running', $runner->run(true)['status']);
+        self::assertArrayNotHasKey('stopped_runs', get_option('shieldx_scheduled_scan_progress_file'));
+    }
+
+    public function testIssue1454StopsThatStillMakeProgressDoNotCount(): void
+    {
+        [$scanner, $runner, $repository] = $this->stoppableScan();
+        $this->stoppedRun($scanner, $runner, $repository, 'file', [true]);
+        [$id, $checkpoint] = $this->scheduledJob();
+        $state = get_option('shieldx_scheduled_scan_progress_file');
+        update_option('shieldx_scheduled_scan_progress_file', ['stopped_runs' => 5, 'progress_mark' => 'earlier'] + $state);
+        self::assertFileExists($checkpoint);
+        self::assertContains($runner->run(true, 'file', $id)['status'], ['running', 'completed']);
+        // A state saved by 2.8.4 has no count.
+        update_option('shieldx_scheduled_scan_progress_file', ['scan_id' => $id, 'type' => 'file', 'retry_continuation' => false, 'forced' => true, 'updated_at' => 'x']);
+        self::assertNotSame('runs_stopped', $runner->run(true, 'file', $id)['reason'] ?? '');
+    }
+
+    public function testIssue1457AnUnusualFileDoesNotStopTheScan(): void
+    {
+        mkdir($this->contentDir . '/plugins/aaa-clean', 0755, true);
+        mkdir($this->contentDir . '/plugins/zzz-last', 0755, true);
+        file_put_contents($this->contentDir . '/plugins/aaa-clean/a.php', '<?php $tab = sanitize_key($_GET["tab"]); $line = "$class::$method($args) $a->$b($c)"; copy($a, $b);');
+        file_put_contents($this->contentDir . '/plugins/zzz-last/z.php', '<?php ev' . 'al($_POST["x"]);');
+        $result = $this->finishScan(new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir));
+        self::assertSame('completed', $result['status'] ?? '', (string) wp_json_encode($result));
+        $found = array_column($result['issues'] ?? $result['findings'] ?? [], 'affected_path', 'rule_id');
+        self::assertStringEndsWith('plugins/zzz-last/z.php', $found['SX-SCAN-MALWARE-012'] ?? '');
+        self::assertStringNotContainsString('aaa-clean', implode(' ', $found));
+    }
+
+    public function testIssue1468StatusDoesNotCountFiles(): void
+    {
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+        $full = array_column($scanner->summary()['scopes'], null, 'key') ?: $scanner->summary()['scopes'];
+        $status = array_column($scanner->statusSummary()['scopes'], null, 'key') ?: $scanner->statusSummary()['scopes'];
+        self::assertSame(array_keys($full), array_keys($status));
+        foreach ($full as $key => $scope) {
+            $names = array_keys($scope);
+            $kept = array_keys($status[$key]);
+            sort($names);
+            sort($kept);
+            self::assertSame($names, $kept, 'The answer keeps its fields.');
+            self::assertSame(empty($scope['database']) ? null : 0, $status[$key]['file_count']);
+        }
+        foreach (['Core/Plugin.php' => 'status', 'WPCLI/ScanCommand.php' => 'status'] as $file => $method) {
+            $code = (string) file_get_contents(dirname(__DIR__, 2) . '/src/plugin/includes/' . $file);
+            self::assertSame(1, preg_match('~function ' . $method . '\([^{]*\{(.*?)\n    \}~s', $code, $match));
+            self::assertStringContainsString('statusSummary()', $match[1]);
+            self::assertStringNotContainsString('canner()->summary()', $match[1]);
+        }
     }
 
     public function testIssue1311FullScanClosesFindingsOfDeletedFilesOnly(): void

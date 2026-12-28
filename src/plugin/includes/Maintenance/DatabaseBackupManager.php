@@ -30,10 +30,12 @@ final class DatabaseBackupManager
      * Keep a small inline row view for legacy integrations. Larger progressive
      * exports are represented by immutable archive parts and never assembled
      * into one JSON document. This is a format-compatibility choice, not a
-     * processing or retention ceiling.
+     * processing or retention ceiling. Formatting can make the inline rows
+     * several times larger, and the result must stay below
+     * BackupZip::MAX_DATABASE_PAYLOAD_BYTES or it cannot be read again.
      */
     private const LEGACY_INLINE_PART_COUNT = 32;
-    private const LEGACY_INLINE_BYTES = 16777216;
+    private const LEGACY_INLINE_BYTES = 2097152;
     private const TABLE_COPY_ATTEMPTS = 4;
     private const UNIQUE_CHECK_ROWS = 200000;
     private const UNIQUE_CHECK_PAGES = 20;
@@ -71,6 +73,21 @@ final class DatabaseBackupManager
 
     /** @var array<int,string> Tables that failed the last locked comparison. */
     private $changedRestoreTables = [];
+
+    /** @var array{other:array<int,string>,changed:array<int,string>,undone:array<int,string>,unclear:array<int,string>} What the last restore plan found out about another WordPress installation. */
+    private $siteNotes = ['other' => [], 'changed' => [], 'undone' => [], 'unclear' => []];
+
+    /** @var array<string,bool> Tables of another installation that an earlier restore overwrote. This undo puts them back, or not when the value is false. */
+    private $otherSiteUndo = [];
+
+    /** @var array<int,string> Missing tables that this restore created and must remove again when it fails. */
+    private $createdRestoreTables = [];
+
+    /** @var array<string,array<string,mixed>> Tables that an undo empties together with its other changes and removes afterwards, with the rows that they must still hold. */
+    private $removedByUndo = [];
+
+    /** @var array<string,bool> Tables that an earlier restore created and that this undo leaves in place. */
+    private $keptByUndo = [];
 
     /** @var string Why the last archive check refused a table, or empty for any other reason. */
     private $restoreRefusal = '';
@@ -1134,7 +1151,7 @@ final class DatabaseBackupManager
 
     private function tableIsTransactional(string $table): bool
     {
-        $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $table), defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
+        $row = $this->tableStatus($table);
 
         return is_array($row) && strcasecmp((string) ($row['Engine'] ?? $row['engine'] ?? ''), 'InnoDB') === 0;
     }
@@ -1821,7 +1838,7 @@ final class DatabaseBackupManager
             $manifest['retention_candidate'] = $tables !== [] && in_array($format, ['shieldx-db-json-v1', 'shieldx-db-json-v2'], true)
                 && ($manifest['row_export_mode'] ?? '') === 'complete' && empty($manifest['warning_count'])
                 && empty($manifest['truncated_tables']) && is_array($manifest['tables'] ?? null)
-                && array_diff($tables, array_column($manifest['tables'], 'name')) === [];
+                && array_diff($tables, array_column($this->configuredTables($manifest['tables']), 'name')) === [];
             if ($manifest['retention_candidate']) {
                 foreach ($manifest['tables'] as $table) {
                     if (!empty($table['truncated']) || !isset($table['rows_exported'], $table['create_sql'])) {
@@ -2090,7 +2107,7 @@ final class DatabaseBackupManager
 
         $decoded['_path'] = $path;
 
-        return $decoded;
+        return $this->configuredArchive($decoded);
     }
 
     /** Bind the ZIP and its signed manifest. A parts download can rebuild the ZIP
@@ -2169,7 +2186,7 @@ final class DatabaseBackupManager
         }
         if ($forRestore) {
             try {
-                $keys = $this->foreignKeys(array_column($payload['tables'], 'name'), false);
+                $keys = $this->foreignKeys($this->restoreTableNames($payload['tables']), false);
                 if ($keys) {
                     $this->verifyCapturedKeys($payload, $keys);
                 }
@@ -2270,10 +2287,14 @@ final class DatabaseBackupManager
             if (!is_array($backup) || !empty($backup['setup_restore_id'])) {
                 throw new \RuntimeException('The database backup was not found or cannot be restored from Backup.');
             }
+            $this->otherSiteUndo = [];
             if (!empty($backup['restore_intent'])) {
                 $undo = [];
+                $this->allowOtherSiteUndo($backup);
+                $names = $this->restoreTableNames((array) ($backup['tables'] ?? []));
                 try {
-                    $undo = $this->restore($backupId);
+                    // A saved table that was deleted since then has no rows to compare. Restore this copy like any other backup.
+                    $undo = $this->missingRestoreTables($names) === [] ? $this->restore($backupId) : ['changed_tables' => $names];
                 } finally {
                     if (!$wasLocal && !empty($backup['restore_intent']['drive_required']) && empty($undo['changed_tables'])) {
                         BackupStorageManager::fromWordPress()->retirePreparedDatabaseRestoreBackup($backup['_path']);
@@ -2338,7 +2359,7 @@ final class DatabaseBackupManager
         $recorded = $this->resumableJobs->read($jobType, $backupId);
         if (($recorded['status'] ?? '') === 'completed' && ($recorded['user_id'] ?? null) === $userId) {
             return ['ok' => true, 'pre_change_backup_id' => $backupId, 'backup_id' => $recorded['source_backup'],
-                'late_backup' => !empty($recorded['late_backup'])];
+                'late_backup' => !empty($recorded['late_backup']), 'notice' => (string) ($recorded['restore_notice'] ?? '')];
         }
         $path = $this->existingBackupPath($backupId);
         if ($path === '' || empty($this->readBackupMetadata($path)['prepare_restore_apply'])) {
@@ -2370,7 +2391,7 @@ final class DatabaseBackupManager
             $sourceId = (string) ($intent['source'] ?? '');
             if (($state['status'] ?? '') === 'completed') {
                 return ['ok' => true, 'pre_change_backup_id' => $backupId, 'backup_id' => $sourceId,
-                    'late_backup' => !empty($state['late_backup'])];
+                    'late_backup' => !empty($state['late_backup']), 'notice' => (string) ($state['restore_notice'] ?? '')];
             }
             if (($state['status'] ?? '') === 'failed') {
                 $failure['message'] = (string) ($state['last_error'] ?? $failure['message']);
@@ -2382,8 +2403,22 @@ final class DatabaseBackupManager
             }
             // Remove only a copy that this undo downloaded. A copy that was already here may be the last one.
             $download = !empty($intent['source_downloaded']) ? $source['_path'] : '';
+            // The first step included a table of another site only after its check, so the signed scope names it.
+            $written = (array) ($source['restore_intent']['tables'] ?? []);
+            $this->otherSiteUndo = array_map('is_array', array_intersect_key($written, (array) ($intent['tables'] ?? [])))
+                + array_fill_keys(array_keys($written), false);
             $tables = $this->tablesForRestore((array) ($source['tables'] ?? []), null);
+            $siteNotes = $this->siteNotes;
             $saved = $this->verifiedPreChangeDatabaseArchive($backupId, $source, $tables);
+            foreach ($tables as $table) {
+                // The other site stayed open. The new copy must still show exactly the rows of the restore that is undone.
+                if (in_array($table['name'], $siteNotes['undone'], true)
+                    && !hash_equals((string) $written[$table['name']]['sha256'], $this->savedRestoreScope($saved, [$table])[$table['name']]['sha256'])) {
+                    /* translators: %s: database table name. */
+                    $failure['message'] = sprintf(__('Table %s of another WordPress site changed while the restore was prepared. No tables were changed. Start the restore again.', 'xerotact-shield-x-security'), (string) $table['name']);
+                    return $failure;
+                }
+            }
             $retry = ($state['phase'] ?? '') === 'applying';
             $driveRequired = !empty($intent['drive_required']);
             if (!$retry) {
@@ -2439,11 +2474,12 @@ final class DatabaseBackupManager
             $result = $this->restoreWithTableGuard($source, $tables, $saved, $retry);
             // Edits made while the site was open are never replaced. A repeated step may belong to an old, already applied restore.
             $closed = !$retry && DatabaseRestoreMaintenance::active($backupId);
-            for ($attempt = 0; $closed && $attempt < 2 && !empty($result['changed_tables']); $attempt++) {
+            for ($attempt = 0; $closed && $attempt < 2 && !empty($result['changed_tables'])
+                && array_intersect($result['changed_tables'], $siteNotes['undone']) === []; $attempt++) {
                 // The site was closed, so only plugins loaded by the restore steps wrote here. Save those tables again first.
                 try {
                     $saved['locked_scope'] = array_replace(
-                        $saved['locked_scope'] ?? $this->archiveRestoreScope($saved, $tables),
+                        $saved['locked_scope'] ?? $this->savedRestoreScope($saved, $tables),
                         $this->captureLateRestoreTables($source, $tables, (array) $result['changed_tables'])
                     );
                     if (!DatabaseRestoreMaintenance::active($backupId)) {
@@ -2462,6 +2498,12 @@ final class DatabaseBackupManager
                 $result['late_backup'] = true;
             }
             if (!empty($result['ok'])) {
+                // The site was used since an earlier restore created these tables, so they stay.
+                $kept = array_values(array_diff((array) ($source['restore_intent']['missing'] ?? []), $this->missingRestoreTables((array) ($source['restore_intent']['missing'] ?? []), false)));
+                $result = $this->withRestoreNotice($result, $siteNotes, $kept);
+                if (($result['notice'] ?? '') !== '') {
+                    $this->resumableJobs->checkpoint($jobType, $backupId, ['restore_notice' => $result['notice']]);
+                }
                 if ($this->resumableJobs->complete($jobType, $backupId) && $driveRequired) {
                     // Release our reader before requesting exclusive retirement. Keep the apply lock.
                     fclose($archiveLock);
@@ -2608,7 +2650,16 @@ final class DatabaseBackupManager
             }
         }
 
+        $this->allowOtherSiteUndo($backup);
         $tables = $this->tablesForRestore((array) ($backup['tables'] ?? []), $selectedTables);
+        $siteNotes = $this->siteNotes;
+        $otherSiteTables = array_merge($siteNotes['other'], $siteNotes['changed']);
+        if ($tables === [] && $otherSiteTables !== []) {
+            return [
+                'ok' => false, 'backup_id' => $backupId, 'skipped' => true, 'other_site_tables' => $otherSiteTables,
+                'message' => implode(' ', $this->otherSiteNotices($siteNotes)) . ' ' . __('No tables were changed.', 'xerotact-shield-x-security'),
+            ];
+        }
         if ($selectedTables !== null && $tables === []) {
             return [
                 'ok' => false, 'backup_id' => $backupId, 'skipped' => true,
@@ -2619,6 +2670,13 @@ final class DatabaseBackupManager
         try {
             if (!empty($backup['restore_intent'])) {
                 $expected = $this->restoreIntentScope($backup, $tables);
+                if ($selectedTables === null) {
+                    // The restore that this backup undoes had to create these tables.
+                    $expected['remove'] = array_intersect_key(
+                        (array) ($backup['restore_intent']['tables'] ?? []),
+                        array_fill_keys(array_map('strval', (array) ($backup['restore_intent']['missing'] ?? [])), true)
+                    );
+                }
             }
         } catch (\Throwable $error) {
             return ['ok' => false, 'backup_id' => $backupId, 'message' => $error->getMessage()];
@@ -2631,17 +2689,107 @@ final class DatabaseBackupManager
         if (!empty($result['ok']) && $selectedTables !== null) {
             $result['tables_skipped'] = count((array) ($backup['tables'] ?? [])) - count($tables);
         }
+        return $this->withRestoreNotice($result, $siteNotes, (array) ($result['kept_tables'] ?? []));
+    }
+
+    /**
+     * Name what a finished restore left alone. The restored row and table counts never include these tables.
+     *
+     * @param array<string,mixed> $result
+     * @param array{other:array<int,string>,changed:array<int,string>,undone:array<int,string>,unclear:array<int,string>} $siteNotes
+     * @param array<int,string> $kept
+     * @return array<string,mixed>
+     */
+    private function withRestoreNotice(array $result, array $siteNotes, array $kept): array
+    {
+        if (empty($result['ok'])) {
+            return $result;
+        }
+        $notices = $this->otherSiteNotices($siteNotes);
+        $skipped = array_merge($siteNotes['other'], $siteNotes['changed']);
+        if ($skipped !== []) {
+            $result['other_site_tables'] = $skipped;
+        }
+        if ($siteNotes['undone'] !== []) {
+            $result['other_site_restored'] = $siteNotes['undone'];
+        }
+        if ($siteNotes['unclear'] !== []) {
+            $result['unclear_tables'] = $siteNotes['unclear'];
+        }
+        if ($kept !== []) {
+            $notices[] = sprintf(
+                /* translators: %s: comma-separated database table names. */
+                __('These tables were created by the earlier restore. SHIELD-X could not remove them safely, so they were kept: %s.', 'xerotact-shield-x-security'),
+                self::tableNameList($kept)
+            );
+        }
+        if ($notices !== []) {
+            $result['notice'] = implode(' ', $notices);
+        }
+
         return $result;
+    }
+
+    /**
+     * @param array{other:array<int,string>,changed:array<int,string>,undone:array<int,string>,unclear:array<int,string>} $siteNotes
+     * @return array<int,string>
+     */
+    private function otherSiteNotices(array $siteNotes): array
+    {
+        $texts = [
+            /* translators: %s: comma-separated database table names. */
+            'other' => __('Not restored, because these tables belong to another WordPress site in the same database: %s.', 'xerotact-shield-x-security'),
+            /* translators: %s: comma-separated database table names. */
+            'changed' => __('These tables belong to another WordPress site in the same database. They changed after the earlier restore, or depend on a table that changed, so they were not put back: %s.', 'xerotact-shield-x-security'),
+            /* translators: %s: comma-separated database table names. */
+            'undone' => __('The earlier restore had also replaced these tables of another WordPress site in the same database. They were put back too: %s.', 'xerotact-shield-x-security'),
+            /* translators: %s: comma-separated database table names. */
+            'unclear' => __('These tables were restored too, but they can also belong to another WordPress site in the same database. Check that site: %s.', 'xerotact-shield-x-security'),
+        ];
+        $notices = [];
+        foreach ($texts as $key => $text) {
+            if ($siteNotes[$key] !== []) {
+                $notices[] = sprintf($text, self::tableNameList($siteNotes[$key]));
+            }
+        }
+
+        return $notices;
+    }
+
+    /** @param array<int,string> $tables */
+    private static function tableNameList(array $tables): string
+    {
+        return implode(', ', array_slice($tables, 0, 40)) . (count($tables) > 40 ? ', …' : '');
     }
 
     /** Capture exactly the existing base tables that a verified restore would replace. */
     private function startRestoreTableBackup(array $backup, array $tables, int $userId, bool $driveRequired, bool $sourceDownloaded = false): array
     {
         $names = array_column($tables, 'name');
-        if (count($names) !== count(array_unique($names)) || $names !== $this->selectedTables($names, $this->discoverTables())) {
-            throw new \RuntimeException('The required backup could not cover a missing, ambiguous, or non-table target. The database restore did not start.');
+        $repeated = array_diff_assoc($names, array_unique($names));
+        if ($repeated !== []) {
+            $error = $this->unclearRestoreTable((string) reset($repeated));
+            throw $error;
         }
-        $this->assertScopedRestoreTables($tables);
+        if (!BackupScope::allowsTables($this->wpdb, $names)) {
+            throw new \RuntimeException('The requested database tables are outside the current site scope.');
+        }
+        $missing = $this->missingRestoreTables($names);
+        $existing = array_values(array_filter($tables, static function (array $table) use ($missing): bool {
+            return !in_array($table['name'], $missing, true);
+        }));
+        foreach ($tables as $table) {
+            if (in_array($table['name'], $missing, true) && $this->missingTableSql($table) === '') {
+                /* translators: %s: database table name. */
+                $error = $this->restoreTableError(__('Table %s is missing, and the backup cannot create it as an InnoDB table. No tables were changed.', 'xerotact-shield-x-security'), (string) $table['name']);
+                throw $error;
+            }
+        }
+        if ($existing === []) {
+            // Every table is missing, so there is nothing to save first.
+            return $this->restore((string) ($backup['backup_id'] ?? ''));
+        }
+        $this->assertScopedRestoreTables($existing);
         $intent = [
             'version' => 1,
             'source' => (string) ($backup['backup_id'] ?? ''),
@@ -2649,17 +2797,78 @@ final class DatabaseBackupManager
             'authorized_user' => $userId,
             'drive_required' => $driveRequired,
             'source_downloaded' => $sourceDownloaded,
-            'tables' => $this->archiveRestoreScope($backup, $tables),
+            'tables' => $this->archiveRestoreScope($backup, $tables, true),
         ];
+        if ($missing !== []) {
+            // The safety copy has no rows of these tables. An undo removes them again.
+            $intent['missing'] = $missing;
+        }
         if ($intent['source'] === '' || $intent['source_signature'] === '') {
             throw new \RuntimeException('The intended database restore archive could not be verified.');
         }
-        $started = $this->startProgressiveBackup($names, 0, false, true, '', $intent);
+        $started = $this->startProgressiveBackup(array_column($existing, 'name'), 0, false, true, '', $intent);
         if (($started['status'] ?? '') === 'running') {
             // Without the marker, the exact table check before the restore still refuses any change.
             DatabaseRestoreMaintenance::begin((string) $started['backup_id']);
         }
         return $started;
+    }
+
+    private function unclearRestoreTable(string $name): \RuntimeException
+    {
+        return $this->restoreTableError(
+            /* translators: %s: database table name. */
+            __('Table %s is a view, or its name is not unique on this database server. The database restore did not start.', 'xerotact-shield-x-security'),
+            $name
+        );
+    }
+
+    /**
+     * Tables of a backup that do not exist on this site. A view, or a name that the server matches to another table, is refused.
+     *
+     * @param array<int,string> $names
+     * @return array<int,string>
+     */
+    private function missingRestoreTables(array $names, bool $refuseUnclear = true): array
+    {
+        $missing = $names === [] ? [] : array_values(array_diff($names, $this->discoverTables()));
+        $unclear = array_values(array_filter($missing, [$this, 'restoreTargetExists']));
+        if ($unclear !== [] && $refuseUnclear) {
+            $error = $this->unclearRestoreTable((string) $unclear[0]);
+            throw $error;
+        }
+
+        return array_values(array_diff($missing, $unclear));
+    }
+
+    /** SHOW TABLE STATUS ignores case, but on a server with case-sensitive names wp_posts and WP_posts can belong to two different sites. */
+    private function tableStatus(string $name): ?array
+    {
+        $row = $this->wpdb->get_row($this->wpdb->prepare(
+            'SHOW TABLE STATUS WHERE Name = %s AND (@@lower_case_table_names <> 0 OR CAST(Name AS BINARY) = %s)',
+            $name,
+            $name
+        ), defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A');
+
+        return is_array($row) ? $row : null;
+    }
+
+    private function restoreTargetExists(string $name): bool
+    {
+        $row = $this->tableStatus($name);
+        if (!empty($this->wpdb->last_error)) {
+            throw new \RuntimeException('The live database tables could not be listed.');
+        }
+
+        return is_array($row) && $row !== [];
+    }
+
+    /** The checked CREATE statement for a missing table, or an empty string when a failed restore could not be undone. */
+    private function missingTableSql(array $table): string
+    {
+        $sql = (string) ($table['create_sql'] ?? '');
+
+        return preg_match('/\bENGINE\s*=\s*InnoDB\b/i', $sql) === 1 ? $this->safeCreateTableStatement($sql, (string) ($table['name'] ?? '')) : '';
     }
 
     /**
@@ -2679,7 +2888,7 @@ final class DatabaseBackupManager
             'source_signature' => (string) ($source['signature']['value'] ?? ''),
             'authorized_user' => 0,
             'drive_required' => false,
-            'tables' => $this->archiveRestoreScope($source, $tables),
+            'tables' => $this->archiveRestoreScope($source, $tables, true),
         ]);
         $id = (string) ($state['backup_id'] ?? '');
         $until = microtime(true) + self::LATE_COPY_SECONDS;
@@ -2698,11 +2907,12 @@ final class DatabaseBackupManager
         $saved = $this->backupById($id, false);
         $intent = $saved['restore_intent'] ?? [];
         $names = array_column($tables, 'name');
+        $savedNames = array_values(array_diff($names, array_map('strval', (array) ($intent['missing'] ?? []))));
         if (!is_array($saved) || ($intent['version'] ?? null) !== 1
             || ($intent['source'] ?? '') !== ($source['backup_id'] ?? '')
             || !hash_equals((string) ($source['signature']['value'] ?? ''), (string) ($intent['source_signature'] ?? ''))
-            || array_keys((array) ($intent['tables'] ?? [])) !== $names || $names === []
-            || array_column((array) ($saved['tables'] ?? []), 'name') !== $names
+            || array_keys((array) ($intent['tables'] ?? [])) !== $names || $savedNames === []
+            || array_column((array) ($saved['tables'] ?? []), 'name') !== $savedNames
             || $this->truncatedTableNames($saved['tables']) !== []) {
             throw new \RuntimeException('The required database table backup could not be verified. The restore did not start.');
         }
@@ -2729,7 +2939,7 @@ final class DatabaseBackupManager
         }
         foreach ($tables as $table) {
             $name = (string) $table['name'];
-            $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A);
+            $row = $this->tableStatus($name);
             if (!is_array($row) || strcasecmp((string) ($row['Engine'] ?? ''), 'InnoDB') !== 0) {
                 /* translators: %s: database table name. */
                 $error = $this->restoreTableError(__('Table %s is missing or does not use InnoDB, so a failed restore could not be undone. No tables were changed.', 'xerotact-shield-x-security'), $name);
@@ -2849,9 +3059,9 @@ final class DatabaseBackupManager
         return $charset === '' || $charset === 'binary' ? $charset : $charset . '_' . ($other[$charset] ?? 'general') . '_ci';
     }
 
-    private function restoreTableError(string $message, string $table): \RuntimeException
+    private function restoreTableError(string $message, string ...$tables): \RuntimeException
     {
-        return new \RuntimeException(sprintf($message, $table), self::RESTORE_TABLE_REFUSED);
+        return new \RuntimeException(vsprintf($message, $tables), self::RESTORE_TABLE_REFUSED);
     }
 
     /** @return array<string,mixed> Rows without a primary key have no fixed order, so their digest must not depend on it. */
@@ -2876,43 +3086,263 @@ final class DatabaseBackupManager
         }
         $failure = ['ok' => false, 'backup_id' => (string) ($backup['backup_id'] ?? ''),
             'message' => 'The database restore could not reserve a dedicated database transaction. No tables were changed.'];
-        if (get_class($this->wpdb) !== 'wpdb' || !defined('DB_USER') || !defined('DB_PASSWORD') || !defined('DB_NAME')
-            || !defined('DB_HOST') || stripos((string) DB_HOST, 'p:') === 0) {
+        if (!$this->canOpenOwnConnection()) {
             return $failure;
         }
         try {
             $guard = [
-                'before' => $expected['locked_scope'] ?? $this->archiveRestoreScope($expected, $tables),
-                'after' => $expected['restore_intent']['tables'] ?? $this->archiveRestoreScope($backup, $tables),
+                'before' => $expected['locked_scope'] ?? $this->savedRestoreScope($expected, $tables),
+                'after' => $expected['restore_intent']['tables'] ?? $this->archiveRestoreScope($backup, $tables, true),
                 'retry' => $retry,
+                'create' => [],
             ];
+            $scope = [];
+            foreach ($tables as $table) {
+                $name = (string) $table['name'];
+                if (!isset($guard['before'][$name]) && in_array($name, (array) ($expected['restore_intent']['missing'] ?? []), true)) {
+                    // Only an empty table with this structure may be there: this restore creates it.
+                    $sql = (string) ($table['create_sql'] ?? '');
+                    $guard['before'][$name] = self::emptyRestoreScope($sql);
+                    $guard['create'][] = $table;
+                }
+                if (isset($guard['before'][$name])) {
+                    $scope[$name] = $guard['before'][$name];
+                }
+            }
+            $guard['before'] = $scope;
         } catch (\Throwable $error) {
             return ['ok' => false, 'backup_id' => $failure['backup_id'],
                 'message' => 'A required database backup archive failed verification. No tables were changed.'];
         }
         $connection = new TargetedWriteConnection((string) DB_USER, (string) DB_PASSWORD, (string) DB_NAME, (string) DB_HOST);
         try {
-            $connection->suppress_errors(true);
-            $connection->claimPristine();
-            if ($connection->query('SET SESSION innodb_lock_wait_timeout = 5') === false
-                || $connection->query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ') === false) {
+            $worker = $this->workerOn($connection);
+            if ($worker === null) {
                 return $failure;
             }
-            $connection->prefix = $this->wpdb->prefix;
-            $connection->base_prefix = $this->wpdb->base_prefix;
-            $connection->options = $this->wpdb->options;
-            $worker = clone $this;
-            $worker->wpdb = $connection;
-            $worker->primaryKeyColumns = [];
-            $worker->numericPrimaryKeyColumns = [];
-            return $this->withLiveRunState($tables, static function () use ($worker, $backup, $failure, $tables, $guard): array {
+            $remove = (array) ($expected['remove'] ?? []);
+            $remove = array_intersect_key($remove, array_fill_keys(array_filter(array_map('strval', array_keys($remove)), [$worker, 'restoreTargetExists']), true));
+            // Decide now which tables stay, so that the restore also checks the rows that link them to the restored tables.
+            $unused = $remove !== [] && $worker->tablesMatchScope($remove) ? $worker->withoutReferencedTables($remove) : [];
+            $worker->removedByUndo = $unused;
+            $worker->keptByUndo = array_diff_key(
+                array_fill_keys(array_map('strval', (array) ($backup['restore_intent']['missing'] ?? [])), true),
+                $worker->removedByUndo
+            );
+            $result = $this->withLiveRunState($tables, static function () use ($worker, $backup, $failure, $tables, $guard): array {
                 return $worker->restoreValidatedBackup($backup, $failure['backup_id'], $tables, false, $guard);
             });
+            if (!empty($result['ok']) && $remove !== []) {
+                $removed = $worker->removeRecreatedTables($worker->removedByUndo);
+                $result = array_filter([
+                    'removed_tables' => array_map('strval', array_keys($removed)),
+                    'kept_tables' => array_map('strval', array_keys(array_diff_key($remove, $removed))),
+                ]) + $result;
+            }
+            return $result;
         } catch (\Throwable $error) {
             return $failure;
         } finally {
             $connection->close();
         }
+    }
+
+    private function canOpenOwnConnection(): bool
+    {
+        return get_class($this->wpdb) === 'wpdb' && defined('DB_USER') && defined('DB_PASSWORD') && defined('DB_NAME')
+            && defined('DB_HOST') && stripos((string) DB_HOST, 'p:') !== 0;
+    }
+
+    private function workerOn(TargetedWriteConnection $connection): ?self
+    {
+        $connection->suppress_errors(true);
+        $connection->claimPristine();
+        if ($connection->query('SET SESSION innodb_lock_wait_timeout = 5') === false
+            || $connection->query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ') === false) {
+            return null;
+        }
+        $connection->prefix = $this->wpdb->prefix;
+        $connection->base_prefix = $this->wpdb->base_prefix;
+        $connection->options = $this->wpdb->options;
+        $worker = clone $this;
+        $worker->wpdb = $connection;
+        $worker->primaryKeyColumns = [];
+        $worker->numericPrimaryKeyColumns = [];
+
+        return $worker;
+    }
+
+    /**
+     * An older version also overwrote the tables of another WordPress site, and its safety copy holds the only earlier rows.
+     * Allow this undo for each of them that still holds exactly what that restore wrote.
+     */
+    private function allowOtherSiteUndo(array $backup): void
+    {
+        $this->otherSiteUndo = [];
+        $intent = $backup['restore_intent'] ?? null;
+        if (!is_array($intent) || ($intent['version'] ?? 0) !== 1 || !is_array($intent['tables'] ?? null)) {
+            return;
+        }
+        $own = $this->restoreTableNames((array) ($backup['tables'] ?? []));
+        $written = array_intersect_key($intent['tables'], array_fill_keys($this->siteNotes['other'], true));
+        if ($written === []) {
+            return;
+        }
+        $this->otherSiteUndo = array_fill_keys(array_keys($written), false);
+        if (!$this->canOpenOwnConnection()) {
+            return;
+        }
+        $connection = new TargetedWriteConnection((string) DB_USER, (string) DB_PASSWORD, (string) DB_NAME, (string) DB_HOST);
+        try {
+            $worker = $this->workerOn($connection);
+            if ($worker === null) {
+                return;
+            }
+            $same = array_filter($written, static function ($table, $name) use ($worker): bool {
+                return is_array($table) && $worker->tablesMatchScope([(string) $name => $table]);
+            }, ARRAY_FILTER_USE_BOTH);
+            $rows = $same === [] ? [] : $worker->relationshipRows();
+            do {
+                // Half of a linked pair would leave rows without their partner.
+                $count = count($same);
+                $scope = $same + array_fill_keys($own, true);
+                foreach ($rows as $row) {
+                    if ($worker->relationshipKind($row, $scope) === 'crossing') {
+                        unset($same[(string) $row['child_name']], $same[(string) $row['parent_name']]);
+                    }
+                }
+            } while (count($same) !== $count);
+            $this->otherSiteUndo = array_fill_keys(array_keys($same), true) + $this->otherSiteUndo;
+        } catch (\Throwable $error) {
+            // Without this proof the tables stay as they are, and the result names them.
+            return;
+        } finally {
+            $connection->close();
+        }
+    }
+
+    /** The rows that a safety copy saved. Tables that were missing when it was made have none. */
+    private function savedRestoreScope(array $saved, array $tables): array
+    {
+        $missing = array_map('strval', (array) ($saved['restore_intent']['missing'] ?? []));
+
+        return $this->archiveRestoreScope($saved, array_values(array_filter($tables, static function (array $table) use ($missing): bool {
+            return !in_array($table['name'], $missing, true);
+        })));
+    }
+
+    /** @param array<string,array<string,mixed>> $scope */
+    private function tablesMatchScope(array $scope): bool
+    {
+        try {
+            $this->verifyLockedRestoreTables($scope, array_map(static function ($name): array {
+                return ['name' => (string) $name];
+            }, array_keys($scope)));
+        } catch (\Throwable $error) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Leave out every table that a remaining table still refers to with a foreign key.
+     *
+     * @param array<string,array<string,mixed>> $tables
+     * @return array<string,array<string,mixed>>
+     */
+    private function withoutReferencedTables(array $tables): array
+    {
+        $rows = $this->relationshipRows();
+        do {
+            $count = count($tables);
+            foreach ($rows as $row) {
+                if (!empty($row['parent_local']) && (empty($row['child_local']) || !isset($tables[(string) $row['child_name']]))) {
+                    unset($tables[(string) $row['parent_name']]);
+                }
+            }
+        } while (count($tables) !== $count);
+
+        return $tables;
+    }
+
+    /**
+     * Lock the tables that this undo removes and compare them again. A table that changed or was linked since the first check stays,
+     * and the later relationship check then includes its rows.
+     */
+    private function lockRemovedTables(): void
+    {
+        if ($this->removedByUndo === []) {
+            return;
+        }
+        $same = [];
+        foreach ($this->removedByUndo as $name => $table) {
+            if ($this->tablesMatchScope([(string) $name => $table])) {
+                $same[(string) $name] = $table;
+            }
+        }
+        $this->changedRestoreTables = [];
+        if ($this->wpdb->hasFailedQuery()) {
+            throw new \RuntimeException('A table that the undo removes could not be locked and verified.');
+        }
+        $same = $same === [] ? [] : $this->withoutReferencedTables($same);
+        foreach (array_keys(array_diff_key($this->removedByUndo, $same)) as $name) {
+            $this->keptByUndo[(string) $name] = true;
+        }
+        $this->removedByUndo = $same;
+    }
+
+    /** Part of the restore transaction, so no row can stay behind without its parent when the table itself cannot be removed. */
+    private function emptyRemovedTables(): void
+    {
+        foreach (array_keys($this->removedByUndo) as $name) {
+            if ($this->wpdb->query('DELETE FROM ' . $this->quoteIdentifier((string) $name)) === false) {
+                throw new \RuntimeException('Could not clear a table that the undo removes.');
+            }
+        }
+    }
+
+    /**
+     * Remove the tables that an undo emptied, while a lock proves that nobody used them since.
+     *
+     * @param array<string,array<string,mixed>> $tables
+     * @return array<string,array<string,mixed>> The removed tables.
+     */
+    private function removeRecreatedTables(array $tables): array
+    {
+        if ($tables === []) {
+            return [];
+        }
+        $quote = function (array $scope): array {
+            return array_map([$this, 'quoteIdentifier'], array_map('strval', array_keys($scope)));
+        };
+        try {
+            if ($this->wpdb->query('LOCK TABLES ' . implode(' WRITE, ', $quote($tables)) . ' WRITE') === false) {
+                return [];
+            }
+            try {
+                foreach ($tables as $name => $table) {
+                    if (!$this->tablesMatchScope([(string) $name => self::emptyRestoreScope((string) $table['create_sql'])])) {
+                        unset($tables[$name]);
+                    }
+                }
+                $tables = $tables === [] ? [] : $this->withoutReferencedTables($tables);
+
+                return $tables !== [] && $this->setForeignKeyChecks(false)
+                    && $this->wpdb->query('DROP TABLE ' . implode(', ', $quote($tables))) !== false ? $tables : [];
+            } finally {
+                $this->setForeignKeyChecks(true);
+                $this->wpdb->query('UNLOCK TABLES');
+            }
+        } catch (\Throwable $error) {
+            return [];
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private static function emptyRestoreScope(string $createSql): array
+    {
+        return ['rows' => 0, 'sha256' => self::finishRestoreDigest(self::startRestoreDigest($createSql)), 'create_sql' => $createSql];
     }
 
     /**
@@ -2960,7 +3390,8 @@ final class DatabaseBackupManager
         return $result;
     }
 
-    private function archiveRestoreScope(array $backup, array $targets): array
+    /** @param bool $written Describe the rows as the restore writes them, so without the internal key of old rate limit changes. */
+    private function archiveRestoreScope(array $backup, array $targets, bool $written = false): array
     {
         $names = array_column($targets, 'name');
         $tables = $this->tablesForRestore((array) ($backup['tables'] ?? []), $names);
@@ -2984,11 +3415,11 @@ final class DatabaseBackupManager
                 if ($pages !== [] && $zip !== null) {
                     foreach ($pages as $page) {
                         $rows = $this->readRestorePage($backup, $zip, $page);
-                        $total += $this->updateRestoreRowDigest($digest, $rows);
+                        $total += $this->updateRestoreRowDigest($digest, $rows, $written ? (string) $table['name'] : '');
                         unset($rows);
                     }
                 } else {
-                    $total = $this->updateRestoreRowDigest($digest, (array) ($table['rows'] ?? []));
+                    $total = $this->updateRestoreRowDigest($digest, (array) ($table['rows'] ?? []), $written ? (string) $table['name'] : '');
                 }
                 if ($total !== (int) ($table['rows_exported'] ?? -1)) {
                     throw new \RuntimeException('An intended database restore table has an invalid row count.');
@@ -3004,7 +3435,7 @@ final class DatabaseBackupManager
     }
 
     /** Compare the exact rows while holding record and range locks. */
-    private function verifyLockedRestoreTables(array $scope, array $targets): void
+    private function verifyLockedRestoreTables(array $scope, array $targets, bool $written = false): void
     {
         if (array_keys($scope) !== array_column($targets, 'name')) {
             throw new \RuntimeException('The database restore table scope changed.');
@@ -3044,6 +3475,11 @@ final class DatabaseBackupManager
             }
             $schemas[] = ['name' => $name, 'create_sql' => $table['create_sql']];
         }
+        if ($this->changedRestoreTables !== [] && $written) {
+            /* translators: %s: database table names. */
+            $error = $this->restoreTableError(__('SHIELD-X wrote these tables, but the result was not exactly the same as the backup: %s. The restore was undone, so your data did not change. Visitors did not cause this. Try another database backup.', 'xerotact-shield-x-security'), implode(', ', array_slice($this->changedRestoreTables, 0, 5)));
+            throw $error;
+        }
         if ($this->changedRestoreTables !== []) {
             /* translators: %s: database table names. */
             $error = $this->restoreTableError(__('These tables changed after the safety copy was made: %s. No restore was applied. Try again when the site is quieter.', 'xerotact-shield-x-security'), implode(', ', array_slice($this->changedRestoreTables, 0, 5)));
@@ -3069,13 +3505,16 @@ final class DatabaseBackupManager
     }
 
     /** @param array<string,mixed> $digest */
-    private function updateRestoreRowDigest(array &$digest, array $rows): int
+    private function updateRestoreRowDigest(array &$digest, array $rows, string $writtenTo = ''): int
     {
         foreach ($rows as $row) {
             if (!is_array($row)) {
                 throw new \RuntimeException('A database restore archive contains an invalid row.');
             }
             $row = $this->decodeDatabaseRow($row);
+            if ($writtenTo !== '') {
+                $row = $this->withoutTargetedRevisions($writtenTo, $row);
+            }
             ksort($row, SORT_STRING);
             $bytes = serialize($row);
             if (isset($digest['hash'])) {
@@ -3090,19 +3529,71 @@ final class DatabaseBackupManager
         return count($rows);
     }
 
+    /**
+     * The saved tables under the names that this site uses. Without it, a server that ignores the case of table names
+     * lists wp_options for the prefix WP_, and no restore would find its tables.
+     *
+     * @param array<array-key,mixed> $tables
+     * @return array<array-key,mixed>
+     */
+    private function configuredTables(array $tables): array
+    {
+        $names = [];
+        foreach ($tables as $index => $table) {
+            if (is_array($table) && is_string($table['name'] ?? null)) {
+                $names[$index] = $table['name'];
+            }
+        }
+        foreach (BackupScope::configuredNames($this->wpdb, $names) as $index => $name) {
+            $tables[$index]['name'] = $name;
+        }
+
+        return $tables;
+    }
+
+    /** Use the names of this site everywhere in a verified archive, also in the plan of a safety copy. */
+    private function configuredArchive(array $backup): array
+    {
+        if (is_array($backup['tables'] ?? null)) {
+            $backup['tables'] = $this->configuredTables($backup['tables']);
+        }
+        if (is_array($backup['restore_intent']['tables'] ?? null)) {
+            $tables = $backup['restore_intent']['tables'];
+            $names = BackupScope::configuredNames($this->wpdb, array_map('strval', array_keys($tables)));
+            $backup['restore_intent']['tables'] = $tables === [] ? [] : array_combine($names, $tables);
+        }
+        if (is_array($backup['restore_intent']['missing'] ?? null)) {
+            $backup['restore_intent']['missing'] = BackupScope::configuredNames($this->wpdb, array_map('strval', $backup['restore_intent']['missing']));
+        }
+
+        return $backup;
+    }
+
     /** @return array<int,array<string,mixed>> */
     private function tablesForRestore(array $tables, ?array $selectedTables): array
     {
-        $selectedMap = $selectedTables === null ? null : array_fill_keys(array_map(static function ($name): string {
+        $tables = $this->configuredTables($tables);
+        $selectedMap = $selectedTables === null ? null : array_fill_keys(BackupScope::configuredNames($this->wpdb, array_map(static function ($name): string {
             return is_scalar($name) ? trim((string) $name) : '';
-        }, $selectedTables), true);
+        }, $selectedTables)), true);
         $tablesToRestore = [];
+        $found = $this->archivedForeignTables($tables);
+        $otherSite = array_fill_keys($found['other'], true);
+        $unclear = array_fill_keys($found['unclear'], true);
+        $notes = ['other' => [], 'changed' => [], 'undone' => [], 'unclear' => []];
         foreach ($tables as $table) {
             if (!is_array($table)) {
                 continue;
             }
 
             $name = (string) ($table['name'] ?? '');
+            if (isset($otherSite[$name]) && empty($this->otherSiteUndo[$name])) {
+                if (!is_array($selectedMap) || isset($selectedMap[$name])) {
+                    $notes[isset($this->otherSiteUndo[$name]) ? 'changed' : 'other'][] = $name;
+                    unset($selectedMap[$name]);
+                }
+                continue;
+            }
             if (!$this->validTableName($name) || strpos($name, (string) $this->wpdb->prefix) !== 0) {
                 continue;
             }
@@ -3113,9 +3604,38 @@ final class DatabaseBackupManager
 
             $tablesToRestore[] = $table;
             unset($selectedMap[$name]);
+            if (isset($otherSite[$name]) || isset($unclear[$name])) {
+                $notes[isset($otherSite[$name]) ? 'undone' : 'unclear'][] = $name;
+            }
         }
+        $this->siteNotes = $notes;
         // A stale selection must never become a smaller destructive restore.
         return empty($selectedMap) ? $tablesToRestore : [];
+    }
+
+    /** @return array{other:array<int,string>,unclear:array<int,string>} Tables in a backup that belong, or can belong, to another WordPress installation. */
+    private function archivedForeignTables(array $tables): array
+    {
+        $definitions = [];
+        foreach ($tables as $table) {
+            if (is_array($table) && is_string($table['name'] ?? null)) {
+                $definitions[$table['name']] = (string) ($table['create_sql'] ?? '');
+            }
+        }
+
+        return BackupScope::foreignTables($this->wpdb, array_map('strval', array_keys($definitions)), function (string $table) use ($definitions): array {
+            return array_map('strval', array_keys($this->archiveColumns($definitions[$table] ?? '')));
+        });
+    }
+
+    /**
+     * The tables of a backup that a restore on this site writes.
+     *
+     * @return array<int,string>
+     */
+    public function restoreTableNames(array $tables): array
+    {
+        return array_column($this->tablesForRestore($tables, null), 'name');
     }
 
     /**
@@ -3167,7 +3687,7 @@ final class DatabaseBackupManager
         if (!$this->validTableName($name)) {
             return $columns;
         }
-        if ($this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A)) {
+        if ($this->tableStatus($name)) {
             foreach ($this->columnMetadata($name) as $column) {
                 $columns[(string) $column['Field']] = self::isGeneratedColumn($column);
             }
@@ -3266,12 +3786,10 @@ final class DatabaseBackupManager
         if (!is_array($rows) || !empty($this->wpdb->last_error)) {
             throw new \RuntimeException('Could not verify table relationships.');
         }
-        if (BackupScope::multisite()) {
-            foreach (['child', 'parent'] as $side) {
-                $names = BackupScope::configuredNames($this->wpdb, array_map('strval', array_column($rows, $side . '_name')));
-                foreach ($names as $index => $name) {
-                    $rows[$index][$side . '_name'] = $name;
-                }
+        foreach (['child', 'parent'] as $side) {
+            $names = BackupScope::configuredNames($this->wpdb, array_map('strval', array_column($rows, $side . '_name')));
+            foreach ($names as $index => $name) {
+                $rows[$index][$side . '_name'] = $name;
             }
         }
 
@@ -3302,14 +3820,28 @@ final class DatabaseBackupManager
     {
         $scope = array_fill_keys($names, true);
         $rows = $this->relationshipRows();
-        $keys = [];
+        $keys = $stays = [];
         foreach ($rows as $row) {
             $child = (string) ($row['child_name'] ?? '');
             $parent = (string) ($row['parent_name'] ?? '');
+            if ((!empty($row['child_local']) && isset($this->removedByUndo[$child]))
+                || (!empty($row['parent_local']) && isset($this->removedByUndo[$parent]))) {
+                continue;
+            }
             $key = $child . ':' . (string) ($row['fk_name'] ?? '');
             $kind = $this->relationshipKind($row, $scope);
+            $outside = !empty($row['child_local']) && isset($scope[$child]) ? $parent : $child;
+            if ($outside === $parent && $kind === 'crossing' && !empty($row['parent_local']) && isset($this->keptByUndo[$parent])) {
+                // This parent did not exist when the safety copy was made, so the undo takes no parent away from the saved rows.
+                continue;
+            }
+            if ($strict && $kind === 'crossing' && !empty($row['child_local']) && !empty($row['parent_local'])) {
+                // The backup cannot contain these tables. They stay as they are, so compare their rows after the restore.
+                $stays[$outside] = $stays[$outside] ?? (isset($this->keptByUndo[$outside]) || BackupScope::belongsToOtherInstallation($this->wpdb, $outside));
+                $kind = $stays[$outside] ? 'live' : $kind;
+            }
             if ($kind === 'live' && $strict) {
-                $keys[$key]['live_parent'] = true;
+                $keys[$key][$outside === $parent ? 'live_parent' : 'live_child'] = true;
             } elseif ($kind !== 'inside') {
                 if ($strict && $kind === 'crossing') {
                     $selected = !empty($row['child_local']) && isset($scope[$child]) ? $child : $parent;
@@ -3335,23 +3867,50 @@ final class DatabaseBackupManager
     private function verifyRelationships(array $keys): void
     {
         foreach ($keys as $key) {
-            $join = [];
-            $required = [];
-            foreach ($key['columns'] as $column => $reference) {
-                $field = 'c.' . $this->quoteIdentifier((string) $column);
-                $join[] = $field . ' = p.' . $this->quoteIdentifier($reference);
-                $required[] = $field . ' IS NOT NULL';
+            $rows = $this->rowsWithoutParent($key);
+            if ($rows === []) {
+                continue;
             }
-            $sql = 'SELECT 1 FROM ' . $this->quoteIdentifier($key['child']) . ' c WHERE '
-                . implode(' AND ', $required) . ' AND NOT EXISTS (SELECT 1 FROM '
-                . $this->quoteIdentifier($key['parent']) . ' p WHERE ' . implode(' AND ', $join) . ') LIMIT 1';
-            $rows = $this->withoutCharsetGuess($sql, function () use ($sql) {
-                return $this->wpdb->get_results($sql, ARRAY_A);
-            });
-            if ($rows !== [] || !empty($this->wpdb->last_error)) {
-                throw new \RuntimeException('The backup has missing or unverifiable related rows. Create a new consistent backup.');
+            if ($rows !== null && !empty($key['live_child'])) {
+                /* translators: 1: database table that the restore does not change, 2: restored database table. */
+                $error = $this->restoreTableError(__('Table %1$s is not part of this restore, but one of its rows needs a row in table %2$s that this backup does not contain. The restore was undone, so your data did not change. Try another backup, or leave %2$s out and restore the other tables.', 'xerotact-shield-x-security'), $key['child'], $key['parent']);
+                throw $error;
             }
+            if ($rows !== null && !empty($key['live_parent'])) {
+                /* translators: 1: restored database table, 2: database table that the restore does not change. */
+                $error = $this->restoreTableError(__('A row of table %1$s in this backup needs a row in table %2$s that does not exist now. This restore does not change %2$s. The restore was undone, so your data did not change. Try another backup, or leave %1$s out and restore the other tables.', 'xerotact-shield-x-security'), $key['child'], $key['parent']);
+                throw $error;
+            }
+            throw new \RuntimeException('The backup has missing or unverifiable related rows. Create a new consistent backup.');
         }
+    }
+
+    /**
+     * Find a row whose parent does not exist. A key column without a value needs no parent.
+     *
+     * @param array<string,mixed> $key
+     * @return array<int,mixed>|null Null when the server could not answer.
+     */
+    private function rowsWithoutParent(array $key): ?array
+    {
+        $join = [];
+        $required = [];
+        foreach ($key['columns'] as $column => $reference) {
+            $field = 'c.' . $this->quoteIdentifier((string) $column);
+            $join[] = $field . ' = p.' . $this->quoteIdentifier($reference);
+            $required[] = $field . ' IS NOT NULL';
+        }
+        // Other visitors can change a table that stays in place. A locking read sees their latest rows, not those from the start of the transaction.
+        $lock = ' LOCK IN SHARE MODE';
+        $sql = 'SELECT 1 FROM ' . $this->quoteIdentifier($key['child']) . ' c WHERE '
+            . implode(' AND ', $required) . ' AND NOT EXISTS (SELECT 1 FROM '
+            . $this->quoteIdentifier($key['parent']) . ' p WHERE ' . implode(' AND ', $join)
+            . (!empty($key['live_parent']) ? $lock : '') . ') LIMIT 1' . (!empty($key['live_child']) ? $lock : '');
+        $rows = $this->withoutCharsetGuess($sql, function () use ($sql) {
+            return $this->wpdb->get_results($sql, ARRAY_A);
+        });
+
+        return is_array($rows) && empty($this->wpdb->last_error) ? $rows : null;
     }
 
     /**
@@ -3373,7 +3932,10 @@ final class DatabaseBackupManager
             foreach ($keys as $key) {
                 $temporary = [];
                 try {
-                    foreach (empty($key['live_parent']) ? ['parent', 'child'] : ['child'] as $side) {
+                    // A table that stays in place is compared as it is.
+                    foreach (array_filter(['parent', 'child'], static function (string $side) use ($key): bool {
+                        return empty($key['live_' . $side]);
+                    }) as $side) {
                         $name = $key[$side];
                         $table = $tables[$name];
                         $columns = $side === 'child' ? array_keys($key['columns']) : array_values($key['columns']);
@@ -3459,7 +4021,7 @@ final class DatabaseBackupManager
     private function captureConsistent(string $path, string $id, array $names): bool
     {
         try {
-            $keys = $this->foreignKeys($names, false);
+            $keys = $this->foreignKeys(BackupScope::configuredNames($this->wpdb, $names), false);
             if ($keys) {
                 $backup = $this->readVerifiedLocalBackup($path, $id);
                 if (!$backup) {
@@ -3483,7 +4045,20 @@ final class DatabaseBackupManager
                 throw new \RuntimeException('Could not lock the selected table definitions.');
             }
         }
-        return $this->restoreDependencies($tables);
+        $keys = $this->restoreDependencies($tables);
+        foreach ($keys as $key) {
+            if (empty($key['live_child'])) {
+                continue;
+            }
+            // Lock these rows before the first change. A visitor who adds one now waits for the restore. Without an index the server
+            // locks the rows themselves, which every writer needs first, so the two cannot block each other.
+            $sql = 'SELECT COUNT(*) FROM ' . $this->quoteIdentifier($key['child']) . ' USE INDEX () LOCK IN SHARE MODE';
+            if (!is_array($this->wpdb->get_results($sql, ARRAY_A)) || !empty($this->wpdb->last_error)) {
+                throw new \RuntimeException('Could not lock a linked table.');
+            }
+        }
+
+        return $keys;
     }
 
     private function restoreDependencies(array $tables): array
@@ -3496,7 +4071,7 @@ final class DatabaseBackupManager
         if (!is_array($rows) || !empty($this->wpdb->last_error)) {
             throw new \RuntimeException('Could not verify table triggers.');
         }
-        if (array_intersect($names, array_column($rows, 'trigger_table'))) {
+        if (array_intersect($names, BackupScope::configuredNames($this->wpdb, array_map('strval', array_column($rows, 'trigger_table'))))) {
             throw new \RuntimeException('The selection includes a table with triggers. Use a restore method that preserves trigger behavior.');
         }
         return $this->foreignKeys($names);
@@ -3507,7 +4082,7 @@ final class DatabaseBackupManager
     {
         foreach ($tables as $table) {
             $name = (string) ($table['name'] ?? '');
-            $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A);
+            $row = $this->tableStatus($name);
             if ($allowMissing && !$row && empty($this->wpdb->last_error)
                 && preg_match('/\bENGINE\s*=\s*InnoDB\b/i', (string) ($table['create_sql'] ?? ''))) {
                 continue;
@@ -3522,7 +4097,7 @@ final class DatabaseBackupManager
     /** Used by the manual restore preflight while the archive is pinned. */
     public function manualRestoreDatabaseReady(array $backup): bool
     {
-        $tables = (array) ($backup['tables'] ?? []);
+        $tables = $this->tablesForRestore((array) ($backup['tables'] ?? []), null);
         if (!$tables || !$this->restoreTablesTransactional($tables, true)) {
             return false;
         }
@@ -3602,9 +4177,7 @@ final class DatabaseBackupManager
         }
 
         try {
-            if ($expected === null) {
-                $this->createMissingRestoreTables($tablesToRestore);
-            }
+            $this->prepareRestoreTables($tablesToRestore, $expected);
         } catch (\Throwable $error) {
             return [
                 'ok' => false,
@@ -3615,6 +4188,7 @@ final class DatabaseBackupManager
 
         $transactionStarted = $this->beginTransaction($sessionId);
         if (!$transactionStarted) {
+            $this->dropCreatedRestoreTables();
             return [
                 'ok' => false,
                 'message' => 'Database backup restore was not started because a database transaction could not be opened.',
@@ -3631,6 +4205,7 @@ final class DatabaseBackupManager
         try {
             $this->allowZeroIds();
             if ($expected !== null) {
+                $this->lockRemovedTables();
                 if (!$this->needsGuardedRestore($expected, $tablesToRestore)) {
                     $committing = true;
                     $this->commitTransaction($sessionId);
@@ -3658,9 +4233,10 @@ final class DatabaseBackupManager
                 $restored++;
             }
 
+            $this->emptyRemovedTables();
             $this->verifyRelationships($keys);
             if ($expected !== null) {
-                $this->verifyLockedRestoreTables($expected['after'], $tablesToRestore);
+                $this->verifyLockedRestoreTables($expected['after'], $tablesToRestore, true);
             }
             if ($foreignKeyChecksDisabled) {
                 if (!$this->setForeignKeyChecks(true)) {
@@ -3676,6 +4252,9 @@ final class DatabaseBackupManager
                 $this->setForeignKeyChecks(true);
             }
             $this->rollbackTransaction($transactionStarted);
+            if (!$committing) {
+                $this->dropCreatedRestoreTables();
+            }
 
             return $this->restoreTransactionFailure($backupId, $verifiedBefore, $committing, $error);
         } finally {
@@ -3750,9 +4329,7 @@ final class DatabaseBackupManager
                     : __('Database backup page verification failed. No tables were changed.', 'xerotact-shield-x-security')];
         }
         try {
-            if ($expected === null) {
-                $this->createMissingRestoreTables($tablesToRestore);
-            }
+            $this->prepareRestoreTables($tablesToRestore, $expected);
         } catch (\Throwable $error) {
             $zip->close();
             return [
@@ -3763,6 +4340,7 @@ final class DatabaseBackupManager
         }
         $transactionStarted = $this->beginTransaction($sessionId);
         if (!$transactionStarted) {
+            $this->dropCreatedRestoreTables();
             $zip->close();
 
             return [
@@ -3780,6 +4358,7 @@ final class DatabaseBackupManager
         try {
             $this->allowZeroIds();
             if ($expected !== null) {
+                $this->lockRemovedTables();
                 if (!$this->needsGuardedRestore($expected, $tablesToRestore)) {
                     $committing = true;
                     $this->commitTransaction($sessionId);
@@ -3823,9 +4402,10 @@ final class DatabaseBackupManager
                 $restored++;
             }
 
+            $this->emptyRemovedTables();
             $this->verifyRelationships($keys);
             if ($expected !== null) {
-                $this->verifyLockedRestoreTables($expected['after'], $tablesToRestore);
+                $this->verifyLockedRestoreTables($expected['after'], $tablesToRestore, true);
             }
             if ($foreignKeyChecksDisabled) {
                 if (!$this->setForeignKeyChecks(true)) {
@@ -3841,6 +4421,9 @@ final class DatabaseBackupManager
                 $this->setForeignKeyChecks(true);
             }
             $this->rollbackTransaction($transactionStarted);
+            if (!$committing) {
+                $this->dropCreatedRestoreTables();
+            }
             $zip->close();
 
             return $this->restoreTransactionFailure($backupId, $verifiedBefore, $committing, $error);
@@ -3946,6 +4529,65 @@ final class DatabaseBackupManager
                 // A lost session may also reject rollback. Preserve the original restore result.
                 \ShieldX\Support\ErrorLog::write('The database did not acknowledge the restore rollback.');
             }
+        }
+    }
+
+    /**
+     * @param array<int,array<string,mixed>> $tables
+     */
+    private function prepareRestoreTables(array $tables, ?array $expected): void
+    {
+        $this->createdRestoreTables = [];
+        if ($expected === null) {
+            $this->createMissingRestoreTables($tables);
+            return;
+        }
+        $create = array_filter((array) ($expected['create'] ?? []), function (array $table): bool {
+            return !$this->restoreTargetExists((string) $table['name']);
+        });
+        if ($create === []) {
+            return;
+        }
+        try {
+            // The tables may refer to each other, so their order must not matter.
+            if (!$this->setForeignKeyChecks(false)) {
+                throw new \RuntimeException('Could not prepare table schema before restore.');
+            }
+            foreach ($create as $table) {
+                $sql = $this->missingTableSql($table);
+                if ($sql === '' || $this->wpdb->query($sql) === false) {
+                    throw new \RuntimeException('Could not prepare table schema before restore.');
+                }
+                $this->createdRestoreTables[] = (string) $table['name'];
+            }
+        } catch (\Throwable $error) {
+            $this->dropCreatedRestoreTables();
+            throw $error;
+        } finally {
+            $this->setForeignKeyChecks(true);
+        }
+    }
+
+    /** Take back the tables that a failed restore created. A table that received rows meanwhile stays. */
+    private function dropCreatedRestoreTables(): void
+    {
+        $tables = $this->createdRestoreTables;
+        $this->createdRestoreTables = [];
+        if ($tables === []) {
+            return;
+        }
+        try {
+            $this->setForeignKeyChecks(false);
+            foreach ($tables as $name) {
+                if ($this->wpdb->get_results('SELECT 1 FROM ' . $this->quoteIdentifier($name) . ' LIMIT 1', ARRAY_A) === []) {
+                    $this->wpdb->query('DROP TABLE ' . $this->quoteIdentifier($name));
+                }
+            }
+        } catch (\Throwable $error) {
+            // An empty table that stays behind does not block the next restore.
+            \ShieldX\Support\ErrorLog::write('SHIELD-X could not remove an empty table after a failed database restore.');
+        } finally {
+            $this->setForeignKeyChecks(true);
         }
     }
 
@@ -4191,6 +4833,12 @@ final class DatabaseBackupManager
         $streamed = $usePartArchive
             ? $this->writeProgressiveBackupPartArchive($jsonPath, $backupId, $job, $path)
             : $this->writeProgressiveBackupStream($jsonPath, $job);
+        clearstatcache(true, $jsonPath);
+        if (!empty($streamed['ok']) && (int) filesize($jsonPath) > BackupZip::MAX_DATABASE_PAYLOAD_BYTES) {
+            // Every reader refuses a larger list, so this copy could never be restored.
+            $this->removeTemporaryFile($path);
+            $streamed = ['ok' => false, 'message' => 'The list of saved tables is too large to be read again. No database backup was kept.'];
+        }
         if (empty($streamed['ok'])) {
             $this->removeDirectory($temporaryDirectory);
             $job['status'] = 'failed';
@@ -5811,20 +6459,32 @@ final class DatabaseBackupManager
         return implode(' ', $notice);
     }
 
-    /** Name the tables a multisite backup leaves out, so shared data is not assumed to be saved. */
+    /** Name the tables a backup leaves out or cannot place, so shared data is not assumed to be saved. */
     private function scopeNotice(): string
     {
-        $links = $this->linkNotice();
+        $notices = [];
         $excluded = BackupScope::excludedTables($this->wpdb);
-        if ($excluded === []) {
-            return $links;
+        if ($excluded !== []) {
+            $notices[] = sprintf(
+                BackupScope::multisite()
+                    /* translators: %s: comma-separated database table names. */
+                    ? __('Not included, because they are shared by the network or belong to another site: %s.', 'xerotact-shield-x-security')
+                    /* translators: %s: comma-separated database table names. */
+                    : __('Not included, because they belong to another WordPress site in the same database: %s.', 'xerotact-shield-x-security'),
+                self::tableNameList($excluded)
+            );
         }
+        $unclear = BackupScope::unclearTables($this->wpdb);
+        if ($unclear !== []) {
+            $notices[] = sprintf(
+                /* translators: %s: comma-separated database table names. */
+                __('These tables are included, but they can also belong to another WordPress site in the same database. A restore of this backup replaces them: %s.', 'xerotact-shield-x-security'),
+                self::tableNameList($unclear)
+            );
+        }
+        $notices[] = $this->linkNotice();
 
-        return trim(sprintf(
-            /* translators: %s: comma-separated database table names. */
-            __('Not included, because they are shared by the network or belong to another site: %s.', 'xerotact-shield-x-security'),
-            implode(', ', array_slice($excluded, 0, 40)) . (count($excluded) > 40 ? ', …' : '')
-        ) . ' ' . $links);
+        return implode(' ', array_filter($notices));
     }
 
     /**
@@ -5855,7 +6515,7 @@ final class DatabaseBackupManager
             return [];
         }
 
-        $tables = [];
+        $names = [];
         foreach ($rows as $row) {
             if (!is_array($row)) {
                 continue;
@@ -5872,7 +6532,16 @@ final class DatabaseBackupManager
                 }
             }
 
-            if ($tableType === 'BASE TABLE' && !$this->validTableName($tableName)) {
+            if ($tableType === 'BASE TABLE') {
+                $names[] = $tableName;
+            }
+        }
+
+        $names = BackupScope::configuredNames($this->wpdb, $names);
+        $tables = [];
+        $other = array_diff(BackupScope::foreignTables($this->wpdb, $names)['other'], array_keys(array_filter($this->otherSiteUndo)));
+        foreach (array_diff($names, $other) as $tableName) {
+            if (!$this->validTableName($tableName)) {
                 $unsupported = true;
                 if (!$checkSelection) {
                     return [];
@@ -5880,8 +6549,7 @@ final class DatabaseBackupManager
                 continue;
             }
 
-            if ($tableType === 'BASE TABLE'
-                && preg_match('/_sxr[psolf]_[a-f0-9]{10}$/D', $tableName) !== 1
+            if (preg_match('/_sxr[psolf]_[a-f0-9]{10}$/D', $tableName) !== 1
                 && preg_match('/^sxsetup_[emrp]_[a-f0-9]{32}$/', $tableName) !== 1) {
                 $tables[] = $tableName;
             }
@@ -5903,8 +6571,10 @@ final class DatabaseBackupManager
         }
 
         $selected = [];
+        $requested = BackupScope::configuredNames($this->wpdb, array_map(static function ($table): string {
+            return is_string($table) ? trim($table) : '';
+        }, $requested));
         foreach ($requested as $table) {
-            $table = is_string($table) ? trim($table) : '';
             if ($table === '' || !isset($availableMap[$table])) {
                 return [];
             }
@@ -6205,9 +6875,10 @@ final class DatabaseBackupManager
             return false;
         }
 
-        $pattern = '/^\s*CREATE\s+TABLE\s+`?' . preg_quote($table, '/') . '`?\s*\(/i';
+        $pattern = '/^\s*CREATE\s+TABLE\s+`?(' . preg_quote($table, '/') . ')`?\s*\(/i';
 
-        return preg_match($pattern, $sql) === 1;
+        // On a server with case-sensitive names, wp_posts and WP_posts can belong to two different sites.
+        return preg_match($pattern, $sql, $match) === 1 && ($match[1] === $table || BackupScope::configuredNames($this->wpdb, [$match[1]]) === [$table]);
     }
 
     private function safeCreateTableStatement(string $sql, string $table): string
@@ -6374,7 +7045,7 @@ final class DatabaseBackupManager
             if (!$this->validTableName($name)) {
                 throw new \RuntimeException('A restore table name is invalid.');
             }
-            $row = $this->wpdb->get_row($this->wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $name), ARRAY_A);
+            $row = $this->tableStatus($name);
             $engine = is_array($row) ? (string) ($row['Engine'] ?? '') : '';
             if (!empty($this->wpdb->last_error) || strtolower($engine) !== 'innodb') {
                 throw new \RuntimeException('A selected restore table does not support transactional rollback.');
@@ -6508,15 +7179,7 @@ final class DatabaseBackupManager
                 continue;
             }
 
-            if (isset($insert['option_name'], $insert['option_value']) && is_string($insert['option_value'])
-                && strpos($insert['option_value'], \ShieldX\Security\RateLimitSettings::TARGETED_FIELD_REVISIONS) !== false
-                && strcasecmp($table, $this->restoredOptionsTable()) === 0) {
-                if ($insert['option_name'] === \ShieldX\Security\RateLimitSettings::OPTION_NAME) {
-                    $insert['option_value'] = \ShieldX\Security\RateLimitRecoveryMetadata::stripFromSerialized($insert['option_value']);
-                } else {
-                    $this->validateRestoredRateRows([$insert]);
-                }
-            }
+            $insert = $this->withoutTargetedRevisions($table, $insert);
 
             $insert = array_diff_key($insert, $generated);
             if (!$insert) {
@@ -6557,6 +7220,27 @@ final class DatabaseBackupManager
         }
 
         return $restored;
+    }
+
+    /**
+     * Every restored row passes here, and so does every row of the expected result.
+     *
+     * @param array<string,mixed> $row
+     * @return array<string,mixed>
+     */
+    private function withoutTargetedRevisions(string $table, array $row): array
+    {
+        if (isset($row['option_name'], $row['option_value']) && is_string($row['option_value'])
+            && strpos($row['option_value'], \ShieldX\Security\RateLimitSettings::TARGETED_FIELD_REVISIONS) !== false
+            && strcasecmp($table, $this->restoredOptionsTable()) === 0) {
+            if ($row['option_name'] === \ShieldX\Security\RateLimitSettings::OPTION_NAME) {
+                $row['option_value'] = \ShieldX\Security\RateLimitRecoveryMetadata::stripFromSerialized($row['option_value']);
+            } else {
+                $this->validateRestoredRateRows([$row]);
+            }
+        }
+
+        return $row;
     }
 
     /**

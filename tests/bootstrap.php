@@ -940,12 +940,21 @@ if (!function_exists('home_url')) {
     }
 }
 
+if (!function_exists('rest_url')) {
+    function rest_url($path = '', $scheme = 'rest'): string
+    {
+        unset($scheme);
+
+        return 'https://example.test/wp-json' . (string) $path;
+    }
+}
+
 if (!function_exists('admin_url')) {
     function admin_url($path = '', $scheme = 'admin'): string
     {
         unset($scheme);
 
-        return 'https://example.test/wp-admin/' . ltrim((string) $path, '/');
+        return ($GLOBALS['shieldx_test_admin_url'] ?? 'https://example.test/wp-admin/') . ltrim((string) $path, '/');
     }
 }
 

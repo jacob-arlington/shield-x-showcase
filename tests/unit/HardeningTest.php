@@ -2517,4 +2517,312 @@ final class HardeningTest extends TestCase
         self::assertArrayNotHasKey('Permissions-Policy', $headers);
         self::assertSame("frame-ancestors 'self'", $headers['Content-Security-Policy']);
     }
+
+    /** Issue 1440: text after wp-login.php opened the hidden login page. */
+    public function testIssue1440GateStaysClosedForTextAfterTheLoginPage(): void
+    {
+        $run = function (string $uri, string $script = ''): string {
+            return $this->runInChild('$_GET = $_POST = $_REQUEST = $_COOKIE = []; $_SERVER["REQUEST_URI"] = ' . var_export($uri, true) . ';'
+                . ($script !== '' ? '$_SERVER["SCRIPT_NAME"] = ' . var_export($script, true) . ';' : '')
+                . '(new \ShieldX\Security\Hardening(new \ShieldX\Security\HardeningSettings(["admin_gate_enabled" => true, "admin_gate_key" => "private-entry"])))->enforceAdminGate();');
+        };
+        foreach ([
+            '/wp-login.php/x.php', '/wp-login.php/x.phtml', '/wp-login.php/admin-ajax.php', '/wp-login.php/admin-post.php', '/wp-login.php/x', '/wp-login.php/',
+            '//wp-login.php/admin-ajax.php', '/wp-login%2Ephp/admin-ajax.php', '/blog/wp-login.php/x.php', '/wp-admin/index.php/admin-ajax.php',
+            '/wp-admin/admin-ajax.php/../index.php', '/wp-admin/',
+        ] as $uri) {
+            self::assertStringContainsString('404', $run($uri), $uri);
+        }
+        // The file that runs counts, also when the address looks harmless.
+        self::assertStringContainsString('404', $run('/secret', '/wp-login.php'));
+        self::assertStringContainsString('404', $run('/wp-admin/admin-ajax.php', '/wp-login.php'));
+
+        foreach ([
+            ['/wp-admin/admin-ajax.php', '/wp-admin/admin-ajax.php'], ['/shop/wp-admin/admin-ajax.php?action=x', '/shop/wp-admin/admin-ajax.php'],
+            ['/two/wp-admin/admin-post.php', '/wp-admin/admin-post.php'], ['/wp-admin/admin-ajax.php', ''], ['//wp-admin/admin-ajax.php', ''],
+            ['/index.php/page/', '/index.php'], ['/how-to-fix-wp-login.php-errors/', '/index.php'], ['/news/wp-login.php-tips/', '/index.php'], ['/', '/index.php'],
+        ] as [$uri, $script]) {
+            self::assertSame('allowed', $run($uri, $script), $uri);
+        }
+    }
+
+    /** Issue 1440: the blocks for server files read the address in the same way. */
+    public function testIssue1440RequestBlocksUseTheFileThatRuns(): void
+    {
+        $settings = new HardeningSettings(['block_xmlrpc' => true, 'direct_core_access_protection' => true, 'data_php_execution_protection' => true]);
+        foreach ([
+            '/xmlrpc.php/x.php' => 'hardening_xmlrpc', '//xmlrpc.php' => 'hardening_xmlrpc', '/xmlrpc%2Ephp/x' => 'hardening_xmlrpc',
+            '/wp-includes/version.php/x.php' => 'hardening_direct_core_access', '//wp-includes//version.php' => 'hardening_direct_core_access',
+            '/wp-content/uploads/a.php/x.php' => 'hardening_data_php_execution', '/wp-content//uploads/a.phtml/x' => 'hardening_data_php_execution',
+        ] as $uri => $reason) {
+            self::assertSame($reason, Hardening::requestHardeningDecision(['uri' => $uri], $settings)['reason'] ?? '', $uri);
+        }
+        self::assertSame('hardening_data_php_execution', Hardening::requestHardeningDecision(['uri' => '/x', 'script' => '/wp-content/uploads/a.php'], $settings)['reason'] ?? '');
+        foreach (['/index.php/page/', '/about-xmlrpc.php-file/', '/wp-content/uploads/a.jpg'] as $uri) {
+            self::assertSame('allow', Hardening::requestHardeningDecision(['uri' => $uri, 'script' => '/index.php'], $settings)['action'], $uri);
+        }
+    }
+
+    /** A server also runs a PHP file when the address has more text behind its name. The rules must stop that too. */
+    public function testRootRulesAlsoStopAPhpFileWithTextBehindItsName(): void
+    {
+        $network = str_replace('^wp-includes/[^/]+', '^wp-includes/(?!ms-files\.php$)[^/]+', $this->oldRootBlock());
+        foreach ([
+            $this->rootBody(['direct_core_access_protection' => true]), Hardening::currentRootRules($this->oldRootBlock()), Hardening::currentRootRules($network),
+            Hardening::currentRootRules(str_replace("\n", "\r\n", $this->oldRootBlock())),
+        ] as $number => $rules) {
+            foreach (['version.php', 'version.php/x', 'version.php/', 'version.php/x.css', 'js/tinymce/langs/a.php/x', 'theme-compat/header.php/x'] as $path) {
+                self::assertTrue($this->deniedByRules($rules, 'wp-includes/' . $path), $number . ' ' . $path);
+            }
+            foreach (['index.php/page/', 'wp-includes/js/tinymce/wp-tinymce.php', 'wp-includes/css/buttons.css', 'wp-login.php', 'wp-admin/admin-ajax.php'] as $path) {
+                self::assertFalse($this->deniedByRules($rules, $path), $number . ' ' . $path);
+            }
+            self::assertSame($rules, Hardening::currentRootRules($rules), 'A second change must do nothing.');
+        }
+        self::assertFalse($this->deniedByRules(Hardening::currentRootRules($network), 'wp-includes/ms-files.php'));
+    }
+
+    /** The rewrite rules of version 2.8.4 in a site root. */
+    private function oldRootBlock(): string
+    {
+        return "# BEGIN SHIELD-X HARDENING ROOT RULES\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteBase /\n"
+            . "  RewriteRule ^wp-admin/includes/ - [F,L]\n  RewriteRule !^wp-includes/ - [S=3]\n  RewriteRule ^wp-includes/[^/]+\\.php$ - [F,L]\n"
+            . "  RewriteRule ^wp-includes/js/tinymce/langs/.+\\.php$ - [F,L]\n  RewriteRule ^wp-includes/theme-compat/ - [F,L]\n</IfModule>\n\n"
+            . "# a line of the host\n<IfModule mod_rewrite.c>\n  RewriteEngine On\n  RewriteCond %{REQUEST_URI} !/wp-content/uploads/ [NC]\n"
+            . "  RewriteRule (^|/)[^/]+\\.(bak|backup|old|orig|save|sql|zip|tar|gz)$ - [F,L]\n</IfModule>\n# END SHIELD-X HARDENING ROOT RULES";
+    }
+
+    /** Reads the "deny" rules of a block as Apache does. $path is the file address of this pass, $asked the address of the visitor. */
+    private function deniedByRules(string $block, string $path, string $asked = '', string $status = ''): bool
+    {
+        $values = ['%{REQUEST_URI}' => '/' . $path, '%{ENV:REDIRECT_STATUS}' => $status, '%{THE_REQUEST}' => 'GET ' . ($asked !== '' ? $asked : '/' . $path) . ' HTTP/1.1'];
+        $conditions = true;
+        $or = null;
+        $skip = 0;
+        foreach (preg_split('/\R/', $block) as $line) {
+            $part = preg_split('/\s+/', trim($line));
+            if (!in_array($part[0], ['RewriteCond', 'RewriteRule'], true)) {
+                continue;
+            }
+            $negated = $part[$part[0] === 'RewriteRule' ? 1 : 2][0] === '!';
+            $flags = $part[3] ?? '';
+            $text = $part[0] === 'RewriteRule' ? $path : $values[$part[1]];
+            $pattern = '~' . ltrim($part[$part[0] === 'RewriteRule' ? 1 : 2], '!') . '~' . (strpos($flags, 'NC') !== false ? 'i' : '');
+            $match = (preg_match($pattern, $text) === 1) !== $negated;
+            if ($part[0] === 'RewriteCond') {
+                $match = $match || $or === true;
+                $or = strpos($flags, 'OR') !== false ? $match : null;
+                $conditions = $or !== null ? $conditions : $conditions && $match;
+                continue;
+            }
+            if ($skip > 0) {
+                $skip--;
+            } elseif ($match && $conditions) {
+                if (strpos($flags, 'F') !== false) {
+                    return true;
+                }
+                $skip = preg_match('/S=(\d+)/', $flags, $count) === 1 ? (int) $count[1] : 0;
+            }
+            $conditions = true;
+            $or = null;
+        }
+
+        return false;
+    }
+
+    private function rootBody(array $settings): string
+    {
+        $body = new \ReflectionMethod(Hardening::class, 'rootHtaccessBody');
+        if (PHP_VERSION_ID < 80100) {
+            $body->setAccessible(true);
+        }
+
+        return $body->invoke(null, new HardeningSettings($settings));
+    }
+
+    /** Issue 1444: a page cache answers an ordinary address with a .gz file. That must work, and a direct request must not. */
+    public function testIssue1444PageCacheFilesOpenAndDirectArchiveRequestsStayClosed(): void
+    {
+        $body = $this->rootBody(['sensitive_file_protection' => true]);
+        foreach ([
+            ['wp-content/cache/supercache/example.test/index-https.html.gz', '/'],
+            ['wp-content/cache/page_enhanced/example.test/about/_index_slash.html_gzip', '/about/'],
+            ['wp-content/cache/minify/a1b2c.js.gz', '/wp-content/cache/minify/a1b2c.js'],
+            ['wp-content/cache/supercache/example.test/caf%C3%A9/index.html.gz', '/caf%C3%A9/?a=b.zip'],
+        ] as [$file, $asked]) {
+            self::assertFalse($this->deniedByRules($body, $file, $asked, '200'), $asked);
+        }
+        foreach (['backup.sql', 'backup.sql.gz', 'old/site.ZIP', 'wp-content/cache/supercache/example.test/index.html.gz'] as $file) {
+            self::assertSame($file !== 'old/site.ZIP', $this->deniedByRules($body, $file), $file);
+            // A rule of a folder above, or a host that always sets this value, is no way around it.
+            self::assertTrue($this->deniedByRules($body, strtolower($file), '/' . $file, '200'), $file);
+            self::assertTrue($this->deniedByRules($body, strtolower($file), '/' . $file . '?x', '200'), $file);
+        }
+        self::assertTrue($this->deniedByRules($body, 'backup.sql.gz', '/backup.sql%2Egz', '200'));
+        self::assertTrue($this->deniedByRules($body, 'backup.sql.gz', '/backup.sql.g%7A', '200'));
+        self::assertTrue($this->deniedByRules($body, 'backup.sql.gz', '/backup'), 'The server chose the file itself.');
+        self::assertFalse($this->deniedByRules($body, 'wp-content/uploads/2026/report.zip'));
+    }
+
+    /** Issue 1444: a site that already has the rules gets their new text after an update, and only then. */
+    public function testIssue1444ExistingRootRulesAreRefreshedWithRollback(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-refresh-' . bin2hex(random_bytes(6));
+        mkdir($root . '/wp-content', 0700, true);
+        $path = $root . '/.htaccess';
+        $wordpress = "# BEGIN WordPress\nRewriteRule . /index.php [L]\n# END WordPress\n";
+        $old = $wordpress . "\n" . $this->oldRootBlock() . "\n\n# host footer\n";
+        $answers = static function (int ...$rounds): callable {
+            return static function (array $urls) use (&$rounds): array {
+                return array_fill_keys($urls, [count($rounds) > 1 ? array_shift($rounds) : $rounds[0], '', '']);
+            };
+        };
+        $refresh = static function (callable $live) use ($root): bool {
+            RequestCache::clear();
+            return Hardening::refreshRootRules($live, $root);
+        };
+        $again = static function (): void {
+            unset($GLOBALS['shieldx_test_transients']['shieldx_root_rule_refresh']);
+        };
+        try {
+            // Some versions wrote the rules with the line ends of Windows.
+            update_option(HardeningSettings::OPTION_NAME, ['sensitive_file_protection' => true]);
+            file_put_contents($path, $wordpress . str_replace("\n", "\r\n", $this->oldRootBlock()));
+            self::assertTrue($refresh($answers(200)));
+            self::assertFalse($this->deniedByRules((string) file_get_contents($path), 'wp-content/cache/x/index.html.gz', '/', '200'));
+            self::assertTrue($this->deniedByRules((string) file_get_contents($path), 'backup.sql.gz'));
+            self::assertSame(0, preg_match('/(?<!\r)\n/', substr((string) file_get_contents($path), strlen($wordpress))));
+            $again();
+            delete_option(HardeningSettings::OPTION_NAME);
+
+            file_put_contents($path, $old);
+            chmod($path, 0640);
+            self::assertFalse($refresh($answers(200)), 'The setting is off.');
+            update_option(HardeningSettings::OPTION_NAME, ['sensitive_file_protection' => true, 'direct_core_access_protection' => true]);
+
+            self::assertFalse($refresh($answers(200, 403)), 'The site stopped working.');
+            self::assertSame($old, file_get_contents($path));
+            self::assertFalse($refresh($answers(200)), 'One try a day.');
+            self::assertSame($old, file_get_contents($path));
+            $again();
+
+            // The home page was refused before. That is the fault itself.
+            self::assertTrue($refresh($answers(403, 200)));
+            $new = (string) file_get_contents($path);
+            self::assertSame(0640, fileperms($path) & 0777);
+            self::assertStringStartsWith($wordpress, $new);
+            self::assertStringEndsWith("\n\n# host footer\n", $new);
+            self::assertStringContainsString("# a line of the host\n", $new);
+            self::assertFalse($this->deniedByRules($new, 'wp-content/cache/x/index.html.gz', '/', '200'));
+            self::assertTrue($this->deniedByRules($new, 'backup.sql.gz'));
+            self::assertTrue($this->deniedByRules($new, 'wp-includes/version.php'));
+            self::assertNotFalse(wp_next_scheduled(\ShieldX\Security\HardeningEvidence::HOOK));
+            $again();
+            self::assertFalse($refresh($answers(200)), 'There is nothing left to do.');
+            self::assertSame($new, file_get_contents($path));
+
+            // A site without the block never gets one, and a changed rule belongs to the administrator.
+            foreach ([$wordpress, str_replace('|sql|zip|', '|zip|', str_replace('^wp-', '^x-', $old))] as $other) {
+                $again();
+                file_put_contents($path, $other);
+                self::assertFalse($refresh($answers(200)));
+                self::assertSame($other, file_get_contents($path));
+            }
+
+            // An undo of a change that was saved before the update still finds its rules.
+            file_put_contents($path, $wordpress);
+            $states = [Hardening::captureSetupFileState($root, $root . '/wp-content', ['root'])];
+            file_put_contents($path, $old);
+            $states[] = Hardening::captureSetupFileState($root, $root . '/wp-content', ['root']);
+            $states[0]['root']['state']['mode'] = $states[1]['root']['state']['mode'];
+            $again();
+            self::assertTrue($refresh($answers(200)));
+            self::assertTrue(Hardening::restoreSetupFileState($states[0], $states[1], 'shieldx_test_hardening_write', 'valid-hardening-nonce', $root, $root . '/wp-content', null, static function (): void {})['ok']);
+            self::assertStringNotContainsString('SHIELD-X', (string) file_get_contents($path));
+        } finally {
+            unlink($path);
+            $this->removePath($root);
+        }
+    }
+
+    /** Issue 1467: the rules in the site root must name the folder that WordPress has for itself. */
+    public function testIssue1467CoreRulesNameTheWordPressFolder(): void
+    {
+        $folder = basename(rtrim((string) ABSPATH, '/'));
+        update_option('home', 'https://example.test');
+        update_option('siteurl', 'https://example.test/' . $folder);
+        $body = $this->rootBody(['direct_core_access_protection' => true]);
+        foreach (['wp-includes/version.php', 'wp-admin/includes/file.php', 'wp-includes/theme-compat/header.php', 'wp-includes/js/tinymce/langs/a.php'] as $file) {
+            self::assertTrue($this->deniedByRules($body, $folder . '/' . $file), $file);
+        }
+        foreach (['wp-includes/js/jquery/jquery.js', 'wp-admin/index.php', 'wp-login.php'] as $file) {
+            self::assertFalse($this->deniedByRules($body, $folder . '/' . $file), $file);
+        }
+        self::assertSame(0, Hardening::rootRulesOffset("RewriteRule ^" . $folder . "/wp-includes/(.*)$ - [L]\n"));
+        $measures = array_column(Hardening::securityMeasures(new HardeningSettings(['direct_core_access_protection' => true])), null, 'id');
+        self::assertStringContainsString('^/' . preg_quote($folder) . '/wp-includes/', $measures['wp_includes_php']['detail']);
+
+        update_option('siteurl', 'https://example.test');
+        $body = $this->rootBody(['direct_core_access_protection' => true]);
+        self::assertTrue($this->deniedByRules($body, 'wp-includes/version.php'));
+        self::assertMatchesRegularExpression('/^  RewriteRule !\^wp-includes\/ - \[S=3\]\r?$/m', $body);
+    }
+
+    /** Issue 1465: the test file stands where the rule counts. Without a place for it the result is open, not bad. */
+    public function testIssue1465ArchiveAndCacheTestsUseAPlaceWhereTheRuleCounts(): void
+    {
+        $root = sys_get_temp_dir() . '/shieldx-evidence-' . bin2hex(random_bytes(6));
+        mkdir($root . '/wp-content/uploads', 0700, true);
+        mkdir($root . '/wp-includes', 0700);
+        $stale = $root . '/wp-content/shieldx-check-' . str_repeat('a', 32);
+        mkdir($stale);
+        file_put_contents($stale . '/sample.sql', 'x');
+        touch($stale, time() - 7200);
+        file_put_contents($root . '/child.php', '<?php define("ABSPATH", ' . var_export($root . '/', true) . '); define("WPINC", "wp-includes"); require ' . var_export(dirname(__DIR__) . '/bootstrap.php', true) . ';
+            function wp_upload_dir($time = null, $create = true) { return ["basedir" => ABSPATH . "wp-content/uploads", "baseurl" => "http://site.test/wp-content/uploads", "error" => false]; }
+            function site_url($path = "") { return "http://site.test" . $path; }
+            function content_url($path = "") { return "http://site.test/wp-content" . $path; }
+            function includes_url($path = "") { return "http://site.test/wp-includes/" . $path; }
+            if (!function_exists("wp_delete_file")) { function wp_delete_file($file) { return @unlink($file); } }
+            // A web server with working rules: backups are closed outside uploads.
+            function wp_safe_remote_get($url, $args = []) {
+                $path = substr($url, strlen("http://site.test"));
+                $GLOBALS["asked"][] = $path;
+                if ($GLOBALS["mode"] === "unreachable") { return new WP_Error("http", "blocked"); }
+                $closed = preg_match("~\.php$|/(debug\.log|\.ht\w+)$~", $path) || (strpos($path, "/uploads/") === false && preg_match("~\.sql$~", $path) && $GLOBALS["mode"] !== "open");
+                $file = ABSPATH . ltrim($path, "/");
+                return ["response" => ["code" => $closed ? 403 : (is_file($file) ? 200 : 404)], "body" => !$closed && is_file($file) ? file_get_contents($file) : ""];
+            }
+            $settings = ["sensitive_file_protection" => true, "data_php_execution_protection" => true, "direct_core_access_protection" => true];
+            $out = [];
+            foreach (["good", "open", "unreachable", "cache"] as $mode) {
+                $GLOBALS["mode"] = $mode; $GLOBALS["asked"] = [];
+                if ($mode === "cache") { mkdir(WP_CONTENT_DIR . "/cache"); }
+                delete_option(\ShieldX\Security\HardeningEvidence::OPTION);
+                update_option(\ShieldX\Security\HardeningSettings::OPTION_NAME, $settings);
+                \ShieldX\Core\RequestCache::clear();
+                \ShieldX\Security\HardeningEvidence::refresh();
+                $out[$mode] = ["asked" => $GLOBALS["asked"]] + array_column(\ShieldX\Security\Hardening::securityMeasures(new \ShieldX\Security\HardeningSettings($settings)), "status", "id");
+            }
+            $out["left"] = array_merge(glob(ABSPATH . "*/shieldx-check-*"), glob(ABSPATH . "*/*/shieldx-check-*"), glob(ABSPATH . "shieldx-check-*"), glob(ABSPATH . "*/*.{txt,php}", GLOB_BRACE), glob(ABSPATH . "wp-content/cache/*"));
+            echo json_encode($out);');
+        try {
+            exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($root . '/child.php') . ' 2>&1', $output);
+            $result = json_decode((string) end($output), true);
+            self::assertIsArray($result, implode("\n", $output));
+            foreach (['potential_sensitive', 'sensitive_files', 'wp_config', 'htaccess_htpasswd', 'uploads_php', 'wp_includes_php', 'direct_access'] as $id) {
+                self::assertSame('ready', $result['good'][$id], $id);
+                self::assertSame('not_checked', $result['unreachable'][$id], $id);
+            }
+            self::assertSame('not_checked', $result['good']['cache_php'], 'There is no cache folder.');
+            self::assertSame('ready', $result['cache']['cache_php']);
+            self::assertSame('not_enforced', $result['open']['potential_sensitive'], 'A rule that does not work is still reported.');
+            $tests = preg_grep('~\.sql$~', $result['good']['asked']);
+            self::assertCount(1, $tests);
+            self::assertMatchesRegularExpression('~^/wp-content/shieldx-check-[a-f0-9]{32}/sample\.sql$~', reset($tests));
+            self::assertSame([], $result['left']);
+        } finally {
+            $this->removePath($root);
+        }
+    }
 }

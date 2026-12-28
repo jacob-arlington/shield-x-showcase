@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ShieldX\Security;
 
 use ShieldX\Database\SetupLock;
+use ShieldX\Support\RequestPath;
 
 defined('ABSPATH') || exit;
 
@@ -15,6 +16,11 @@ final class HumanChallenge
     private const CHALLENGE_FIELD = 'shieldx_cap_challenge';
     private const CONTEXT_FIELD = 'shieldx_cap_context';
     private const LOGIN_PRELUDE_RULE = 'SHIELDX-LOGIN-PRELUDE';
+    /** What wp-login.php does without a login form. Each of these has its own checks. */
+    private const OTHER_LOGIN_PAGE_ACTIONS = [
+        'confirm_admin_email', 'postpass', 'logout', 'lostpassword', 'retrievepassword', 'resetpass', 'rp',
+        'register', 'checkemail', 'confirmaction', 'entered_recovery_mode',
+    ];
     private const LOCAL_ENDPOINT_PREFIX = '/shieldx-cap/';
     private const LOCAL_CHALLENGE_COUNT = 20;
     private const LOCAL_CHALLENGE_SIZE = 32;
@@ -1654,26 +1660,6 @@ JS;
         return trim(function_exists('sanitize_text_field') ? sanitize_text_field($value) : $value);
     }
 
-    private function requestInputText(string $key): string
-    {
-        // phpcs:disable WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing -- Login screen routing is read-only and does not change state.
-        if (isset($_POST[$key]) && is_scalar($_POST[$key])) {
-            // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Sanitized below after optional unslash.
-            $value = $_POST[$key];
-        } elseif (isset($_GET[$key]) && is_scalar($_GET[$key])) {
-            // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized,WordPress.Security.ValidatedSanitizedInput.MissingUnslash -- Sanitized below after optional unslash.
-            $value = $_GET[$key];
-        } else {
-            $value = '';
-        }
-        // phpcs:enable WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing
-
-        $value = is_scalar($value) ? (string) $value : '';
-        $value = function_exists('wp_unslash') ? (string) wp_unslash($value) : $value;
-
-        return trim(function_exists('sanitize_text_field') ? sanitize_text_field($value) : $value);
-    }
-
     /**
      * @return array<string,mixed>
      */
@@ -1716,17 +1702,24 @@ JS;
 
     private function isLoginPreludeScreen(): bool
     {
-        $action = $this->requestInputText('action');
-        $action = function_exists('sanitize_key') ? sanitize_key($action) : strtolower(preg_replace('/[^a-z0-9_\-]/', '', $action) ?: '');
-
-        return in_array($action, ['', 'login'], true);
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput -- Compare the exact value that wp-login.php uses. Nothing is stored or shown.
+        $action = $_POST['action'] ?? $_GET['action'] ?? '';
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput
+        // wp-login.php handles every action that it does not know as a login, unless a plugin added that action.
+        return !is_string($action) || (!in_array($action, self::OTHER_LOGIN_PAGE_ACTIONS, true)
+            && (in_array($action, ['', 'login'], true) || has_filter('login_form_' . $action) === false));
     }
 
     private function isNativeWordPressLoginRequest(): bool
     {
-        $path = self::pathFromUri($this->serverRequestUri(''));
+        // Custom login addresses load wp-login.php and set WordPress's own page name.
+        if (($GLOBALS['pagenow'] ?? '') === 'wp-login.php') {
+            return true;
+        }
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only compared with one file name.
+        $uri = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI']) ? (string) wp_unslash($_SERVER['REQUEST_URI']) : '';
 
-        return (bool) preg_match('#(?:^|/)wp-login\.php$#i', $path);
+        return preg_grep('~/wp-login\.php$~', RequestPath::scriptPaths($uri, RequestPath::runningScript($_SERVER))) !== [];
     }
 
     private function isPasswordResetSubmission(): bool

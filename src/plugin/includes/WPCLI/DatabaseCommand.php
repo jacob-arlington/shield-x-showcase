@@ -264,6 +264,9 @@ final class DatabaseCommand
         \WP_CLI::line('Backup ID: ' . (string) ($result['backup_id'] ?? $backupId));
         \WP_CLI::line('Tables: ' . (string) ($result['tables'] ?? 0));
         \WP_CLI::line('Rows restored: ' . (string) ($result['rows_restored'] ?? 0));
+        if (!empty($result['notice'])) {
+            \WP_CLI::warning((string) $result['notice']);
+        }
         \WP_CLI::success('SHIELD-X database backup restored.');
     }
 
@@ -398,7 +401,7 @@ final class DatabaseCommand
 
         $result = $coordinator->runToCompletion(
             $jobId,
-            isset($assocArgs['batch-size']) ? max(1, (int) $assocArgs['batch-size']) : 75
+            isset($assocArgs['batch-size']) ? max(1, (int) $assocArgs['batch-size']) : PHP_INT_MAX
         );
         if (empty($result['ok']) || (string) ($result['status'] ?? '') !== 'completed') {
             \WP_CLI::warning('Restore job ' . $jobId . ' remains available for an explicit resume or rollback.');

@@ -1046,4 +1046,29 @@ final class RateLimiterTest extends TestCase
             $_SERVER = $server;
         }
     }
+
+    /** Issue 1464: another spelling of the address is the same page and has the same limit. */
+    public function testIssue1464EndpointLimitsCountEverySpellingOfTheAddress(): void
+    {
+        foreach (['/wp-login.php' => 'login_post', '/xmlrpc.php' => 'xmlrpc_post', '/wp-comments-post.php' => 'comment_submission'] as $path => $profile) {
+            foreach ([$path . '/x', $path . '/x.php', $path . '/', '/' . $path, '/shop' . $path . '/x', str_replace('.php', '%2Ephp', $path), strtoupper($path) . '/x', $path . '/x?a=1'] as $uri) {
+                $request = ['method' => 'POST', 'path' => (string) parse_url($uri, PHP_URL_PATH)] + $this->request($uri);
+                self::assertSame($profile, RateLimiter::endpointProfileForRequest($request), $uri);
+            }
+            self::assertSame($profile, RateLimiter::endpointProfileForRequest(['method' => 'POST', 'script' => $path] + $this->request('/other')));
+            self::assertSame('', RateLimiter::endpointProfileForRequest(['method' => 'POST'] + $this->request('/about' . str_replace('/', '-', $path) . '-page/')));
+        }
+        self::assertSame('password_reset', RateLimiter::endpointProfileForRequest(['method' => 'POST'] + $this->request('/wp-login.php/x?action=lostpassword')));
+        self::assertSame('rest_user_enumeration', RateLimiter::endpointProfileForRequest($this->request('//wp-json//wp/v2/users')));
+    }
+
+    /** Issue 1464: a page that WordPress answers must not use the exception for another file. */
+    public function testIssue1464ExceptionsNeedTheRealFile(): void
+    {
+        self::assertTrue(RateLimiter::isSkippedRequest($this->request('/robots.txt')));
+        self::assertTrue(RateLimiter::isSkippedRequest(['script' => '/index.php'] + $this->request('/robots.txt')));
+        self::assertTrue(RateLimiter::isSkippedRequest($this->request('/wp-admin/load-styles.php')));
+        self::assertFalse(RateLimiter::isSkippedRequest($this->request('/wp-admin%252Fload-styles.php')));
+        self::assertFalse(RateLimiter::isSkippedRequest(['script' => '/index.php'] + $this->request('/wp-admin/load-styles.php')));
+    }
 }

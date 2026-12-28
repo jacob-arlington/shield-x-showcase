@@ -96,4 +96,46 @@ final class HumanChallengeReturnUriTest extends TestCase
         }
         return $method->invokeArgs($this->challenge, $arguments);
     }
+
+    /**
+     * Issue 1448: every address and every unknown action that opens the WordPress login needs the full-screen challenge.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testIssue1448EveryLoginAddressAndUnknownActionNeedsTheChallenge(): void
+    {
+        eval('namespace { function has_filter($hook) { return $hook === "login_form_shop_2fa" ? 10 : false; } }');
+        $this->challenge = new HumanChallenge(new HumanChallengeSettings([
+            'provider' => 'cap', 'endpoint_url' => 'https://cap.example.test', 'site_key' => 'sx-cap-test', 'secret_key' => 'test-secret', 'login_fullscreen_enabled' => true,
+        ]));
+        foreach (['/wp-login.php', '/wp-login.php/x?action=foo', '/wp-login%2Ephp?action=foo', '//wp-login.php?action=foo', '/wp-login.php/x.php', '/blog/WP-login.php/'] as $uri) {
+            $_SERVER['REQUEST_URI'] = $uri;
+            self::assertTrue($this->invoke('isNativeWordPressLoginRequest'), $uri);
+            $result = $this->challenge->enforceLoginChallenge(null, 'admin', 'secret');
+            self::assertInstanceOf(\WP_Error::class, $result, $uri);
+        }
+        foreach (['/', '/my-account/', '/how-to-use-wp-login.php-today/'] as $uri) {
+            $_SERVER['REQUEST_URI'] = $uri;
+            self::assertFalse($this->invoke('isNativeWordPressLoginRequest'), $uri);
+        }
+        $_SERVER['SCRIPT_NAME'] = '/wp-login.php';
+        self::assertTrue($this->invoke('isNativeWordPressLoginRequest'));
+        unset($_SERVER['SCRIPT_NAME']);
+        $GLOBALS['pagenow'] = 'wp-login.php';
+        self::assertTrue($this->invoke('isNativeWordPressLoginRequest'), 'a custom login address');
+
+        foreach ([[], ['action' => 'login'], ['action' => ''], ['action' => 'foo'], ['action' => 'LOGOUT'], ['action' => 'log.in'], ['action' => ['logout']]] as $query) {
+            $_GET = $query;
+            self::assertTrue($this->invoke('isLoginPreludeScreen'), json_encode($query));
+        }
+        foreach (['logout', 'lostpassword', 'retrievepassword', 'rp', 'resetpass', 'postpass', 'register', 'confirm_admin_email', 'confirmaction', 'shop_2fa'] as $action) {
+            $_GET = ['action' => $action];
+            self::assertFalse($this->invoke('isLoginPreludeScreen'), $action);
+        }
+        $_POST = ['action' => 'foo'];
+        $_GET = ['action' => 'logout'];
+        self::assertTrue($this->invoke('isLoginPreludeScreen'), 'WordPress uses the posted action first');
+        $_GET = $_POST = [];
+    }
 }

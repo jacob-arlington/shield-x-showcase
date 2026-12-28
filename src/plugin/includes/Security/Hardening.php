@@ -23,6 +23,7 @@ final class Hardening
     ];
     private const ROOT_RULES_MARKER = 'SHIELD-X HARDENING ROOT RULES';
     private const DATA_NO_EXEC_MARKER = 'SHIELD-X HARDENING NO EXEC';
+    private const RULE_REFRESH_TRANSIENT = 'shieldx_root_rule_refresh';
     private const HTACCESS_PREFLIGHT_OPTION = 'shieldx_hardening_htaccess_preflight';
     private const HTACCESS_PREFLIGHT_FORMAT_VERSION = 8;
     private const HTACCESS_SANDBOX_PREFIX = 'shieldx-config-check-';
@@ -67,6 +68,9 @@ final class Hardening
             add_action('admin_post_shieldx_remove_hardening_markers', [self::class, 'handleMarkerCleanup']);
         }
         add_action(HardeningEvidence::HOOK, [HardeningEvidence::class, 'refresh']);
+        add_action('shieldx_hourly_maintenance', static function (): void {
+            self::refreshRootRules();
+        }, 5);
         add_action('shieldx_hourly_maintenance', [HardeningEvidence::class, 'refresh']);
         add_action('update_option_' . HardeningSettings::OPTION_NAME, [HardeningEvidence::class, 'schedule']);
         add_action('add_option_' . HardeningSettings::OPTION_NAME, [HardeningEvidence::class, 'schedule']);
@@ -1343,7 +1347,7 @@ final class Hardening
         }
 
         $rootPath = $rootDir . '/.htaccess';
-        $liveCheck = $settings->webRootProtection() && isset($files[$rootPath]) && function_exists('home_url')
+        $liveCheck = $rootBody !== '' && isset($files[$rootPath]) && function_exists('home_url')
             ? self::essentialAddressCheck($liveRequester)
             : null;
         $rootWrite = self::syncMarkedHtaccess($rootPath, self::ROOT_RULES_MARKER, $rootBody, false, $setupReceipt, $files[$rootPath] ?? null, $liveCheck);
@@ -1673,6 +1677,7 @@ final class Hardening
         $inspectAuthors = $this->settings->blockAuthorScans() || $this->settings->blockUserEnumeration();
         $decision = self::requestHardeningDecision([
             'uri' => $uri,
+            'script' => RequestPath::runningScript($_SERVER),
             'query' => $inspectAuthors ? self::sanitizeInputArray($_GET) : [],
             // phpcs:disable WordPress.Security.NonceVerification.Missing -- Inspect anonymous author queries without performing a state change.
             'posted_author' => $inspectAuthors && isset($_POST['author']) && is_scalar($_POST['author'])
@@ -1748,7 +1753,7 @@ final class Hardening
 
         $path = self::requestPath($requestUri);
 
-        if (!self::isProtectedAdminPath($path) || self::isAlwaysAllowedPath($path)) {
+        if (!self::needsAdminGate(RequestPath::scriptPaths($requestUri, RequestPath::runningScript($_SERVER)))) {
             return;
         }
 
@@ -1791,7 +1796,7 @@ final class Hardening
     private static function isPublicLoginAction(string $path): bool
     {
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- Compare the exact values that wp-login.php uses. Nothing is stored or shown.
-        if (preg_match('~^(?!.*(?:/wp-admin/|\.php/)).*/wp-login\.php$~s', self::normalizedSecurityPath($path)) !== 1 || isset($_GET['checkemail'])) {
+        if (!self::isPlainLoginPage($path) || isset($_GET['checkemail'])) {
             return false;
         }
 
@@ -1829,11 +1834,20 @@ final class Hardening
             && check_password_reset_key(wp_unslash($key), wp_unslash($login)) instanceof \WP_User;
     }
 
+    /** True only when the address and the file that runs are both wp-login.php. */
+    private static function isPlainLoginPage(string $path): bool
+    {
+        $script = RequestPath::runningScript($_SERVER);
+
+        return preg_match('~^(?!.*(?:/wp-admin/|\.php/)).*/wp-login\.php$~s', self::normalizedSecurityPath($path)) === 1
+            && ($script === '' || (basename($script) === 'wp-login.php' && strpos($script, '/wp-admin/') === false));
+    }
+
     /** An emailed Magic Login link can be opened on any device while it is valid. The login form itself stays hidden. */
     private static function isMagicLinkRequest(string $path): bool
     {
         // phpcs:disable WordPress.Security.NonceVerification.Missing,WordPress.Security.NonceVerification.Recommended -- Compare the exact values that wp-login.php uses. Nothing is stored or shown.
-        return preg_match('~^(?!.*(?:/wp-admin/|\.php/)).*/wp-login\.php$~s', self::normalizedSecurityPath($path)) === 1
+        return self::isPlainLoginPage($path)
             && !isset($_GET['checkemail']) && !isset($_GET['key'])
             && ($_REQUEST['action'] ?? '') === 'shieldx_magic_login'
             && LoginSecurity::fromWordPress()->isValidMagicLinkRequest();
@@ -1874,11 +1888,12 @@ final class Hardening
     {
         $uri = (string) ($request['uri'] ?? '');
         $path = self::normalizedSecurityPath($uri);
+        $paths = RequestPath::scriptPaths($uri, (string) ($request['script'] ?? ''));
         $query = isset($request['query']) && is_array($request['query']) ? $request['query'] : [];
         $userAgent = (string) ($request['user_agent'] ?? '');
 
         if ($settings->blockXmlRpc()
-            && (self::isXmlRpcPath($path) || !empty($request['xmlrpc_request']))
+            && (self::anyPath($paths, [self::class, 'isXmlRpcPath']) || !empty($request['xmlrpc_request']))
             && !($settings->xmlRpcMode() === 'trusted' && self::isTrustedJetpackRequest($request))
         ) {
             return ['action' => 'block', 'reason' => 'hardening_xmlrpc', 'matched_value' => $path];
@@ -1892,21 +1907,21 @@ final class Hardening
             $settings->botProtectionEnabled()
             && $userAgent !== ''
             && preg_match(self::BOT_USER_AGENT_PATTERN, $userAgent) === 1
-            && self::isBotProtectionSurface($path)
+            && self::anyPath($paths, [self::class, 'isBotProtectionSurface'])
             && !self::isAuthenticatedRestRequest($path)
         ) {
             return ['action' => 'block', 'reason' => 'hardening_bot_user_agent', 'matched_value' => $userAgent];
         }
 
-        if ($settings->directCoreAccessProtection() && self::isDirectCoreAccessPath($path)) {
+        if ($settings->directCoreAccessProtection() && self::anyPath($paths, [self::class, 'isDirectCoreAccessPath'])) {
             return ['action' => 'block', 'reason' => 'hardening_direct_core_access', 'matched_value' => $path];
         }
 
-        if ($settings->sensitiveFileProtection() && self::isSensitiveFilePath($path)) {
+        if ($settings->sensitiveFileProtection() && self::anyPath($paths, [self::class, 'isSensitiveFilePath'])) {
             return ['action' => 'block', 'reason' => 'hardening_sensitive_file', 'matched_value' => $path];
         }
 
-        if ($settings->dataPhpExecutionProtection() && self::isDataExecutablePath($path)) {
+        if ($settings->dataPhpExecutionProtection() && self::anyPath($paths, [self::class, 'isDataExecutablePath'])) {
             return ['action' => 'block', 'reason' => 'hardening_data_php_execution', 'matched_value' => $path];
         }
 
@@ -2057,17 +2072,33 @@ final class Hardening
 
     public static function isProtectedAdminPath(string $path): bool
     {
-        $path = self::normalizedSecurityPath($path);
-
-        return preg_match('~(?:^|/)wp-admin(?:/|$)~', $path) === 1
-            || preg_match('~(?:^|/)wp-login\.php$~', $path) === 1;
+        return preg_grep('~(?:^|/)(?:wp-admin(?:/|$)|wp-login\.php$)~', RequestPath::scriptPaths($path)) !== [];
     }
 
+    /** Only when every reading of the address ends in one of these files. In wp-login.php/admin-ajax.php the login page runs. */
     public static function isAlwaysAllowedPath(string $path): bool
     {
-        $basename = basename(self::normalizedSecurityPath($path));
+        return preg_grep('~/admin-(?:ajax|post)\.php$~', RequestPath::scriptPaths($path), PREG_GREP_INVERT) === [];
+    }
 
-        return in_array($basename, ['admin-ajax.php', 'admin-post.php'], true);
+    /** @param array<int,string> $paths From RequestPath::scriptPaths(). */
+    private static function needsAdminGate(array $paths): bool
+    {
+        return self::anyPath($paths, static function (string $path): bool {
+            return self::isProtectedAdminPath($path) && !self::isAlwaysAllowedPath($path);
+        });
+    }
+
+    /** @param array<int,string> $paths From RequestPath::scriptPaths(). */
+    private static function anyPath(array $paths, callable $check): bool
+    {
+        foreach ($paths as $path) {
+            if ($check($path)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2551,12 +2582,17 @@ final class Hardening
     {
         if ($status === 'ready' && in_array($id, ['wp_includes_php', 'uploads_php', 'sensitive_files', 'directory_browsing', 'cache_php', 'wp_config', 'potential_sensitive', 'htaccess_htpasswd', 'direct_access', 'web_root'], true)) {
             $results = get_option(HardeningEvidence::OPTION, []);
-            if (empty($results[$id]['passed']) || (int) ($results[$id]['checked_at'] ?? 0) < time() - 90000) {
+            if (($results[$id]['checked'] ?? true) === false) {
+                $status = 'not_checked';
+                $detail = $id === 'cache_php' && !is_dir(WP_CONTENT_DIR . '/cache')
+                    ? __('This site has no cache folder, so there is nothing to check.', 'xerotact-shield-x-security')
+                    : __('SHIELD-X could not test this rule, because it could not create or open a test file. The rule may still work. SHIELD-X tries again every day.', 'xerotact-shield-x-security');
+            } elseif (empty($results[$id]['passed']) || (int) ($results[$id]['checked_at'] ?? 0) < time() - 90000) {
                 $status = 'not_enforced';
                 $detail = 'Enforcement has not been verified for this control. Configure the matching deny rule on the web server and recheck.';
                 $examples = [
                     'uploads_php' => 'Nginx: location ~* ^/wp-content/uploads/.*\.php(?:/|$) { deny all; }',
-                    'wp_includes_php' => 'Nginx: location ~ ^/wp-includes/[^/]+\.php$ { deny all; }',
+                    'wp_includes_php' => 'Nginx: location ~ ^/' . ltrim(preg_quote(WordPressPaths::corePrefix()) . '/', '/') . 'wp-includes/[^/]+\.php(?:/|$) { deny all; }',
                     'sensitive_files' => 'Nginx: location ~* (?:^|/)(?:wp-config\.php|debug\.log|[^/]+\.(?:bak|sql))$ { deny all; }',
                     'web_root' => 'Nginx: location ~ /\.(?!well-known(?:/|$)) { deny all; } location ~* \.(?:jpe?g|png|gif|webp|avif|svg|woff2?|ttf|mp4|webm|mp3|map)$ { try_files $uri =404; }',
                     'directory_browsing' => 'Set autoindex off in the Nginx location, or disable browse in the Caddy file_server directive.',
@@ -2640,6 +2676,75 @@ final class Hardening
     }
 
     /**
+     * The managed rules for the site root, as they must be on this site.
+     *
+     * WordPress can have its own folder below the site root, and the rules must name it. Page caches answer an ordinary
+     * address with a file such as index.html.gz, so the archive rule counts for the first look at a request and for the
+     * address that the visitor asked for. Rules that are already like this stay the same. The rules in the file of a site
+     * can come from an older version, with another kind of line end.
+     */
+    public static function currentRootRules(string $rules): string
+    {
+        $prefix = WordPressPaths::corePrefix();
+        $folder = $prefix === '' ? '' : str_replace(' ', '\x20', preg_quote($prefix)) . '/';
+        $rules = preg_replace_callback('~^( *RewriteRule !?\^)(?=wp-(?:admin/includes|includes)/)~m', static function (array $match) use ($folder): string {
+            return $match[1] . $folder;
+        }, $rules) ?? $rules;
+        // The server also runs a PHP file when the address has more text behind its name, as in file.php/text.
+        $rules = preg_replace('~^( *RewriteRule \^\S*wp-includes/\S+\\\.php)\$(?= - \[F,L\])~m', '$1(/|$)', $rules) ?? $rules;
+
+        return preg_replace_callback(
+            '~^( *)RewriteCond %\{REQUEST_URI\} !/wp-content/uploads/ \[NC\](\r?\n)(?=(?: *RewriteCond %\{REQUEST_FILENAME\} -f\r?\n)? *RewriteRule \S*\(bak\|backup\|old\|orig\|save\|sql\|zip\|tar\|gz\)\$ - \[F,L\])~m',
+            static function (array $match): string {
+                return $match[0] . $match[1] . 'RewriteCond %{ENV:REDIRECT_STATUS} ^$ [OR]' . $match[2]
+                    . $match[1] . 'RewriteCond %{THE_REQUEST} ^\S+\s[^?\s]*(\.(bak|backup|old|orig|save|sql|zip|tar|gz)([/?\s]|$)|%(2e|[46][1-9a-f]|[57][0-9a])) [NC]' . $match[2];
+            },
+            $rules
+        ) ?? $rules;
+    }
+
+    /**
+     * After an update, give a site that already has these root rules their current text. This never adds a rule that is
+     * not in the file. The earlier file comes back when the site stops working. An active Lockdown keeps the file as it is.
+     */
+    public static function refreshRootRules(?callable $liveRequester = null, string $rootDir = ''): bool
+    {
+        $settings = HardeningSettings::fromWordPress();
+        $path = self::rootPath($rootDir) . '/.htaccess';
+        if ((!$settings->directCoreAccessProtection() && !$settings->sensitiveFileProtection())
+            || (function_exists('wp_is_file_mod_allowed') && !wp_is_file_mod_allowed('shieldx_root_rules'))) {
+            return false;
+        }
+        try {
+            $before = self::readSetupHostFile($path);
+            $block = self::setupFileState('root', $before)['fragment'];
+            $after = str_replace($block, self::currentRootRules($block), (string) $before);
+            // One try a day: a host that cannot use the new text keeps the old one.
+            if ($before === null || $after === $before || get_transient(self::RULE_REFRESH_TRANSIENT) !== false
+                || Lockdown::fromWordPress()->manifestExists() || !wp_is_writable($path)) {
+                return false;
+            }
+            set_transient(self::RULE_REFRESH_TRANSIENT, '1', 86400);
+            $mode = self::existingFileMode($path);
+            $problem = self::essentialAddressCheck($liveRequester);
+            if (!self::setupFileContentsMatch($path, $before)) {
+                return false;
+            }
+            $written = self::writeHostFile($path, $after, $mode) && self::setupFileContentsMatch($path, $after);
+            if (!$written || ($problem() !== '' && self::setupFileContentsMatch($path, $after))) {
+                self::writeHostFile($path, $before, $mode);
+
+                return false;
+            }
+        } catch (\Throwable $error) {
+            return false;
+        }
+        HardeningEvidence::schedule();
+
+        return true;
+    }
+
+    /**
      * Find where root rules must go so an earlier rewrite rule cannot end
      * processing first. WordPress network rules pass every existing file
      * through with "RewriteRule ^ - [L]". Null means the end of the file works.
@@ -2710,7 +2815,9 @@ final class Hardening
         $negated = strpos($pattern, '!') === 0;
         $pattern = "\x01" . ($negated ? substr($pattern, 1) : $pattern) . "\x01" . (array_intersect($flags, ['NC', 'NOCASE']) !== [] ? 'i' : '');
         $target = trim($rule[2], '"');
-        foreach (['wp-includes/version.php', 'wp-admin/includes/file.php', 'backup.sql'] as $path) {
+        $core = WordPressPaths::corePrefix();
+        $core .= $core === '' ? '' : '/';
+        foreach ([$core . 'wp-includes/version.php', $core . 'wp-admin/includes/file.php', 'backup.sql'] as $path) {
             // An administrator's pattern may be invalid here; it then counts as no match.
             if (@preg_match($pattern, $path, $matches) !== ($negated ? 0 : 1)) {
                 continue;
@@ -2814,7 +2921,7 @@ HTACCESS;
             $parts[] = WebRootRules::rootBody($settings->wellKnownPaths(), function_exists('is_multisite') && is_multisite());
         }
 
-        return implode("\n\n", $parts);
+        return self::currentRootRules(implode("\n\n", $parts));
     }
 
     /** Rules for one folder inside wp-content. Empty means SHIELD-X keeps no rules there. */
@@ -3977,7 +4084,7 @@ HTACCESS;
         $next = self::insertHtaccessBlock(self::normalizeHtaccessContent($without), $marker, $block);
         if ($next === $existing || (substr_count($existing, '# BEGIN ' . $marker) === 1
             && substr_count($existing, '# END ' . $marker) === 1
-            && strpos("\n" . $existing . "\n", "\n" . $block . "\n") !== false
+            && strpos("\n" . str_replace("\r\n", "\n", $existing) . "\n", "\n" . $block . "\n") !== false
             && self::htaccessBlockIsEffective($existing, $marker, $block))) {
             return [
                 'changed' => false,
@@ -4007,6 +4114,7 @@ HTACCESS;
 
     private static function htaccessBlockIsEffective(string $contents, string $marker, string $block): bool
     {
+        [$contents, $block] = str_replace("\r\n", "\n", [$contents, $block]);
         $position = strpos($contents, $block);
         $offset = $marker === self::ROOT_RULES_MARKER ? self::rootRulesOffset($contents, self::answersMissingPaths($block)) : null;
 
@@ -4559,6 +4667,10 @@ HTACCESS;
                     throw new \RuntimeException('The projected lockdown file state is invalid.');
                 }
             }
+            if ($kind === 'root' && $new !== $currentState && $currentState['fragment'] === self::currentRootRules($new['fragment'])) {
+                // An update gave these rules their current text after the change was recorded.
+                $new['fragment'] = $currentState['fragment'];
+            }
             if ($new !== $currentState) {
                 throw new \RuntimeException('A setup hardening file changed after setup. Review it before restoring.');
             }
@@ -4687,7 +4799,8 @@ HTACCESS;
 
     private static function markedHtaccessBlock(string $marker, string $body): string
     {
-        return '# BEGIN ' . $marker . "\n" . trim($body) . "\n# END " . $marker;
+        // The package may be built with other line endings than the one that wrote the rules on this site.
+        return '# BEGIN ' . $marker . "\n" . trim(str_replace("\r\n", "\n", $body)) . "\n# END " . $marker;
     }
 
     private static function removeMarkedBlock(string $content, string $marker): string
@@ -4930,9 +5043,7 @@ HTACCESS;
 
     private static function isXmlRpcPath(string $path): bool
     {
-        $path = RequestPath::stripExecutablePathInfo($path);
-
-        return rtrim($path, '/') === '/xmlrpc.php' || substr($path, -11) === '/xmlrpc.php';
+        return substr($path, -11) === '/xmlrpc.php';
     }
 
     /**

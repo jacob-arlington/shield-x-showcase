@@ -1432,6 +1432,7 @@ class ScanRepository
             'scope' => (string) ($this->scanResultsValue($row, 'scope', 'all')),
             'scope_label' => (string) ($this->scanResultsValue($row, 'scope_label', 'Full site baseline')),
             'files_skipped' => (int) ($this->scanResultsValue($row, 'files_skipped', 0)),
+            'files_excluded' => (int) ($this->scanResultsValue($row, 'files_excluded', 0)),
             'files_hash_checked' => (int) ($this->scanResultsValue($row, 'files_hash_checked', 0)),
             'files_changed' => (int) ($this->scanResultsValue($row, 'files_changed', 0)),
             'files_new' => (int) ($this->scanResultsValue($row, 'files_new', 0)),

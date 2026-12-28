@@ -14,7 +14,7 @@ final class ScanRuleEngine
 {
     private const DECODER = '(?:base64_decode|gzinflate|str_rot13|gzuncompress|gzdecode|hex2bin|strrev|convert_uudecode|rawurldecode)';
     private const DANGEROUS_CALLABLE = '(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|include|require|create_function|preg_replace)';
-    public const ENGINE_VERSION = 'shieldx-scanner-0.6.3';
+    public const ENGINE_VERSION = 'shieldx-scanner-0.6.4';
     private const FILE_EVALUATION_BUDGET_SECONDS = 0.1;
     /** Error suppression, brackets and short quoted text that may precede an evaluated expression. */
     private const EVAL_PREFIX = '\s*+(?:(?:[@(]|\'[^\'\r\n]{0,32}\'\s*\.|"[^"\r\n]{0,32}"\s*\.)\s*+){0,8}+';
@@ -22,11 +22,26 @@ final class ScanRuleEngine
     private const MAX_EVALUATED_ASSIGNMENTS = 5000;
     /** More command-named calls than any ordinary file has. They are reported without a closer look. */
     private const MAX_COMMAND_CALLS = 500;
+    private const EVALUATION = '~\b(?:eval|assert|create_function)\s*\(~i';
+    private const PERSISTENCE = '~\b(?:eval|assert|base64_decode|gzinflate|str_rot13|shell_exec|system|passthru|curl_exec|file_get_contents)\s*\(~i';
+    /** Data of the visitor beside the usual form and address fields. */
+    private const OTHER_REQUEST = '(?:\$_SERVER\s*\[\s*[\'"](?:HTTP_|(?:REDIRECT_)?(?:QUERY_STRING|REQUEST_URI|URL)|PATH_INFO|PHP_SELF|PHP_AUTH_)|\b(?:getallheaders|apache_request_headers|filter_input(?:_array)?)\s*\(|\bgetenv\s*\(\s*[\'"]HTTP_|php://input|\$GLOBALS\s*\[\s*[\'"]_(?:GET|POST|REQUEST|COOKIE|FILES)\b)';
+    /** The start of a call that gets such data directly or decoded. Used when a file cannot be followed. */
+    private const DIRECT_CALL = '\s*\((?:[\s@(.]|[\'"](?=php://input)|"[^"$;]{0,120}"|\'[^\';]{0,120}\'|\b(?:file_get_contents|urldecode|' . self::DECODER . ')\b)*+' . self::OTHER_REQUEST;
+    /** Free memory that stays unused when PHP reads a file as tokens. */
+    private const SPARE_MEMORY = 4194304;
+    private const MAX_ANALYSIS_MEMORY = 134217728;
+    private const MAY_EVALUATE = 'Data from a visitor may be run as PHP code. This can also be ordinary code. Check this file.';
+    private const MAY_COMMAND = 'Data from a visitor may reach a system command. This can also be ordinary code. Check this file.';
+    private const MAY_WRITE = 'A visitor may be able to store a file of their choice. Many good plugins have such an upload with checks. Check this file.';
     private const CRAWLER = 'googlebot|bingbot|slurp|baiduspider|yandexbot|duckduckbot|crawler|spider';
     private const DATABASE_NAME = 'pdo|sql|db|database|conn|redis|curl';
 
-    /** @var array{0:string,1:bool} The text that isReadable() checked last, and its answer. */
-    private $lastRead = ['', true];
+    /** @var array{0:string,1:bool,2:int,3:int} The text that isReadable() checked last, its answer, the number of tokens and at most how many errors. */
+    private $lastRead = ['', true, 0, 0];
+
+    /** @var array{0:string,1:PhpCodeFlow|null} The text that ask() read last, and what it found. */
+    private $lastFlow = ['', null];
 
     /** @var bool */
     private $outOfTime = false;
@@ -188,13 +203,13 @@ final class ScanRuleEngine
         }
 
         $completeFile = empty($file['stream_window']) || !empty($file['complete_window']);
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasRequestDrivenCommandExecution($contents, $completeFile)
+        if ($phpLike && !$trustedCompatibilityFile && ($command = $this->commandSeverity($contents, $completeFile)) !== ''
             && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-MALWARE-002')) {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-002',
                 'suspicious_php',
-                'high',
-                'Request data appears to reach an operating-system command execution function.',
+                $command,
+                $command === 'high' ? 'Request data appears to reach an operating-system command execution function.' : self::MAY_COMMAND,
                 $path,
                 'request-controlled command sink'
             );
@@ -234,12 +249,13 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->hasHiddenAdminCreation($contents)) {
+        if ($phpLike && !$trustedCompatibilityFile && ($administrator = $this->hasHiddenAdminCreation($contents) ? 'critical' : $this->administratorSeverity($contents, $completeFile)) !== '') {
             $issues[] = $this->issue(
                 'SX-SCAN-MALWARE-005',
                 'hidden_admin_creator',
-                'critical',
-                'PHP code appears to create or promote administrator accounts outside a normal onboarding flow.',
+                $administrator,
+                $administrator === 'critical' ? 'PHP code appears to create or promote administrator accounts outside a normal onboarding flow.'
+                    : 'PHP code may let a visitor create an administrator account. This can also be an ordinary form with a permission check. Check this file.',
                 $path,
                 'administrator account creation marker'
             );
@@ -349,13 +365,14 @@ final class ScanRuleEngine
             return $issues;
         }
 
-        if ($phpLike && !$trustedCompatibilityFile && $this->isPersistencePath($path) && $this->hasSuspiciousPersistenceContent($contents)
+        if ($phpLike && !$trustedCompatibilityFile && $this->isPersistencePath($path) && ($persistence = $this->persistenceSeverity($contents, $completeFile)) !== ''
             && !$this->reviewedHeuristic($file, $path, 'SX-SCAN-PERSISTENCE-001')) {
             $issues[] = $this->issue(
                 'SX-SCAN-PERSISTENCE-001',
                 'persistence_indicator',
-                'high',
-                'Must-use plugin or drop-in contains obfuscated, remote-load, or command-execution behavior.',
+                $persistence,
+                $persistence === 'high' ? 'Must-use plugin or drop-in contains obfuscated, remote-load, or command-execution behavior.'
+                    : 'Must-use plugin or drop-in has code or text that looks like a file read, a decoder or a command. This can be ordinary code. Check this file.',
                 $path,
                 'persistent execution path'
             );
@@ -481,6 +498,9 @@ final class ScanRuleEngine
                 $windowFile['contents'] = $window;
                 $windowFile['content_stream'] = false;
                 foreach ($this->evaluateFile($windowFile) as $issue) {
+                    if (($issue['rule_id'] ?? '') === 'SX-SCAN-MALWARE-002') {
+                        $flags['followed command'] = 'reported';
+                    }
                     $fingerprint = wp_json_encode([
                         (string) ($issue['rule_id'] ?? ''),
                         (string) ($issue['affected_path'] ?? $issue['path'] ?? ''),
@@ -503,6 +523,7 @@ final class ScanRuleEngine
             }
         } finally {
             fclose($handle);
+            $this->lastFlow = ['', null];
         }
         $this->outOfTime = $outOfTime;
 
@@ -529,7 +550,7 @@ final class ScanRuleEngine
         $patterns = [
             'request data' => '~\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER|SESSION|ENV)\b|php://input~i',
             'request' => '~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b|php://input|\bgetallheaders\s*\(~i',
-            'dynamic PHP evaluation' => '~\b(?:eval|assert|create_function)\s*\(~i',
+            'dynamic PHP evaluation' => self::EVALUATION,
             'dynamic include' => '~\b(?:include|require)(?:_once)?\s*\(?\s*(?:\$_(?:GET|POST|REQUEST|COOKIE)|[\'"](?:php://|data:))~i',
             'shell interpolation' => '~\x60[^\x60\r\n]{0,240}\$[^\x60\r\n]{0,240}\x60~',
             'dangerous callback' => '~\b(?:array_map|array_filter|usort|register_shutdown_function)\s*\([^;]{0,160}[\'"](?:system|exec|assert|shell_exec|passthru)[\'"]~i',
@@ -538,7 +559,7 @@ final class ScanRuleEngine
             'encoded callable' => '~(\$[a-z_]\w*)\s*=\s*(?:[\'"][a-z]{2,7}[\'"]\s*\.\s*[\'"][a-z]{2,7}[\'"]|"(?:\\\\x[0-9a-f]{2}){3}"|"(?:[^"\\\\]{0,32}\\\\(?:x[0-9a-f]{2}|[0-7]{1,3})){4,}[^"]{0,32}")\s*;[^{}]{0,512}?(?:\1\s*\(|(?:call_user_func(?:_array)?|array_map)\s*\(\s*\1\b)~is',
             'decoder chain' => '~\b' . self::DECODER . '\s*\(\s*' . self::DECODER . '\s*\(~i',
         ];
-        $flags = array_intersect_key($previous, $patterns);
+        $flags = array_intersect_key($previous, $patterns + ['followed evaluation' => '', 'followed command' => '']);
         foreach ($patterns as $key => $pattern) {
             if (!empty($flags[$key]) || !preg_match($pattern, $contents, $match)) {
                 continue;
@@ -552,8 +573,145 @@ final class ScanRuleEngine
             }
             $flags[$key] = true;
         }
+        $flags = $this->followedIndicators($contents, $flags, $completeFile);
         $flags = $this->escapedCallableIndicators($contents, $previous, $flags, $overlap);
         return $this->inlineScriptIndicators($contents, $previous, $flags, $overlap);
+    }
+
+    /**
+     * The only place where the analysis changes these indicators. It lowers one, when only comments, page text or methods are left of it, and
+     * adds its own findings under other names, so that they never raise or lower what the patterns found.
+     */
+    private function followedIndicators(string $contents, array $flags, bool $completeFile): array
+    {
+        $level = '';
+        if ($completeFile && !empty($flags['request']) && !empty($flags['dynamic PHP evaluation'])
+            && ($level = $this->ask($contents, static function (PhpCodeFlow $flow): string { return $flow->level(self::EVALUATION); }) ?? 'high') !== 'high') {
+            unset($flags['dynamic PHP evaluation']);
+        }
+        $flow = $completeFile ? $this->requestFlow($contents) : null;
+        $evaluation = $flow['evaluation'] ?? '';
+        $followed = array_filter(['followed evaluation' => $evaluation === '' ? $level : $evaluation, 'followed write' => $flow['write'] ?? '']);
+        if (empty($flow['complete']) && preg_match('~(?<![>:$\w])(?:eval|assert|create_function)' . self::DIRECT_CALL . '~i', $contents) === 1) {
+            $followed += ['followed evaluation' => 'medium'];
+        }
+        if (!$completeFile && empty($flags['followed command']) && $this->hasDirectCommand($contents)) {
+            $followed['followed command'] = 'medium';
+        }
+
+        return $followed + $flags;
+    }
+
+    /** A command that gets data of the visitor directly, for a file that cannot be followed. A comment can look the same. */
+    private function hasDirectCommand(string $contents): bool
+    {
+        return preg_match('~(?<![>:$\w])(?:shell_exec|system|passthru|proc_open|popen|(?:pcntl_)?exec)' . self::DIRECT_CALL . '~i', $contents) === 1;
+    }
+
+    /**
+     * Where data of the visitor goes. Null also when the file has no words that could give a new finding. Most files are like that.
+     *
+     * @return array{evaluation:string,command:string,write:string,complete:bool}|null
+     */
+    private function requestFlow(string $contents): ?array
+    {
+        $names = '~\b(?:eval|assert|create_function|shell_exec|system|passthru|proc_open|popen|(?:pcntl_)?exec)';
+        $called = '\b(?=\s*(?:[(\'"#]|/[*/]|\\\\[\'"]))';
+        $other = preg_match('~\$_SERVER\b|\$GLOBALS\b|php://input|\b(?:getenv|getallheaders|apache_request_headers|filter_input(?:_array)?)\s*\(~i', $contents) === 1;
+        // With the usual request data, the patterns miss only a comment between the name and the bracket.
+        $command = !$other ? $names . '\s*(?:#|/[*/])~i' : $names . $called . '|^(?!\s*(?:\*|//))[^\r\n\x60]*+(?:\x60[^\x60\r\n$]*+\x60[^\r\n\x60]*+)*+\x60[^\x60]{0,240}\$|\$\w+\s*\(\s*(?:\$_SERVER|\$GLOBALS)~im';
+        $write = $other || preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~i', $contents) === 1 ? '~\b(?:move_uploaded_file|copy|file_put_contents|fwrite|fputs)' . $called . '~i' : '';
+
+        if (preg_match($command, $contents) !== 1 && ($write === '' || preg_match($write, $contents) !== 1)) {
+            return null;
+        }
+
+        return $this->ask($contents, static function (PhpCodeFlow $flow): array {
+            return ['evaluation' => $flow->severity('evaluation'), 'command' => $flow->severity('command'), 'write' => $flow->severity('write'), 'complete' => $flow->isComplete()];
+        });
+    }
+
+    /**
+     * The answer to a question about the code, or null when PHP cannot read the text quickly, or when it has no PHP code.
+     *
+     * @return mixed
+     */
+    private function ask(string $contents, callable $question)
+    {
+        $started = microtime(true);
+        $extra = $this->extraTime;
+        try {
+            if ($contents !== $this->lastFlow[0]) {
+                $this->lastFlow = [$contents, null];
+                if (strpos($contents, '<?') !== false && $this->isReadable($contents) && $this->hasMemoryToFollow($contents)) {
+                    $this->lastFlow[1] = new PhpCodeFlow($contents, memory_get_usage() + min($this->freeMemory(), self::MAX_ANALYSIS_MEMORY));
+                }
+            }
+
+            return $this->lastFlow[1] === null ? null : $question($this->lastFlow[1]);
+        } catch (\Throwable $error) {
+            // One unusual file must not stop the scan. The patterns check it.
+            $this->lastFlow[1] = null;
+
+            return null;
+        } finally {
+            $this->extraTime = $extra + microtime(true) - $started;
+        }
+    }
+
+    /** PHP cannot continue after it runs out of memory. A file with very many small parts then gets the wider patterns. */
+    private function hasMemoryToFollow(string $contents): bool
+    {
+        return $this->fitsInMemory($this->lastRead[2], strlen($contents), PHP_VERSION_ID < 80200 ? 800 : 450, $this->lastRead[3]);
+    }
+
+    private function fitsInMemory(int $tokens, int $length, int $each, int $errors): bool
+    {
+        return $tokens * $each + $errors * $this->errorMemory() + 2 * $length < $this->freeMemory();
+    }
+
+    /** For each error in the code PHP keeps a list of all functions that are running. Measured, with a few more for the callers. */
+    private function errorMemory(): int
+    {
+        $running = count((new \Exception())->getTrace()) + 6;
+
+        return PHP_VERSION_ID < 80200 ? 2500 + 900 * $running : 1500 + 700 * $running;
+    }
+
+    /** At most this many places can be such an error. */
+    private function possibleErrors(string $part): int
+    {
+        // Brackets without a partner are errors since PHP 8.0.
+        return (int) preg_match_all('~' . (PHP_VERSION_ID < 80000 ? '' : '[)\]}]|') . '<<<|\\\\u\{|(?<![\w.])0[0-9_]*[89]~', $part);
+    }
+
+    /** The same, counted more exactly in the parts that PHP found. @param array<int,mixed> $tokens */
+    private function readErrors(array $tokens): int
+    {
+        $errors = 0;
+        $open = [];
+        foreach ($tokens as $token) {
+            $text = is_array($token) ? $token[1] : $token;
+            if ($text === '(' || $text === '[' || $text === '{' || $text === '${' || $text === '#[') {
+                $open[] = $text[-1];
+            } elseif ($text === ')' || $text === ']' || $text === '}') {
+                $errors += (int) (array_pop($open) !== [')' => '(', ']' => '[', '}' => '{'][$text]);
+            } elseif (is_array($token)) {
+                $errors += (int) ($token[0] === T_START_HEREDOC || preg_match('~^0[0-9_]*[89][0-9_]*$~D', $text) === 1)
+                    + (strpos($text, '\\u{') === false ? 0 : (int) preg_match_all('~\\\\u\{(?!0*(?:[0-9a-f]{1,5}|10[0-9a-f]{4})\})~i', $text));
+            }
+        }
+
+        return $errors;
+    }
+
+    private function freeMemory(): int
+    {
+        if (preg_match('~^\s*(\d+)\s*([kmg]?)~i', (string) ini_get('memory_limit'), $limit) !== 1 || (int) $limit[1] === 0) {
+            return PHP_INT_MAX;
+        }
+
+        return (int) min(PHP_INT_MAX, $limit[1] * ['' => 1, 'k' => 1024, 'm' => 1048576, 'g' => 1073741824][strtolower($limit[2])]) - memory_get_usage() - self::SPARE_MEMORY;
     }
 
     /** Track callable assignments in file order. Store bounded variable fingerprints across scan windows. */
@@ -709,6 +867,15 @@ final class ScanRuleEngine
                 $issue['cwe'] = $cwe;
                 $issue['owasp'] = $id === '017' ? 'A07:2021' : ($id === '020' ? 'A04:2021' : 'A03:2021');
                 $issues[] = $issue;
+            }
+        }
+        // Findings of the analysis, only for a rule that found nothing itself.
+        $found = array_column($issues, 'rule_id');
+        foreach (['followed evaluation' => ['012', 'CWE-95', self::MAY_EVALUATE], 'followed command' => ['002', 'CWE-78', self::MAY_COMMAND], 'followed write' => ['016', 'CWE-73', self::MAY_WRITE]] as $signal => [$id, $cwe, $text]) {
+            $severity = $flags[$signal] ?? '';
+            if (in_array($severity, ['high', 'medium'], true) && !in_array('SX-SCAN-MALWARE-' . $id, $found, true)) {
+                $issue = $this->issue('SX-SCAN-MALWARE-' . $id, 'correlated_malware_indicators', $severity, $severity === 'high' ? 'Review correlated code indicators in this file.' : $text, $path, $signal);
+                $issues[] = $issue + ['cwe' => $cwe, 'owasp' => 'A03:2021'];
             }
         }
         return $issues;
@@ -1078,13 +1245,20 @@ final class ScanRuleEngine
         return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|phar|inc)$~i', WordPressPaths::corePath($path));
     }
 
-    private function hasRequestDrivenCommandExecution(string $contents, bool $completeFile): bool
+    /** 'high', 'medium' or an empty text. */
+    private function commandSeverity(string $contents, bool $completeFile): string
     {
-        if (!preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~', $contents)) {
-            return false;
+        if (preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~', $contents) && $this->callsSystemCommand($contents, $completeFile)) {
+            return 'high';
         }
+        if (!$completeFile) {
+            // A direct call in a part of a file is an indicator for the end of the file.
+            return '';
+        }
+        $flow = $this->requestFlow($contents);
+        $severity = $flow['command'] ?? '';
 
-        return $this->callsSystemCommand($contents, $completeFile);
+        return $severity === '' && empty($flow['complete']) && $this->hasDirectCommand($contents) ? 'medium' : $severity;
     }
 
     private function callsSystemCommand(string $contents, bool $completeFile): bool
@@ -1604,9 +1778,28 @@ final class ScanRuleEngine
             || in_array($basename, ['advanced-cache.php', 'db.php', 'object-cache.php', 'sunrise.php'], true);
     }
 
-    private function hasSuspiciousPersistenceContent(string $contents): bool
+    private function administratorSeverity(string $contents, bool $completeFile): string
     {
-        return (bool) preg_match('~\b(?:eval|assert|base64_decode|gzinflate|str_rot13|shell_exec|system|passthru|curl_exec|file_get_contents)\s*\(~i', $contents);
+        if (!$completeFile || preg_match('~\b(?:wp_create_user|wp_insert_user)\b~i', $contents) !== 1) {
+            return '';
+        }
+
+        return (string) $this->ask($contents, static function (PhpCodeFlow $flow): string {
+            return $flow->administratorSeverity();
+        });
+    }
+
+    /** 'high', 'medium' when no code matches or the file only reads local files, or an empty text when nothing matches. */
+    private function persistenceSeverity(string $contents, bool $completeFile): string
+    {
+        if (preg_match(self::PERSISTENCE, $contents) !== 1) {
+            return '';
+        }
+        $severity = $completeFile ? $this->ask($contents, static function (PhpCodeFlow $flow): string {
+            return $flow->level(self::PERSISTENCE, true);
+        }) : null;
+
+        return $severity ?? 'high';
     }
 
     private function hasHiddenAdminCreation(string $contents): bool
@@ -1670,8 +1863,10 @@ final class ScanRuleEngine
         if (!function_exists('token_get_all')) {
             return false;
         }
+        // Measured: a token needs up to 500 bytes before PHP 8.2 and 300 bytes since then.
+        $each = PHP_VERSION_ID < 80200 ? 520 : 310;
         if ($contents === $this->lastRead[0]) {
-            return $this->lastRead[1];
+            return $this->lastRead[1] && $this->fitsInMemory($this->lastRead[2], strlen($contents), $each, $this->lastRead[3]);
         }
         // Processor time does not grow when the server is busy with other work.
         $clock = static function (): float {
@@ -1682,15 +1877,39 @@ final class ScanRuleEngine
         $started = microtime(true);
         $begin = $clock();
         $readable = true;
+        $tokens = 0;
+        $errors = 0;
+        $error = $this->errorMemory();
         // The last part is the whole text, because the callers read it again.
         for ($length = 0; $readable && $length < strlen($contents);) {
-            $length = min(strlen($contents), $length + max(2048, min($length, 8192)));
+            $step = min(strlen($contents) - $length, max(2048, min($length, 32768)));
+            // In the worst case each new character is a token. Read less at once when that, or the errors, would not fit in the memory.
+            $free = $this->freeMemory() - 2 * strlen($contents) - $tokens * $each - $errors * $error;
+            $least = min(1024, strlen($contents) - $length);
+            $step = min($step, intdiv($free, $each));
+            $new = $step < $least ? 0 : $this->possibleErrors(substr($contents, $length, $step));
+            // More errors at once can take seconds.
+            while ($step >= $least && ($step * $each + $new * $error > $free || ($step > 8192 && $new > 2048))) {
+                $step = intdiv($step, 2);
+                $new = $this->possibleErrors(substr($contents, $length, $step));
+            }
+            if ($step < $least) {
+                $readable = false;
+                break;
+            }
+            $length += $step;
+            $errors += $new;
             $before = $clock();
-            @token_get_all(substr($contents, 0, $length));
+            $parts = @token_get_all(substr($contents, 0, $length));
             $now = $clock();
+            $tokens = count($parts);
+            if ($errors * $error > intdiv($free, 4)) {
+                $errors = min($errors, $this->readErrors($parts));
+            }
+            unset($parts);
             $readable = $now - $before < 0.1 && $now - $begin < 1.0;
         }
-        $this->lastRead = [$contents, $readable];
+        $this->lastRead = [$contents, $readable, $tokens, $errors];
         $this->extraTime += microtime(true) - $started;
 
         return $readable;

@@ -1,46 +1,46 @@
 {
     "schema":  1,
-    "generated_at":  "2026-12-27T14:24:47.1274034Z",
+    "generated_at":  "2026-12-28T16:05:22.2426162Z",
     "products":  {
                      "shield-x":  {
-                                      "version":  "2.8.4",
-                                      "fingerprint":  "69b9844b769d9b64675b6efcbbea8b2583d455147bb8bdaa09c16eacf838ebe5"
+                                      "version":  "2.9.0",
+                                      "fingerprint":  "229ed8629bc44afe96014c2a0c1474da96744a3f76dea73cd027705bcff0b576"
                                   },
                      "shieldx-ai":  {
-                                        "version":  "1.0.79",
-                                        "fingerprint":  "27b363a37fd4b0b2e05534dfb48d50bdbb345d745cb3418fd87effb62327448d"
+                                        "version":  "1.0.80",
+                                        "fingerprint":  "a83c7513aeff28b977bc70b82b2b1cbc9ca0133b6e053968d3f15da65c64c108"
                                     },
                      "shieldx-cloudflare":  {
-                                                "version":  "1.0.77",
-                                                "fingerprint":  "dccc1b73714d13ba3aff6c7896b303f6831fa8f753c497fa1afde5e080f590c9"
+                                                "version":  "1.0.78",
+                                                "fingerprint":  "2b3ec5d341d73f3cddadbb1bc13095648e5e15cdc4dda00648f0167c5bd152ee"
                                             },
                      "shieldx-notifications":  {
-                                                   "version":  "2.0.93",
-                                                   "fingerprint":  "464ebc793d0ee04838f0d0223489cb9a66315457370cf25b3c730ccbff6c3299"
+                                                   "version":  "2.0.94",
+                                                   "fingerprint":  "2816d9b406f55f3efa369351a9b762697d91863a5645708694b171aa5245e2ad"
                                                },
                      "shieldx-pulse":  {
-                                           "version":  "2.0.100",
-                                           "fingerprint":  "f111a6de73a77e6d0d3cc21676c035e2eebfca296a7fe7a84e054bdb33018d06"
+                                           "version":  "2.0.101",
+                                           "fingerprint":  "2aae83e14977aa9e73a1120fe38d11254535c86848f044c4a1bc26d1d9d5b3c8"
                                        },
                      "shieldx-recovery":  {
-                                              "version":  "2.0.119",
-                                              "fingerprint":  "7686ace6543ffabf33cc63e6a6a65260bff1d4a286b3c68370541cccc799c15d"
+                                              "version":  "2.0.120",
+                                              "fingerprint":  "efde19ec6906d942162d4914bf564d1bcd5d631b5e8342f8713cf719f4384fcc"
                                           },
                      "shieldx-scheduler":  {
-                                               "version":  "2.0.101",
-                                               "fingerprint":  "3b1fe41557deffb8c6fd3d83e9640a2f0464aa6e3b815a378d51529beb254fc7"
+                                               "version":  "2.0.102",
+                                               "fingerprint":  "e7f9efc099d0c21a720ceb812b187f6a4a22c8ce4522899e91acb38429d2f7b4"
                                            },
                      "shieldx-threat-intelligence":  {
-                                                         "version":  "1.0.25",
-                                                         "fingerprint":  "8318b6b74f4aaf6e0384cc4ec62f06b5479b4d5b7685484b3c691a3e33a9d31a"
+                                                         "version":  "1.0.26",
+                                                         "fingerprint":  "d3d859f3b9613f9ba8c09934832f4a39d2c154f6682365fb41ea2159546e6428"
                                                      },
                      "shieldx-updates":  {
-                                             "version":  "2.0.101",
-                                             "fingerprint":  "600a5738c3bc4afa41df237fbcbbcf70cac5d45904a3f8e2e44ecf02161b73c7"
+                                             "version":  "2.0.102",
+                                             "fingerprint":  "b54dcc642b9bcf22a855e06a1291efc3cc2c212433ed7d1d8dd33edbc4713750"
                                          }
                  },
     "update_server":  {
-                          "build":  "20261227.2",
-                          "fingerprint":  "65ad77f560c075801cb2c3196fed3ff79e65f1779d2ded65b62d7b3503ea8352"
+                          "build":  "20261228.1",
+                          "fingerprint":  "92ee8805bc10bfb363d8fe74e586fa81b3453c289331ca6f3a021e13200ba795"
                       }
 }

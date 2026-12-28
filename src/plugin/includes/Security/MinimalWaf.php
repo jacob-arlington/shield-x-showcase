@@ -179,6 +179,7 @@ final class MinimalWaf
         $editorTrusted = !empty($request['body']) && self::trustedEditorBody($request);
         $aggregateWithoutBody = null;
         $copiesWithoutPlainText = [];
+        $copiesWithoutPostText = null;
         $signedInEditor = ($request['signed_in_editor'] ?? false) === true;
 
         foreach ($this->rules as $rule) {
@@ -251,6 +252,17 @@ final class MinimalWaf
                                 $copiesWithoutPlainText[$kind . $field] = self::copiesWithoutPlainText($kind, $field, $request, $this->maxBodyBytes) ?? $values;
                             }
                             foreach ($copiesWithoutPlainText[$kind . $field] as $copy) {
+                                $result = self::safePregMatch($pattern, $copy);
+                                if ($result['matched'] || $result['error'] !== '') {
+                                    break;
+                                }
+                            }
+                        }
+                        if ($result['matched'] && $field === 'body' && ($rule['category'] ?? '') === 'LFI') {
+                            // A link such as ../about/ in the text of a post is ordinary. Every other field still counts.
+                            $copiesWithoutPostText = $copiesWithoutPostText ?? self::copiesWithoutPostText($request, $values, $this->maxBodyBytes);
+                            $result = ['matched' => false, 'error' => ''];
+                            foreach ($copiesWithoutPostText as $copy) {
                                 $result = self::safePregMatch($pattern, $copy);
                                 if ($result['matched'] || $result['error'] !== '') {
                                     break;
@@ -546,7 +558,7 @@ final class MinimalWaf
         $uri = (string) ($request['uri'] ?? '');
         $paths = [strtolower($path)];
         // A parsed path loses the first part of an address such as //wp-admin/admin-ajax.php, so read the address itself.
-        $paths = array_merge($paths, RequestPath::cleanPaths($uri !== '' ? $uri : $path));
+        $paths = array_merge($paths, RequestPath::scriptPaths($uri !== '' ? $uri : $path, (string) ($request['script'] ?? '')));
 
         $query = (string) ($request['query_string'] ?? '');
         $fields = [$query !== '' ? $query : (string) (explode('?', $uri, 2)[1] ?? '')];
@@ -905,6 +917,7 @@ final class MinimalWaf
             // apply their own decoding policy, so WAF inspection stays faithful
             // to the original request while helpers avoid reparsing the URI.
             'path' => $path,
+            'script' => RequestPath::runningScript($_SERVER),
             'verified_jetpack_xmlrpc' => defined('XMLRPC_REQUEST') && XMLRPC_REQUEST && Hardening::isVerifiedJetpackXmlRpc(),
             'signed_in_editor' => function_exists('is_user_logged_in') && is_user_logged_in()
                 && function_exists('current_user_can') && current_user_can('edit_posts'),
@@ -954,9 +967,20 @@ final class MinimalWaf
     /** @param array<string,mixed> $request */
     private static function trustedEditorBody(array $request): bool
     {
+        return function_exists('wp_validate_auth_cookie') && current_user_can('unfiltered_html') && self::sentFromOwnPage($request)
+            && (self::hasRestNonce($request) || self::isElementorSave($request));
+    }
+
+    /**
+     * Proof that a page of this site sent the request for the user of the login cookie.
+     *
+     * @param array<string,mixed> $request
+     */
+    private static function sentFromOwnPage(array $request): bool
+    {
         $headers = (array) ($request['headers'] ?? []);
         $origin = $headers['origin'] ?? ($headers['referer'] ?? '');
-        if ($origin === '' || !function_exists('wp_validate_auth_cookie') || !current_user_can('unfiltered_html')) {
+        if ($origin === '') {
             return false;
         }
         $source = wp_parse_url($origin);
@@ -972,16 +996,129 @@ final class MinimalWaf
             return false;
         }
         $user = get_current_user_id();
-        if (!$user || (int) wp_validate_auth_cookie('', 'logged_in') !== $user) {
-            return false;
+
+        return $user && (int) wp_validate_auth_cookie('', 'logged_in') === $user;
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function hasRestNonce(array $request): bool
+    {
+        $nonce = $request['headers']['x-wp-nonce'] ?? ($_POST['_wpnonce'] ?? ($_GET['_wpnonce'] ?? ''));
+
+        return is_string($nonce) && $nonce !== '' && wp_verify_nonce(wp_unslash($nonce), 'wp_rest') !== false;
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function isElementorSave(array $request): bool
+    {
+        return self::isAdminForm($request, 'admin-ajax.php', 'elementor_ajax', '_nonce', 'elementor_ajax');
+    }
+
+    /**
+     * True when this is the named WordPress form with a valid security token.
+     *
+     * @param array<string,mixed> $request
+     */
+    private static function isAdminForm(array $request, string $page, string $action, string $nonceField, string $nonceAction): bool
+    {
+        return ($request['method'] ?? '') === 'POST' && ($request['path'] ?? '') === RequestPath::adminEndpointPath($page)
+            && ($_POST['action'] ?? '') === $action && is_string($_POST[$nonceField] ?? null)
+            && wp_verify_nonce(wp_unslash($_POST[$nonceField]), $nonceAction) !== false;
+    }
+
+    /**
+     * All decoded copies of the body without the title, text and excerpt of a post that a verified user of this site saves
+     * in the block editor, the classic editor or Elementor. Any other request keeps its complete copies.
+     *
+     * @param array<string,mixed> $request
+     * @param array<int,string> $copies
+     * @return array<int,string>
+     */
+    private static function copiesWithoutPostText(array $request, array $copies, int $limit): array
+    {
+        if (!function_exists('wp_validate_auth_cookie') || !current_user_can('edit_posts') || !self::sentFromOwnPage($request)) {
+            return $copies;
         }
-        $nonce = $headers['x-wp-nonce'] ?? ($_POST['_wpnonce'] ?? ($_GET['_wpnonce'] ?? ''));
-        if (is_string($nonce) && $nonce !== '' && wp_verify_nonce(wp_unslash($nonce), 'wp_rest')) {
-            return true;
+        $body = (string) ($request['body'] ?? '');
+        if (self::hasRestNonce($request)) {
+            $routes = array_filter(self::requestPaths($request), static function (string $path): bool {
+                return strpos($path, '/wp-json/') === 0;
+            });
+            // The names of custom post types are not known yet, so name the other addresses.
+            $postRoute = '~\A/wp-json/wp/v2/(?!(?:comments|users|settings|plugins|themes|widgets|sidebars)(?:/|\z))[\w-]+(?:/\d+(?:/autosaves(?:/\d+)?)?)?/?\z~';
+            if ($routes === [] || count(preg_grep($postRoute, $routes) ?: []) !== count($routes)
+                || stripos((string) ($request['content_type'] ?? ''), 'json') === false) {
+                return $copies;
+            }
+
+            return self::contentRepresentations(self::jsonWithoutPostText($body) ?? $body, $limit);
         }
-        return ($request['method'] ?? '') === 'POST' && ($request['path'] ?? '') === RequestPath::adminEndpointPath('admin-ajax.php')
-            && ($_POST['action'] ?? '') === 'elementor_ajax' && is_string($_POST['_nonce'] ?? null)
-            && wp_verify_nonce(wp_unslash($_POST['_nonce']), 'elementor_ajax') !== false;
+
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput -- The number only names the security token that isAdminForm() checks.
+        $postId = $_POST['post_ID'] ?? '';
+        $names = ['content', 'post_title', 'excerpt'];
+        $withoutText = static function (array $post) use ($names): array {
+            return array_filter($post, static function ($value, $name) use ($names): bool {
+                return !is_string($value) || !in_array($name, $names, true);
+            }, ARRAY_FILTER_USE_BOTH);
+        };
+        $fields = isset($request['posted_fields']) && is_array($request['posted_fields']) ? $request['posted_fields'] : [];
+        if (self::isAdminForm($request, 'post.php', 'editpost', '_wpnonce', 'update-post_' . (is_string($postId) ? (int) $postId : 0))
+            || self::isAdminForm($request, 'post.php', 'post-quickdraft-save', '_wpnonce', 'add-post')
+            || self::isAdminForm($request, 'admin-ajax.php', 'inline-save', '_inline_edit', 'inlineeditnonce')) {
+            if ($fields === []) {
+                // This address reads the form as it was sent.
+                $body = (string) preg_replace('~(?:\A|(?<=&))(?:' . implode('|', $names) . ')=[^&]*+~', '', $body);
+
+                return self::contentRepresentations($body, $limit);
+            }
+            $fields = $withoutText($fields);
+        } elseif (self::isAdminForm($request, 'admin-ajax.php', 'heartbeat', '_nonce', 'heartbeat-nonce')) {
+            if (!is_array($fields['data']['wp_autosave'] ?? null)) {
+                return $copies;
+            }
+            $fields['data']['wp_autosave'] = $withoutText($fields['data']['wp_autosave']);
+        } elseif (self::isElementorSave($request)) {
+            $actions = is_string($fields['actions'] ?? null) ? Json::decodeArrayRaw(self::inspectionText($fields['actions'])) : null;
+            foreach ((array) $actions as $key => $action) {
+                if (is_array($action) && ($action['action'] ?? '') === 'save_builder' && is_array($action['data'] ?? null)) {
+                    unset($actions[$key]['data']['elements']);
+                }
+            }
+            if ($actions !== null) {
+                $fields['actions'] = addslashes((string) wp_json_encode($actions, JSON_UNESCAPED_SLASHES));
+            }
+        } else {
+            return $copies;
+        }
+        $text = (string) ($request['upload_text'] ?? '') . "\n";
+        self::appendParsedFields($text, $fields, strlen($text) + $limit);
+
+        return self::contentRepresentations($text, 2 * $limit);
+    }
+
+    /**
+     * The JSON of a post without its title, text and excerpt. These are texts or objects with a "raw" text. The body can
+     * be cut at the size limit, so this follows the signs instead of decoding. Null when it cannot be read.
+     */
+    private static function jsonWithoutPostText(string $json): ?string
+    {
+        $keys = [];
+        $depth = 0;
+
+        return preg_replace_callback('~"((?:[^"\\\\]++|\\\\.)*+)(?:"(\s*+:)?|\\\\?\z)|[{}\[\]]~s', static function (array $matches) use (&$keys, &$depth): string {
+            if ($matches[0] === '{' || $matches[0] === '[') {
+                $keys[++$depth] = '';
+            } elseif ($matches[0] === '}' || $matches[0] === ']') {
+                $depth = max(0, $depth - 1);
+            } elseif (isset($matches[2])) {
+                $keys[$depth] = $matches[1];
+            } elseif (in_array($keys[1] ?? '', ['title', 'content', 'excerpt'], true) && ($depth === 1 || ($depth === 2 && $keys[2] === 'raw'))) {
+                return '""';
+            }
+
+            return $matches[0];
+        }, $json);
     }
 
     /**
@@ -1615,7 +1752,7 @@ final class MinimalWaf
                 [
                     '~(?:^|[^a-z0-9_-])(?:hydra|medusa|patator|brutus|wpscan|wp-brute|xmlrpc-brute)(?:$|[^a-z0-9_-])~i',
                     '~(?:^|[&\s])log=(?:admin|administrator|test|root)&pwd=(?:admin|password|123456|123456789|qwerty)\b~i',
-                    '~/wp-login\.php\?[^ \r\n]*(?:reauth=1&){2,}~i',
+                    '~/wp-login\.php(?:/[^ ?\r\n]*)?\?[^ \r\n]*(?:reauth=1&){2,}~i',
                 ],
                 25,
                 'CWE-307',
@@ -1633,7 +1770,7 @@ final class MinimalWaf
                 [
                     '~/wp-content/(?:plugins|themes)/[^/?]+/(?:readme\.txt|changelog\.txt|debug\.log|(?:backup|dump|export)\.(?:zip|sql|tar|gz))~i',
                     '~(?:^|[?&])action=(?:revslider_show_image|revslider_ajax_action|duplicator_download|download_backup|wp_file_manager|wp_ajax_nopriv_[^&]*(?:upload|import|export|download))\b~i',
-                    '~/wp-admin/admin-ajax\.php\?[^ \r\n]*(?:action=[^&]*(?:backup|download|export|import|upload))~i',
+                    '~/wp-admin/+admin-ajax\.php(?:/[^ ?\r\n]*)?\?[^ \r\n]*(?:action=[^&]*(?:backup|download|export|import|upload))~i',
                 ],
                 40,
                 'CWE-862',
@@ -1680,7 +1817,7 @@ final class MinimalWaf
                 ['uri', 'query_string', 'body'],
                 [
                     '~(?:^|[?&\s])action=(?:revslider_ajax_action|revslider_show_image|duplicator_download|wp_file_manager|wfu_ajax_action|wpgdprc_process_action|elementor_upload_and_install_pro|wp_ajax_nopriv_(?:revslider|duplicator|wp_file_manager)[^&\s]*)\b~i',
-                    '~/wp-admin/admin-ajax\.php\?[^ \r\n]*(?:action=(?:revslider_ajax_action|revslider_show_image|duplicator_download|wp_file_manager|wfu_ajax_action))\b~i',
+                    '~/wp-admin/+admin-ajax\.php(?:/[^ ?\r\n]*)?\?[^ \r\n]*(?:action=(?:revslider_ajax_action|revslider_show_image|duplicator_download|wp_file_manager|wfu_ajax_action))\b~i',
                 ],
                 40,
                 'CWE-862',
@@ -2381,10 +2518,11 @@ final class MinimalWaf
             $sources[] = 'parsed_form';
         }
 
+        // The file names come first, so that a long form cannot push one out of the inspected part.
         // phpcs:ignore WordPress.Security.NonceVerification.Missing -- The WAF inspects upload metadata before application nonce checks and never reads binary file contents here.
         if (!empty($_FILES) && is_array($_FILES)) {
             // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Upload metadata is converted to bounded inspection text only and binary file contents are never read here.
-            $parts[] = self::filesMetadataToString($_FILES, $limit);
+            array_unshift($parts, self::filesMetadataToString($_FILES, $limit));
             $sources[] = 'upload_metadata';
         }
 
@@ -2406,43 +2544,71 @@ final class MinimalWaf
     }
 
     /**
+     * One line for every uploaded file. When the lines are too long, the file names come first. When the names alone are too
+     * long, the result is longer than the limit, so the request counts as too large to inspect.
+     *
      * @param array<string,mixed> $files
      */
     private static function filesMetadataToString(array $files, int $limit): string
     {
         $lines = [];
-        self::appendFileMetadataLines($lines, $files);
+        $names = [];
+        self::appendFileMetadataLines($lines, $names, $files);
+        $text = implode("\n", $lines);
+        if (strlen($text) <= $limit) {
+            return $text;
+        }
+        $names = implode("\n", $names);
 
-        return self::truncate(implode("\n", $lines), $limit);
+        return strlen($names) > $limit ? self::truncate($names, $limit + 1) : self::truncate($names . "\n" . $text, $limit);
     }
 
     /**
      * @param array<int,string> $lines
+     * @param array<int,string> $names
      * @param array<string|int,mixed> $files
      */
-    private static function appendFileMetadataLines(array &$lines, array $files, string $prefix = ''): void
+    private static function appendFileMetadataLines(array &$lines, array &$names, array $files, string $prefix = ''): void
     {
         foreach ($files as $key => $value) {
             $name = self::inspectionText((string) $key);
             $fieldName = $prefix !== '' ? $prefix . '[' . $name . ']' : $name;
 
             if (is_array($value) && array_key_exists('name', $value)) {
-                $filename = $value['name'];
-                if (is_array($filename)) {
-                    self::appendFileMetadataLines($lines, $filename, $fieldName . '[name]');
-                    continue;
-                }
-
-                $type = isset($value['type']) && is_scalar($value['type']) ? (string) $value['type'] : '';
-                $size = isset($value['size']) && is_scalar($value['size']) ? (string) $value['size'] : '';
-                $lines[] = trim('field=' . $fieldName . ' filename="' . self::inspectionText(is_scalar($filename) ? (string) $filename : '') . '" type="' . self::inspectionText($type) . '" size=' . self::inspectionText($size));
-                continue;
-            }
-
-            if (is_array($value)) {
-                self::appendFileMetadataLines($lines, $value, $fieldName);
+                self::appendUploadedFiles($lines, $names, $value['name'], $value['type'] ?? '', $value['size'] ?? '', $fieldName);
+            } elseif (is_array($value)) {
+                self::appendFileMetadataLines($lines, $names, $value, $fieldName);
             }
         }
+    }
+
+    /**
+     * A field for several files has a list of names, and lists of types and sizes with the same keys, at any depth.
+     *
+     * @param array<int,string> $lines
+     * @param array<int,string> $names
+     * @param mixed $filename
+     * @param mixed $type
+     * @param mixed $size
+     */
+    private static function appendUploadedFiles(array &$lines, array &$names, $filename, $type, $size, string $fieldName): void
+    {
+        if (is_array($filename)) {
+            foreach ($filename as $key => $value) {
+                self::appendUploadedFiles($lines, $names, $value, is_array($type) ? $type[$key] ?? '' : '', is_array($size) ? $size[$key] ?? '' : '',
+                    $fieldName . '[' . self::inspectionText((string) $key) . ']');
+            }
+
+            return;
+        }
+
+        // A quote inside the name would look like its end.
+        $name = 'filename="' . str_replace('"', "'", self::inspectionText(is_scalar($filename) ? (string) $filename : '')) . '"';
+        if ($name !== 'filename=""') {
+            $names[] = $name;
+        }
+        $lines[] = 'field=' . $fieldName . ' ' . $name . ' type="' . self::inspectionText(is_scalar($type) ? (string) $type : '')
+            . '" size=' . self::inspectionText(is_scalar($size) ? (string) $size : '');
     }
 
     private static function multipartHeadersFromBody(string $body, int $limit): string

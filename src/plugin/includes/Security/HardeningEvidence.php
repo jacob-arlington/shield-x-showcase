@@ -6,6 +6,8 @@ namespace ShieldX\Security;
 
 defined('ABSPATH') || exit;
 
+use ShieldX\Support\WordPressPaths;
+
 final class HardeningEvidence
 {
     public const OPTION = 'shieldx_hardening_probe_results';
@@ -42,32 +44,32 @@ final class HardeningEvidence
         if (array_filter($checks)) {
             $uploads = wp_upload_dir(null, false);
             $token = bin2hex(random_bytes(16));
-            $dir = rtrim((string) $uploads['basedir'], '/\\') . '/shieldx-check-' . $token;
-            $url = rtrim((string) $uploads['baseurl'], '/') . '/shieldx-check-' . $token;
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- Exclusive creation establishes ownership of the probe directory.
-            if (empty($uploads['error']) && is_dir($uploads['basedir']) && @mkdir($dir, 0755)) {
-                try {
-                    if (self::write($dir . '/control.txt', $token) && self::control($url . '/control.txt', $token)) {
-                        if ($checks['uploads_php']) {
-                            $result['uploads_php'] = self::phpProbe($dir, $url, $token);
-                        }
-                        if ($checks['sensitive_files'] && self::write($dir . '/debug.log', $token)) {
-                            $result['sensitive_files'] = self::response($url . '/debug.log')[0] === 403;
-                            $result['wp_config'] = self::deniedProbe($dir, $url, 'wp-config.php', "<?php // " . $token);
+            if (empty($uploads['error'])) {
+                self::inTestFolder((string) $uploads['basedir'], (string) $uploads['baseurl'], $token, static function (string $dir, string $url) use ($checks, $token, &$result): void {
+                    if ($checks['uploads_php']) {
+                        $result['uploads_php'] = self::phpProbe($dir, $url, $token);
+                    }
+                    if ($checks['sensitive_files']) {
+                        $result['sensitive_files'] = self::deniedProbe($dir, $url, 'debug.log', $token);
+                        $result['wp_config'] = self::deniedProbe($dir, $url, 'wp-config.php', "<?php // " . $token);
+                        $result['htaccess_htpasswd'] = self::both(self::deniedProbe($dir, $url, '.htaccess', '# ' . $token),
+                            self::deniedProbe($dir, $url, '.htpasswd', '# ' . $token));
+                    }
+                    if ($checks['directory_browsing']) {
+                        $status = self::response($url . '/')[0];
+                        $result['directory_browsing'] = $status === 0 ? null : $status === 403;
+                    }
+                });
+            }
+            if ($checks['potential_sensitive']) {
+                // Uploads may hold archives for visitors, so this rule does not count there.
+                foreach ([[WP_CONTENT_DIR, content_url()], [WordPressPaths::root(), WebRootRules::rootUrl()]] as [$folder, $address]) {
+                    if (WordPressPaths::contains(WordPressPaths::root(), WordPressPaths::normalizeDirectory($folder))
+                        && self::inTestFolder($folder, $address, $token, static function (string $dir, string $url) use ($token, &$result): void {
                             $result['potential_sensitive'] = self::deniedProbe($dir, $url, 'sample.sql', $token);
-                            $result['htaccess_htpasswd'] = self::deniedProbe($dir, $url, '.htaccess', '# ' . $token)
-                                && self::deniedProbe($dir, $url, '.htpasswd', '# ' . $token);
-                        }
-                        if ($checks['directory_browsing']) {
-                            $result['directory_browsing'] = self::response($url . '/')[0] === 403;
-                        }
+                        })) {
+                        break;
                     }
-                } finally {
-                    foreach (['debug.log', 'control.txt'] as $name) {
-                        wp_delete_file($dir . '/' . $name);
-                    }
-                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Remove only the empty per-probe directory.
-                    rmdir($dir);
                 }
             }
             if ($checks['wp_includes_php']) {
@@ -88,8 +90,9 @@ final class HardeningEvidence
                 $cacheUrl = rtrim(content_url('/cache'), '/');
                 if (self::write($cache . '/' . $token . '.txt', $token)) {
                     try {
-                        $result['cache_php'] = self::control($cacheUrl . '/' . $token . '.txt', $token)
-                            && self::phpProbe($cache, $cacheUrl, $token);
+                        if (self::control($cacheUrl . '/' . $token . '.txt', $token)) {
+                            $result['cache_php'] = self::phpProbe($cache, $cacheUrl, $token);
+                        }
                     } finally {
                         wp_delete_file($cache . '/' . $token . '.txt');
                     }
@@ -100,40 +103,90 @@ final class HardeningEvidence
                 $hidden = $base . '/.shieldx-' . $token;
                 $missing = $base . '/.well-known/shieldx-' . $token;
                 $answers = WebRootRules::request([$hidden, $missing]);
-                $result['web_root'] = $answers[$hidden][0] === 403
+                $result['web_root'] = $answers[$hidden][0] === 0 ? null : $answers[$hidden][0] === 403
                     && (is_multisite() || WebRootRules::answeredByServer($answers[$missing]));
             }
-            $result['direct_access'] = !empty($result['wp_includes_php']) && !empty($result['sensitive_files']);
+            $result['direct_access'] = self::both($result['wp_includes_php'] ?? null, $result['sensitive_files'] ?? null);
         }
         foreach (array_filter($checks) as $id => $enabled) {
-            $result[$id] = ['passed' => !empty($result[$id]), 'checked_at' => time()];
+            $result[$id] = ['passed' => !empty($result[$id]), 'checked' => isset($result[$id]), 'checked_at' => time()];
         }
         update_option(self::OPTION, $result, false);
     }
 
-    private static function deniedProbe(string $dir, string $url, string $name, string $marker): bool
+    /** One failed test is a failure. Without a failure, a test that could not run leaves the result open. */
+    private static function both(?bool $first, ?bool $second): ?bool
     {
-        $path = $dir . '/' . $name;
-        if (!self::write($path, $marker)) {
+        return $first === false || $second === false ? false : ($first === null || $second === null ? null : true);
+    }
+
+    /**
+     * Run a test in a new folder with a random name and remove the folder again.
+     *
+     * @return bool False when the folder cannot be made or its files cannot be opened, so nothing was tested.
+     */
+    private static function inTestFolder(string $parent, string $address, string $token, callable $test): bool
+    {
+        $parent = rtrim($parent, '/\\');
+        $dir = $parent . '/shieldx-check-' . $token;
+        $url = rtrim($address, '/') . '/shieldx-check-' . $token;
+        // A stopped process can leave its folder behind.
+        foreach (glob($parent . '/shieldx-check-*', GLOB_ONLYDIR) ?: [] as $old) {
+            if (preg_match('~/shieldx-check-([a-f0-9]{32})$~D', $old, $match) === 1 && !is_link($old) && (int) @filemtime($old) < time() - 3600) {
+                foreach (['control.txt', 'debug.log', 'wp-config.php', '.htaccess', '.htpasswd', 'sample.sql', $match[1] . '.php'] as $name) {
+                    if (is_file($old . '/' . $name)) {
+                        wp_delete_file($old . '/' . $name);
+                    }
+                }
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Remove only an empty folder of an earlier test.
+                @rmdir($old);
+            }
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- Exclusive creation establishes ownership of the probe directory.
+        if (!is_dir($parent) || !@mkdir($dir, 0755)) {
             return false;
         }
         try {
-            return self::response($url . '/' . $name)[0] === 403;
+            if (!self::write($dir . '/control.txt', $token) || !self::control($url . '/control.txt', $token)) {
+                return false;
+            }
+            $test($dir, $url);
+
+            return true;
+        } finally {
+            wp_delete_file($dir . '/control.txt');
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Remove only the empty per-probe directory.
+            rmdir($dir);
+        }
+    }
+
+    /** @return bool|null Null when the test could not run. */
+    private static function deniedProbe(string $dir, string $url, string $name, string $marker): ?bool
+    {
+        $path = $dir . '/' . $name;
+        if (!self::write($path, $marker)) {
+            return null;
+        }
+        try {
+            $status = self::response($url . '/' . $name)[0];
+
+            return $status === 0 ? null : $status === 403;
         } finally {
             wp_delete_file($path);
         }
     }
 
-    private static function phpProbe(string $dir, string $url, string $token, bool $allowRawSource = true): bool
+    /** @return bool|null Null when the test could not run. */
+    private static function phpProbe(string $dir, string $url, string $token, bool $allowRawSource = true): ?bool
     {
         $file = $dir . '/' . $token . '.php';
         $source = "<?php echo '" . substr($token, 0, 16) . "' . '" . substr($token, 16) . "';";
         if (!self::write($file, $source)) {
-            return false;
+            return null;
         }
         try {
             [$status, $body] = self::response($url . '/' . $token . '.php');
-            return $status === 403 || ($allowRawSource && $status === 200 && $body === $source);
+            return $status === 0 ? null : $status === 403 || ($allowRawSource && $status === 200 && $body === $source);
         } finally {
             wp_delete_file($file);
         }

@@ -93,6 +93,19 @@ namespace ShieldX\Tests {
             self::assertStringNotContainsString('wp_wc_orders', $notice->invoke($manager));
         }
 
+        public function testIssue1438AnotherPrefixHidesNoTableOfTheNetworkSite(): void
+        {
+            $db = $this->listingDatabase([
+                'wp_posts', 'wp_options', 'wp_term_relationships', 'wp_term_taxonomy', 'wp_wc_orders',
+                'wp_term_options', 'wp_term_posts', 'wp_term_postmeta', 'wp_term_orders',
+                'wp_wc_options', 'wp_wc_posts', 'wp_wc_postmeta',
+            ]);
+            self::assertSame(['wp_posts', 'wp_options', 'wp_term_relationships', 'wp_term_taxonomy', 'wp_wc_orders'], array_slice(BackupScope::siteTables($db), 0, 5));
+            self::assertSame(['wp_wc_orders'], array_values(array_intersect(BackupScope::unclearTables($db), ['wp_wc_orders', 'wp_term_relationships', 'wp_term_orders'])));
+            self::assertContains('wp_term_orders', BackupScope::excludedTables($db));
+            self::assertNotContains('wp_term_taxonomy', BackupScope::excludedTables($db));
+        }
+
         public function testServersThatFoldTableNamesListTheTablesOfAPrefixWithCapitals(): void
         {
             $tables = ['wpx_posts', 'wpx_options', 'wpx_wc_orders', 'wpx_users', 'wpx_2_posts', 'wpx_99_posts',

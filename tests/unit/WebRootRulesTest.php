@@ -158,6 +158,16 @@ final class WebRootRulesTest extends TestCase
         self::assertSame(3, $round, 'A failure is confirmed once before the file is put back.');
     }
 
+    /** Issue 1444: every change of the root rules is checked on the real pages, not only the rules for missing paths. */
+    public function testIssue1444BrokenSiteGetsItsFileBackForEveryRootRule(): void
+    {
+        foreach (['sensitive_file_protection', 'direct_core_access_protection', 'block_xmlrpc'] as $setting) {
+            self::assertFalse($this->apply([$setting => true], $this->answers([200, 403]))['ok'], $setting);
+            self::assertSame(self::WORDPRESS, $this->file(), $setting);
+        }
+        self::assertTrue($this->apply(['sensitive_file_protection' => true], $this->answers([200]))['ok']);
+    }
+
     public function testBrokenSiteLeavesTheBackupStepOpen(): void
     {
         $stages = [];
