@@ -8,7 +8,7 @@ defined('ABSPATH') || exit;
 
 /**
  * Time that all long background jobs of one request share. Only work that can continue later uses it:
- * scheduled scans and the Google Drive copies of update backups. A local backup never waits for it.
+ * scheduled scans, and the check and the Google Drive copies of update backups. A local backup never waits for it.
  */
 final class BackgroundTime
 {

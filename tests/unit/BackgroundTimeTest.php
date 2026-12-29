@@ -41,6 +41,30 @@ final class BackgroundTimeTest extends TestCase
         self::assertSame(2.0, BackgroundTime::slice(2));
     }
 
+    /** The check of an update backup uses its whole time, but gives a waiting update the lock between two slices. */
+    public function testUpdateBackupCheckRepeatsShortSlicesUntilItsTimeIsOver(): void
+    {
+        $repeat = new \ReflectionMethod(\ShieldX\Maintenance\NativePackageCapture::class, 'repeat');
+        if (PHP_VERSION_ID < 80100) {
+            $repeat->setAccessible(true);
+        }
+        $slices = 0;
+        $started = microtime(true);
+        $repeat->invoke(null, static function () use (&$slices): bool {
+            return ++$slices < 3;
+        }, 20.0);
+        self::assertSame(3, $slices, 'A finished check stops at once.');
+        self::assertGreaterThan(0.35, microtime(true) - $started, 'There must be a pause for an update that waits.');
+
+        $slices = 0;
+        $repeat->invoke(null, static function () use (&$slices): bool {
+            ++$slices;
+            usleep(300000);
+            return true;
+        }, 4.6);
+        self::assertSame(2, $slices, 'No slice starts that could end too late.');
+    }
+
     /**
      * @runInSeparateProcess
      * @preserveGlobalState disabled

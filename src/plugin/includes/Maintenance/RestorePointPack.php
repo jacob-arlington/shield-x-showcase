@@ -64,6 +64,21 @@ final class RestorePointPack
         return $packs;
     }
 
+    /**
+     * Bytes that the packs need besides their files: two headers for every file and one record for every pack.
+     *
+     * @param array<int,array<string,array{path:string,size:int}>> $packs
+     */
+    public static function overhead(array $packs): int
+    {
+        $bytes = 0;
+        foreach ($packs as $pack) {
+            $bytes += 22 + 76 * count($pack) + 2 * strlen(implode('', array_keys($pack)));
+        }
+
+        return $bytes;
+    }
+
     /** Name for these files, or an empty text when one of them cannot be read as planned. */
     public static function name(int $number, array $pack): string
     {

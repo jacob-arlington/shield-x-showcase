@@ -1063,15 +1063,11 @@ final class Plugin
             $result = $this->humanChallenge()->applyWafFallback($result);
         }
 
+        // The same random value in the related log lines. It says nothing about the visitor.
+        $inspection = [];
         if (!empty($result['budget_exhausted'])) {
-            $this->logger()->warning('waf.budget_exhausted', [
-                'mode' => (string) ($result['mode'] ?? ''),
-                'action' => (string) ($result['action'] ?? ''),
-                'pattern_evaluations' => (int) ($result['pattern_evaluations'] ?? 0),
-                'budget_exhausted_reason' => (string) ($result['budget_exhausted_reason'] ?? ''),
-                'engine_version' => (string) ($result['engine_version'] ?? ''),
-                'analysis_time_ms' => (float) ($result['analysis_time_ms'] ?? 0),
-            ]);
+            $inspection = ['inspection_id' => substr(md5(uniqid('', true)), 0, 16)];
+            $this->logger()->warning('waf.budget_exhausted', $inspection + self::wafBudgetContext($request, $result));
         }
 
         if (!empty($result['pcre_errors'])) {
@@ -1085,6 +1081,14 @@ final class Plugin
                 'method' => $request['method'] ?? '',
                 'uri' => $request['uri'] ?? '',
             ]);
+        }
+
+        if ($result['rules'] === [MinimalWaf::TRUNCATED_ADDRESS_RULE]) {
+            // Nothing was found. A visitor with very many cookies sends them again with every page.
+            $this->logLongRequest($request);
+            $this->recordNormalVisit($request);
+
+            return;
         }
 
         if ($result['matched'] === true) {
@@ -1109,7 +1113,7 @@ final class Plugin
                 'user_agent' => $request['user_agent'] ?? '',
                 'method' => $request['method'] ?? '',
                 'uri' => $request['uri'] ?? '',
-            ]);
+            ] + $inspection);
 
             if (($result['action'] ?? '') === 'block') {
                 $blockingRules = (array) ($result['blocking_rules'] ?? []);
@@ -1140,7 +1144,7 @@ final class Plugin
                     'user_agent' => $request['user_agent'] ?? '',
                     'method' => $request['method'] ?? '',
                     'uri' => $request['uri'] ?? '',
-                ];
+                ] + $inspection;
                 $this->logger()->warning('waf.block', $blockContext);
                 $this->blockWafRequest($blockContext);
             }
@@ -1153,6 +1157,53 @@ final class Plugin
         }
 
         $this->recordNormalVisit($request);
+    }
+
+    /**
+     * Why an inspection stopped early, without the address, the visitor or any content of the request.
+     *
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $result
+     * @return array<string,mixed>
+     */
+    private static function wafBudgetContext(array $request, array $result): array
+    {
+        $method = strtoupper((string) ($request['method'] ?? ''));
+
+        return [
+            'plugin_version' => defined('SHIELDX_VERSION') ? (string) SHIELDX_VERSION : '',
+            'mode' => (string) ($result['mode'] ?? ''),
+            'action' => (string) ($result['action'] ?? ''),
+            // No rule found anything. Only the limit itself decided.
+            'budget_only' => (array) ($result['rules'] ?? []) === ['SHIELDX-WAF-EVALUATION-BUDGET'],
+            'method' => in_array($method, ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'], true) ? $method : 'other',
+            'pattern_evaluations' => (int) ($result['pattern_evaluations'] ?? 0),
+            'budget_exhausted_reason' => (string) ($result['budget_exhausted_reason'] ?? ''),
+            'body_truncated' => !empty($result['body_truncated']),
+            'engine_version' => (string) ($result['engine_version'] ?? ''),
+            'analysis_time_ms' => (float) ($result['analysis_time_ms'] ?? 0),
+        ] + (array) ($result['budget_details'] ?? []);
+    }
+
+    /**
+     * Notes at most once an hour for each address that a part of the headers was too long to look at.
+     *
+     * @param array<string,mixed> $request
+     */
+    private function logLongRequest(array $request): void
+    {
+        $key = 'shieldx_waf_long_' . md5((string) ($request['ip'] ?? 'unknown'));
+        if (get_transient($key) || !set_transient($key, 1, 3600)) {
+            return;
+        }
+        $this->logger()->info('waf.request_truncated', [
+            'rules' => [MinimalWaf::TRUNCATED_ADDRESS_RULE],
+            'ip' => $request['ip'] ?? 'unknown',
+            'browser' => $request['browser'] ?? 'Unknown',
+            'user_agent' => $request['user_agent'] ?? '',
+            'method' => $request['method'] ?? '',
+            'uri' => $request['uri'] ?? '',
+        ]);
     }
 
     private static function hasHumanChallengeSubmission(): bool
@@ -2571,7 +2622,7 @@ final class Plugin
     private function syncWafRuleTemporaryBlock(array $request, array $result): array
     {
         $ip = (string) ($request['ip'] ?? '');
-        if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+        if (!$this->wafSettings()->mayBlockAddressAutomatically($request)) {
             return [];
         }
 

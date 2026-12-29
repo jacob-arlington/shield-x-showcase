@@ -227,6 +227,86 @@ final class WafSettings
         return $hasObservedRequest && $hasProxyHeaders;
     }
 
+    /**
+     * What to fill in when this request came through a proxy that is not on the trusted list. Empty when the address is the
+     * visitor's own, also when the web server already restored it. The header is empty when none can be recommended.
+     *
+     * @param array<string,mixed> $request
+     * @return array{}|array{ip:string,header:string,ranges:array<int,string>,cloudflare:bool}
+     */
+    public function unlistedProxy(array $request): array
+    {
+        $ip = ClientIpResolver::normalizeIp((string) ($request['ip'] ?? ''));
+        if ($ip === '' || self::isLoopbackIp($ip) || !empty($request['trusted_proxy'])) {
+            return [];
+        }
+
+        $headers = isset($request['headers']) && is_array($request['headers']) ? $request['headers'] : [];
+        $text = static function (string $name) use ($headers): string {
+            return isset($headers[$name]) && is_scalar($headers[$name]) ? (string) $headers[$name] : '';
+        };
+        $single = [];
+        foreach (['cf-connecting-ip', 'true-client-ip', 'x-real-ip', 'x-client-ip'] as $name) {
+            $single[$name] = ClientIpResolver::normalizeIp(explode(',', $text($name), 2)[0]);
+        }
+        $single = array_filter($single);
+        $hops = array_values(array_filter(array_map([ClientIpResolver::class, 'normalizeIp'], explode(',', $text('x-forwarded-for')))));
+        preg_match_all('~for="?(\[[0-9a-f:.]+\]|[0-9.]+)~i', $text('forwarded'), $forwarded);
+        $chain = array_merge($hops, array_filter(array_map([ClientIpResolver::class, 'normalizeIp'], $forwarded[1])));
+
+        // A visitor can put any address in the chain, but not in a header that a proxy sets itself.
+        $named = $single !== [] ? array_values($single) : $chain;
+        if ($named === [] || in_array(inet_pton($ip), array_map('inet_pton', $named), true)) {
+            return [];
+        }
+
+        $cloudflare = isset($single['cf-connecting-ip']) && ClientIpResolver::ipInRanges($ip, ClientIpResolver::CLOUDFLARE_RANGES);
+        $header = '';
+        $ranges = [$ip];
+        if ($cloudflare) {
+            $header = 'cf_connecting_ip';
+            $ranges = ClientIpResolver::CLOUDFLARE_RANGES;
+        } elseif (self::isPrivateIp($ip) || array_filter(array_merge($named, $chain), static function (string $address): bool {
+            return !self::isPrivateIp($address);
+        }) !== []) {
+            // Only private addresses behind a public one mean that the visitor uses a proxy, not the site.
+            $header = $hops !== [] ? 'x_forwarded_for' : (isset($single['x-real-ip']) ? 'x_real_ip' : '');
+            if ($hops !== [] && ClientIpResolver::ipInRanges(end($hops), ClientIpResolver::CLOUDFLARE_RANGES)) {
+                $ranges = array_merge($ranges, ClientIpResolver::CLOUDFLARE_RANGES);
+            }
+        }
+
+        return ['ip' => $ip, 'header' => $header, 'ranges' => $ranges, 'cloudflare' => $cloudflare];
+    }
+
+    /**
+     * An automatic block must hit only the visitor who sent the request. False for an address that many visitors share, and
+     * for a request that another website made the visitor's browser send. The request itself is still refused.
+     *
+     * @param array<string,mixed> $request
+     */
+    public function mayBlockAddressAutomatically(array $request): bool
+    {
+        $ip = ClientIpResolver::normalizeIp((string) ($request['ip'] ?? ''));
+        if ($ip === '' || self::isPrivateIp($ip) || ClientIpResolver::ipInRanges($ip, ClientIpResolver::CLOUDFLARE_RANGES)
+            || strtolower(trim((string) ($request['headers']['sec-fetch-site'] ?? ''))) === 'cross-site') {
+            return false;
+        }
+        if (!empty($request['trusted_proxy'])) {
+            // Without a usable header the address is still the one of the proxy.
+            return !ClientIpResolver::ipInRanges($ip, $this->trustedProxyCidrs());
+        }
+
+        // The owner listed the proxies, so another sender of these headers is not one of them.
+        return ($this->trustedProxyHeader() !== '' && $this->trustedProxyCidrs() !== []) || $this->unlistedProxy($request) === [];
+    }
+
+    private static function isPrivateIp(string $ip): bool
+    {
+        return self::isLoopbackIp($ip) || filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE) === false
+            || ClientIpResolver::ipInRanges($ip, ['100.64.0.0/10', '169.254.0.0/16', 'fe80::/10']);
+    }
+
     public function isRuleDisabled(string $ruleId): bool
     {
         return in_array($ruleId, $this->disabledRules(), true);
@@ -789,6 +869,21 @@ final class WafSettings
     }
 
     /**
+     * What an automatic block stores for this address. One IPv6 connection has a whole /64, so a single address would not
+     * stop its next request.
+     */
+    public static function automaticBlockValue(string $ip): string
+    {
+        $ip = self::sanitizeIpRange($ip);
+        // In translated and tunnelled ranges the last half tells unrelated visitors apart.
+        if (strpos($ip, ':') === false || strpos($ip, '/') !== false || ClientIpResolver::ipInRanges($ip, ['64:ff9b::/32', '2001::/32'])) {
+            return $ip;
+        }
+
+        return self::sanitizeIpRange(inet_ntop(substr((string) inet_pton($ip), 0, 8) . str_repeat("\0", 8)) . '/64');
+    }
+
+    /**
      * Add the firewall's own block for one address. Every other entry keeps its place,
      * except that the automatic entries closest to expiry make room at the limit.
      *
@@ -798,7 +893,7 @@ final class WafSettings
     public static function addAutomaticBlock(array $blocks, string $ip, int $expiresAt, string $reason): array
     {
         $byId = array_column(self::cleanTemporaryBlocks($blocks), null, 'id');
-        $ip = self::sanitizeIpRange($ip);
+        $ip = self::automaticBlockValue($ip);
         if ($ip === '') {
             return ['changed' => false, 'blocks' => array_values($byId), 'block' => null];
         }

@@ -212,7 +212,7 @@ final class UpdateCoordinator
                 throw new \RuntimeException('The updater did not provide a verified package destination.');
             }
             $target = null;
-            $clear = !empty($options['clear_destination']);
+            $clear = !empty($options['clear_destination']) || self::replacesInstalled($upgrader);
             if (!$install) {
                 $targets = (new UpdateTargetPlanner(WP_PLUGIN_DIR, 'get_theme_root'))->installedTargets($extra)['targets'];
                 $expectedSlug = $type === 'plugin' ? dirname($item) : $item;
@@ -263,6 +263,12 @@ final class UpdateCoordinator
             $this->log('update.package_backup_failed', ['operation' => $this->operationLabel($extra), 'message' => $error->getMessage()]);
             return new \WP_Error('shieldx_update_backup_failed', $error->getMessage());
         }
+    }
+
+    /** WP-CLI's upgrader for "install --force" allows the replacement only after the package options were sent. */
+    private static function replacesInstalled($upgrader): bool
+    {
+        return is_a($upgrader, 'WP_CLI\DestructivePluginUpgrader') || is_a($upgrader, 'WP_CLI\DestructiveThemeUpgrader');
     }
 
     public function beforeTranslationInstall($source, string $remoteSource, $upgrader, array $hookExtra)

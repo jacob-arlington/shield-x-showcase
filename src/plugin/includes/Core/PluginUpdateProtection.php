@@ -77,7 +77,8 @@ RULES;
             || !wp_is_file_mod_allowed('shieldx_plugin_updates')) {
             return;
         }
-        if (!self::sync(true) || !self::verifyAdminRoutes()) {
+        $before = self::rootIdentity();
+        if (!self::sync(true) || !self::verifyAdminRoutes($before !== self::rootIdentity())) {
             add_action(is_network_admin() ? 'network_admin_notices' : 'admin_notices', static function (): void {
                 echo '<div class="notice notice-warning"><p>' . esc_html__('SHIELD-X could not verify LiteSpeed protection for plugin updates. Keep this tab open until updates finish. Ask your host to check loopback requests and the wp-admin noabort rules.', 'xerotact-shield-x-security') . '</p></div>';
             });
@@ -182,7 +183,17 @@ RULES;
         return false;
     }
 
-    private static function verifyAdminRoutes(): bool
+    private static function rootIdentity(): ?array
+    {
+        try {
+            return ScopedLocalFile::currentIdentity(ABSPATH . '.htaccess');
+        } catch (\Throwable $error) {
+            return null;
+        }
+    }
+
+    /** @param bool $fresh The rules in the site root were written in this request. */
+    private static function verifyAdminRoutes(bool $fresh = false): bool
     {
         try {
             $root = ScopedLocalFile::currentIdentity(ABSPATH . '.htaccess');
@@ -190,19 +201,22 @@ RULES;
             $cached = get_transient(self::CHECK);
             if (isset($cached['ok'], $cached['root'], $cached['url']) && $cached['root'] === $root
                 && ($cached['admin'] ?? null) === $identity && $cached['url'] === admin_url()) {
-                return $cached['ok'];
+                return $cached['ok'] || !empty($cached['new']);
             }
             $protected = self::routesProtected();
             $ok = $protected === true;
+            // LiteSpeed can use the earlier rules for some seconds after they were written. Test again later before a warning.
+            $new = $fresh && $protected === false;
             // WP Toolkit gives wp-admin its own rewrite context. Preserve both existing denies.
             if ($protected === false && self::assetsRestricted()) {
                 $ok = self::sync(true, true);
+                $new = false;
             }
             set_transient(self::CHECK, [
                 'admin' => ScopedLocalFile::currentIdentity(ABSPATH . 'wp-admin/.htaccess'),
-                'root' => $root, 'url' => admin_url(), 'ok' => $ok,
-            ], $ok ? 12 * HOUR_IN_SECONDS : 5 * MINUTE_IN_SECONDS);
-            return $ok;
+                'root' => $root, 'url' => admin_url(), 'ok' => $ok, 'new' => $new,
+            ], $ok ? 12 * HOUR_IN_SECONDS : ($new ? MINUTE_IN_SECONDS : 5 * MINUTE_IN_SECONDS));
+            return $ok || $new;
         } catch (\Throwable $error) {
             return false;
         }

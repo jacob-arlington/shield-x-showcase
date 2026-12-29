@@ -84,12 +84,12 @@ final class NativeCoreUpdateBackup
             $directory = $this->directory($id);
             $zip = $directory . '/release.zip';
             $reference = $capture->reference($state['capture']);
-            $targetLock = PackageUpdateBackup::lock($root, $reference['scope']);
+            $targetLock = PackageUpdateBackup::lock($root, $reference['scope'], 5000);
             $layout = $runtime['layout'];
             $componentBases = array_values(array_unique(array_merge([$layout['plugins'], $layout['themes']], $layout['theme_scan'])));
             sort($componentBases, SORT_STRING);
             foreach ($componentBases as $base) {
-                $componentLocks[] = PackageUpdateBackup::lock($root, ['base' => PackageUpdateBackup::relative(['base' => WordPressPaths::corePrefix()], $base)]);
+                $componentLocks[] = PackageUpdateBackup::lock($root, ['base' => PackageUpdateBackup::relative(['base' => WordPressPaths::corePrefix()], $base)], 5000);
             }
             $active = (new SetupScopeRestore())->status();
             if (in_array($active['status'] ?? '', ['running', 'paused', 'uncertain'], true)

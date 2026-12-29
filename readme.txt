@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.9.0
+Stable tag: 2.9.5
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -155,7 +155,7 @@ New installations start in log-only mode. Choosing Normal setup enables enforcem
 
 = Does the WAF inspect complete request bodies and long headers? =
 
-No. For shared-hosting safety, SHIELD-X inspects a bounded body surface, currently 32 KB by default and configurable up to 128 KB. Login, comment, admin-post/admin-ajax, WooCommerce, and contact form bodies are inspected as redacted key/value text so passwords, nonces, tokens, payment fields, and session fields are not stored. Multipart uploads are inspected through form fields, filenames, MIME types, sizes, and part headers, not binary file contents. Country blocking uses country headers supplied by a trusted proxy or CDN, such as Cloudflare, and does not bundle a GeoIP database.
+Long headers and cookies are read up to 64 KB. Request bodies are read up to a limit, for shared-hosting safety: 32 KB by default, configurable up to 128 KB. In Enforce mode a longer body is refused, except from administrators and from editors who save in the block editor or Elementor. Login, comment, admin-post/admin-ajax, WooCommerce, and contact form bodies are inspected as redacted key/value text so passwords, nonces, tokens, payment fields, and session fields are not stored. Multipart uploads are inspected through form fields, filenames, MIME types, sizes, and part headers, not binary file contents. Country blocking uses country headers supplied by a trusted proxy or CDN, such as Cloudflare, and does not bundle a GeoIP database.
 
 = Does the WAF run before WordPress loads? =
 
@@ -230,6 +230,19 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 2.9.5 =
+
+* The firewall finds many more attacks: hidden or split SQL, script and command attacks, attacks in long addresses, cookies and headers, and attacks inside WordPress batch requests.
+* The firewall no longer stops many ordinary requests, such as order notes with numbers, "--" or "#", backticks used as apostrophes, passwords like "Cat@123", media uploads by editors, and visits with advertising cookies.
+* XML-RPC: when XML-RPC is set to "Allow all", which is also the setting when nothing was chosen, the firewall no longer refuses it. Pingbacks and multicall stay blocked, and wrong passwords still lock the login. To close XML-RPC, choose this under Hardening.
+* The request limits recognize WooCommerce logins, password resets and more ways to log in. A new limit for WooCommerce checkout and coupons is off until you turn it on.
+* The Firewall page warns when the site sees a proxy instead of its visitors, and offers one button for Cloudflare. Automatic blocks no longer hit a shared proxy.
+* The warning that LiteSpeed protection for plugin updates could not be verified no longer appears by mistake right after the rules were written.
+* The Hardening page can test more server rules while Lockdown keeps folders read-only. When a rule cannot be tested, the page says why.
+* Google Drive copies of update backups finish sooner on sites where a server job runs the scheduled tasks every few minutes, and the upload of a full backup shows its progress.
+* WP-CLI: "wp plugin install --force" and "wp theme install --force" work again, with a SHIELD-X backup first.
+* When the firewall stops a request because its check took too long, the log shows where the time went.
+
 = 2.9.0 =
 
 * Security fixes: the hidden login page, the login challenge and the request limits recognize every way to write an address. The firewall checks every file name of an upload with several files. On a network, the administrator of one site can no longer switch off the 2FA check of a network administrator.
@@ -242,7 +255,7 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * New optional setting "Keep shop pages open during cart refreshes" under Hardening, Rate Limiting: WooCommerce cart refreshes in many open tabs no longer use up the whole request limit. The setting is off until you turn it on.
 * Switching Lockdown off on WordPress 7.0 makes all files writable again.
 * "Block sensitive files" no longer blocks compressed pages of a page cache, and "Block direct core access" works when WordPress has its own folder.
-* Authors and editors can save relative links and code examples while the firewall is in Enforce mode.
+* Authors and editors can save relative links, and editors can save code examples in the block editor, while the firewall is in Enforce mode.
 * Scheduled backups stay small while Google Drive is full or signed out, and show the real reason.
 * One failing advisory no longer stops the vulnerability check, and short severity letters are understood.
 
@@ -254,18 +267,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * Google Drive uploads and scheduled scans share the time of one request, so servers with strict time limits stop them less often.
 * A Hardening restore can test the earlier rules in your browser when the server cannot reach its own website.
 
-= 2.8.3 =
-
-* Log rotation also removes old scan result folders that versions before 2.7.0 left behind. On sites with many scans this can free several gigabytes. Unfinished and recent scans are kept.
-* The Log Rotation page says when old scan folders were kept, and why.
-* A log rotation that meets another one still at work now says so, instead of reporting a database error.
-
-= 2.8.2 =
-
-* The Google Drive copy of an update backup finishes much sooner on sites where a server job runs the scheduled tasks every few minutes. An interrupted copy still continues where it stopped.
-* The page selector below the restore point history no longer touches the buttons beside it, on desktop and on phones.
-
 == Upgrade Notice ==
+
+= 2.9.5 =
+
+The firewall stops more attacks and fewer ordinary visitors. If XML-RPC is set to "Allow all" or was never set, the firewall now lets it through: close it under Hardening if you do not use it.
 
 = 2.9.0 =
 

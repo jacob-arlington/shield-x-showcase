@@ -74,6 +74,7 @@ final class RestorePointPackTest extends TestCase
         self::assertTrue(RestorePointPack::isName($name));
         $path = $this->dir . '/pack.zip';
         self::assertTrue(RestorePointPack::write($path, $name, $files));
+        self::assertSame(filesize($path), array_sum(array_column($files, 'size')) + RestorePointPack::overhead([$files]));
         $target = function (string $relative): string {
             return $this->dir . '/out/' . md5($relative);
         };

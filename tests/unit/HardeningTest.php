@@ -2773,7 +2773,9 @@ final class HardeningTest extends TestCase
     {
         $root = sys_get_temp_dir() . '/shieldx-evidence-' . bin2hex(random_bytes(6));
         mkdir($root . '/wp-content/uploads', 0700, true);
-        mkdir($root . '/wp-includes', 0700);
+        mkdir($root . '/wp-includes/images', 0700, true);
+        file_put_contents($root . '/wp-includes/images/blank.gif', 'GIF');
+        file_put_contents($root . '/wp-includes/version.php', '<?php');
         $stale = $root . '/wp-content/shieldx-check-' . str_repeat('a', 32);
         mkdir($stale);
         file_put_contents($stale . '/sample.sql', 'x');
@@ -2789,20 +2791,22 @@ final class HardeningTest extends TestCase
                 $path = substr($url, strlen("http://site.test"));
                 $GLOBALS["asked"][] = $path;
                 if ($GLOBALS["mode"] === "unreachable") { return new WP_Error("http", "blocked"); }
-                $closed = preg_match("~\.php$|/(debug\.log|\.ht\w+)$~", $path) || (strpos($path, "/uploads/") === false && preg_match("~\.sql$~", $path) && $GLOBALS["mode"] !== "open");
+                $closed = preg_match("~\.php$|/(debug\.log|\.ht\w+)$~", $path) || (strpos($path, "/uploads/") === false && preg_match("~\.sql$~", $path) && strpos($GLOBALS["mode"], "open") === false) || ($GLOBALS["mode"] === "closedcache" && strpos($path, "/cache/") !== false);
                 $file = ABSPATH . ltrim($path, "/");
                 return ["response" => ["code" => $closed ? 403 : (is_file($file) ? 200 : 404)], "body" => !$closed && is_file($file) ? file_get_contents($file) : ""];
             }
             $settings = ["sensitive_file_protection" => true, "data_php_execution_protection" => true, "direct_core_access_protection" => true];
             $out = [];
-            foreach (["good", "open", "unreachable", "cache"] as $mode) {
+            foreach (["good", "open", "unreachable", "cache", "closedcache", "locked", "lockedopen"] as $mode) {
                 $GLOBALS["mode"] = $mode; $GLOBALS["asked"] = [];
                 if ($mode === "cache") { mkdir(WP_CONTENT_DIR . "/cache"); }
+                if ($mode === "locked") { foreach ([WP_CONTENT_DIR . "/cache", WP_CONTENT_DIR, ABSPATH . "wp-includes", ABSPATH] as $folder) { chmod($folder, 0500); } }
                 delete_option(\ShieldX\Security\HardeningEvidence::OPTION);
                 update_option(\ShieldX\Security\HardeningSettings::OPTION_NAME, $settings);
                 \ShieldX\Core\RequestCache::clear();
                 \ShieldX\Security\HardeningEvidence::refresh();
-                $out[$mode] = ["asked" => $GLOBALS["asked"]] + array_column(\ShieldX\Security\Hardening::securityMeasures(new \ShieldX\Security\HardeningSettings($settings)), "status", "id");
+                $measures = \ShieldX\Security\Hardening::securityMeasures(new \ShieldX\Security\HardeningSettings($settings));
+                $out[$mode] = ["asked" => $GLOBALS["asked"], "detail" => array_column($measures, "detail", "id")] + array_column($measures, "status", "id");
             }
             $out["left"] = array_merge(glob(ABSPATH . "*/shieldx-check-*"), glob(ABSPATH . "*/*/shieldx-check-*"), glob(ABSPATH . "shieldx-check-*"), glob(ABSPATH . "*/*.{txt,php}", GLOB_BRACE), glob(ABSPATH . "wp-content/cache/*"));
             echo json_encode($out);');
@@ -2816,12 +2820,29 @@ final class HardeningTest extends TestCase
             }
             self::assertSame('not_checked', $result['good']['cache_php'], 'There is no cache folder.');
             self::assertSame('ready', $result['cache']['cache_php']);
+            self::assertSame('ready', $result['closedcache']['cache_php'], 'A closed cache folder runs no PHP file.');
+            if (is_writable($root)) {
+                self::markTestSkipped('This user can write to read-only folders.');
+            }
+            // Lockdown makes these folders read-only. The rules can still be tested.
+            foreach (['potential_sensitive', 'wp_includes_php', 'direct_access'] as $id) {
+                self::assertSame('ready', $result['locked'][$id], $id);
+            }
+            self::assertSame('not_checked', $result['locked']['cache_php']);
+            self::assertSame('not_checked', $result['lockedopen']['potential_sensitive'], 'Without a file, a missing answer proves nothing.');
+            foreach ([$result['locked']['detail']['cache_php'], $result['lockedopen']['detail']['potential_sensitive']] as $detail) {
+                self::assertStringContainsString('read-only', $detail);
+            }
+            self::assertStringContainsString('did not answer', $result['unreachable']['detail']['wp_includes_php']);
             self::assertSame('not_enforced', $result['open']['potential_sensitive'], 'A rule that does not work is still reported.');
             $tests = preg_grep('~\.sql$~', $result['good']['asked']);
             self::assertCount(1, $tests);
             self::assertMatchesRegularExpression('~^/wp-content/shieldx-check-[a-f0-9]{32}/sample\.sql$~', reset($tests));
-            self::assertSame([], $result['left']);
+            self::assertSame([$root . '/wp-includes/version.php'], $result['left']);
         } finally {
+            foreach (['', '/wp-content', '/wp-content/cache', '/wp-includes'] as $folder) {
+                @chmod($root . $folder, 0700);
+            }
             $this->removePath($root);
         }
     }

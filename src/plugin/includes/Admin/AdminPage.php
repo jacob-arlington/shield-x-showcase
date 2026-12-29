@@ -2947,6 +2947,7 @@ final class AdminPage
                 <span><?php echo esc_html__('SHIELD-X received proxy headers, but every observed client IP is loopback. Configure the trusted client-IP header and reverse-proxy CIDR below.', 'xerotact-shield-x-security'); ?></span>
             </section>
         <?php endif; ?>
+        <?php $this->renderUnlistedProxyWarning($currentClient['unlisted_proxy']); ?>
 
         <section class="shieldx-metrics shieldx-waf-activity-metrics" aria-label="<?php echo esc_attr__('WAF activity summary', 'xerotact-shield-x-security'); ?>">
             <?php
@@ -4210,7 +4211,8 @@ final class AdminPage
 
                 $ipAllowlist = $remaining;
                 $ipBlocklist = $this->appendLineListValue($ipBlocklist, $value);
-                $blocks = $this->removeTemporaryIpBlocks($blocks, $value);
+                // The temporary block of the whole IPv6 connection stays: the new entry stops only one of its addresses.
+                $blocks = $this->removeTemporaryIpBlocks($blocks, $value, false);
                 break;
 
             case 'remove_block':
@@ -5920,6 +5922,7 @@ final class AdminPage
                                 'password_reset' => __('Password reset', 'xerotact-shield-x-security'),
                                 'comment_submission' => __('Comment submission', 'xerotact-shield-x-security'),
                                 'search' => __('Search requests', 'xerotact-shield-x-security'),
+                                'shop_checkout' => __('WooCommerce checkout and coupons', 'xerotact-shield-x-security'),
                             ];
                             $endpointProfiles = isset($settings['endpoint_profiles']) && is_array($settings['endpoint_profiles']) ? $settings['endpoint_profiles'] : [];
                             ?>
@@ -7405,10 +7408,8 @@ final class AdminPage
                 'referrer_blocklist' => $this->postedText('referrer_blocklist', $this->lineListValue($current['referrer_blocklist'] ?? [])),
                 'hostname_blocklist' => $this->postedText('hostname_blocklist', $this->lineListValue($current['hostname_blocklist'] ?? [])),
                 'hostname_resolution_enabled' => $this->postFlag('hostname_resolution_enabled'),
-                'trusted_proxy_header' => $this->postedText('trusted_proxy_header', (string) ($current['trusted_proxy_header'] ?? '')),
-                'trusted_proxy_cidrs' => $this->postedText('trusted_proxy_cidrs', $this->lineListValue($current['trusted_proxy_cidrs'] ?? [])),
                 'temporary_blocks' => $temporaryBlocks,
-            ] + $reputationSettings, true);
+            ] + $this->postedTrustedProxy($current, $currentClient['unlisted_proxy']) + $reputationSettings, true);
         } catch (\RuntimeException | \InvalidArgumentException $failure) {
             $this->redirectWafSettingsError($failure->getMessage(), false);
         }
@@ -8693,10 +8694,10 @@ final class AdminPage
     }
 
     /** Enter in a field presses the first submit button of its form. This one makes that the normal save. */
-    private function renderDefaultSubmit(): void
+    private function renderDefaultSubmit(string $form = ''): void
     {
         ?>
-        <button type="submit" class="shieldx-default-submit" tabindex="-1" aria-hidden="true"></button>
+        <button type="submit" class="shieldx-default-submit" tabindex="-1" aria-hidden="true"<?php if ($form !== '') : ?> form="<?php echo esc_attr($form); ?>"<?php endif; ?>></button>
         <?php
     }
 
@@ -10157,7 +10158,8 @@ final class AdminPage
     private function restorePointGoogleUploadProgressPayload(array $result, string $status, string $message = ''): array
     {
         $files = max(0, (int) ($result['files'] ?? 0));
-        $bytes = max(0, (int) ($result['bytes_exported'] ?? 0));
+        // The upload also holds the lists of files and the headers of the packs, so it is larger than the files alone.
+        $bytes = max(0, (int) ($result['bytes_exported'] ?? 0), BackupStorageManager::uploadProgress((string) ($result['restore_id'] ?? ''))['upload_size']);
         $sizeLabel = $bytes > 0
             ? (function_exists('size_format') ? size_format($bytes) : number_format($bytes) . ' B')
             : __('size pending', 'xerotact-shield-x-security');
@@ -10172,9 +10174,12 @@ final class AdminPage
         } elseif ($status === 'paused') {
             $statusLabel = __('Paused', 'xerotact-shield-x-security');
             $scopeLabel = $message;
-        } elseif ($status === 'running' && (int) ($result['upload_done'] ?? 0) > 0) {
+        } elseif ($status === 'running' && (int) ($result['upload_total'] ?? 0) > 0) {
             /* translators: 1: number of parts that Google Drive has received, 2: number of parts in total. One part can hold many files. */
-            $statusLabel = sprintf(__('%1$d of %2$d parts sent', 'xerotact-shield-x-security'), (int) $result['upload_done'], max((int) $result['upload_done'], (int) ($result['upload_total'] ?? 0)));
+            $statusLabel = sprintf(__('%1$d of %2$d parts sent', 'xerotact-shield-x-security'), (int) $result['upload_done'], max((int) $result['upload_done'], (int) $result['upload_total']));
+            if ((int) ($result['upload_bytes'] ?? 0) > 0 && function_exists('size_format')) {
+                $statusLabel .= ' / ' . size_format((int) $result['upload_bytes']);
+            }
         } elseif ($status === 'failed') {
             $statusLabel = __('Failed', 'xerotact-shield-x-security');
             $scopeLabel = $message !== '' ? $message : __('Google Drive upload failed. The local restore point was retained.', 'xerotact-shield-x-security');
@@ -11917,6 +11922,13 @@ final class AdminPage
             }
 
             $this->assertCanSaveWithNonce($nonceAction, $nonce);
+        }
+
+        if ($ajax && $this->progressiveScanQueryText('shieldx_upload_status') === '1') {
+            // The page asks this while another request sends the files. It only reads.
+            $sent = BackupStorageManager::uploadProgress($restoreId);
+            $this->sendProgressiveScanJson(['ok' => true, 'status' => 'running',
+                'batches_label' => $sent['upload_total'] > 0 ? $this->restorePointGoogleUploadProgressPayload($sent, 'running')['batches_label'] : '']);
         }
 
         $this->prepareLongAdminAction();
@@ -25126,16 +25138,21 @@ final class AdminPage
      * @param array<int,mixed> $blocks
      * @return array<int,mixed>
      */
-    private function removeTemporaryIpBlocks(array $blocks, string $ip): array
+    private function removeTemporaryIpBlocks(array $blocks, string $ip, bool $withConnection = true): array
     {
         $clean = [];
+        // The firewall blocks an IPv6 address together with its /64. A /64 that the owner added is a separate decision.
+        $connection = $withConnection ? WafSettings::automaticBlockValue($ip) : '';
+        $connectionId = WafSettings::automaticBlockId($connection);
 
         foreach ($blocks as $block) {
             if (!is_array($block)) {
                 continue;
             }
 
-            if ((string) ($block['type'] ?? '') === 'ip' && trim((string) ($block['value'] ?? '')) === $ip) {
+            $value = trim((string) ($block['value'] ?? ''));
+            if ((string) ($block['type'] ?? '') === 'ip'
+                && ($value === $ip || ($connection !== '' && $value === $connection && (string) ($block['id'] ?? '') === $connectionId))) {
                 continue;
             }
 
@@ -25674,8 +25691,65 @@ final class AdminPage
             'method' => (string) ($request['method'] ?? ''),
             'uri' => (string) ($request['uri'] ?? ''),
             'proxy_headers_present' => $settings->hasProxyHeaders($request),
+            'unlisted_proxy' => $settings->unlistedProxy($request),
             'action' => 'current',
         ];
+    }
+
+    /**
+     * @param array<string,mixed> $current
+     * @param array<string,mixed> $proxy See WafSettings::unlistedProxy().
+     * @return array{trusted_proxy_header:string,trusted_proxy_cidrs:string}
+     */
+    private function postedTrustedProxy(array $current, array $proxy): array
+    {
+        $header = $this->postedText('trusted_proxy_header', (string) ($current['trusted_proxy_header'] ?? ''));
+        $ranges = $this->postedText('trusted_proxy_cidrs', $this->lineListValue($current['trusted_proxy_cidrs'] ?? []));
+        // This request itself must have come through Cloudflare. The button alone is not enough.
+        if ($this->postFlag('use_cloudflare_proxy') && !empty($proxy['cloudflare'])) {
+            $header = 'cf_connecting_ip';
+            $ranges .= "\n" . implode("\n", ClientIpResolver::CLOUDFLARE_RANGES);
+        }
+
+        return ['trusted_proxy_header' => $header, 'trusted_proxy_cidrs' => $ranges];
+    }
+
+    /**
+     * @param array<string,mixed> $proxy See WafSettings::unlistedProxy().
+     */
+    private function renderUnlistedProxyWarning(array $proxy): void
+    {
+        $header = ['cf_connecting_ip' => 'CF-Connecting-IP', 'x_real_ip' => 'X-Real-IP', 'x_forwarded_for' => 'X-Forwarded-For'][$proxy['header'] ?? ''] ?? '';
+        if ($header === '') {
+            return;
+        }
+        ?>
+        <section class="shieldx-alert shieldx-alert--warning">
+            <?php if (!empty($proxy['cloudflare'])) : ?>
+                <strong><?php echo esc_html__('SHIELD-X sees Cloudflare addresses instead of your visitors.', 'xerotact-shield-x-security'); ?></strong>
+                <span><?php
+                echo esc_html(sprintf(
+                    /* translators: %s: IP address. */
+                    __('Your own request arrived from %s, an address of Cloudflare. All visitors behind it share one request limit, one login lock and one block. Under Trusted Proxy Headers below, set Client IP header to CF-Connecting-IP and add the Cloudflare ranges to Trusted proxy CIDRs. The button does both.', 'xerotact-shield-x-security'),
+                    (string) $proxy['ip']
+                ));
+                ?></span>
+                <?php $this->renderDefaultSubmit('shieldx-waf-settings-form'); // This notice stands above the form. ?>
+                <button type="submit" form="shieldx-waf-settings-form" name="use_cloudflare_proxy" value="1" class="button"><?php echo esc_html__('Fill in for Cloudflare and save', 'xerotact-shield-x-security'); ?></button>
+            <?php else : ?>
+                <strong><?php echo esc_html__('SHIELD-X may see the address of a proxy instead of your visitors.', 'xerotact-shield-x-security'); ?></strong>
+                <span><?php
+                echo esc_html(sprintf(
+                    /* translators: 1: IP address, 2: name of an HTTP header, 3: list of IP addresses and ranges. */
+                    __('Your own request arrived from %1$s, but it names another visitor address. If %1$s is the CDN, load balancer or proxy in front of this website, all visitors behind it share one request limit, one login lock and one block. Then, under Trusted Proxy Headers below, set Client IP header to %2$s and add these to Trusted proxy CIDRs: %3$s. Add the other addresses of your provider too. Change nothing if the proxy belongs to your own internet connection.', 'xerotact-shield-x-security'),
+                    (string) $proxy['ip'],
+                    $header,
+                    implode(', ', (array) $proxy['ranges'])
+                ));
+                ?></span>
+            <?php endif; ?>
+        </section>
+        <?php
     }
 
     /**
@@ -25684,7 +25758,8 @@ final class AdminPage
     private function isCurrentWafClientIp(string $ip, array $currentClient = []): bool
     {
         $ip = trim($ip);
-        if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+        $range = strpos($ip, '/') !== false;
+        if (!$range && !filter_var($ip, FILTER_VALIDATE_IP)) {
             return false;
         }
 
@@ -25695,6 +25770,9 @@ final class AdminPage
         $currentIp = trim((string) ($currentClient['ip'] ?? ''));
         if (!filter_var($currentIp, FILTER_VALIDATE_IP)) {
             return false;
+        }
+        if ($range) {
+            return $this->wafIpEntryMatchesClientIp($ip, $currentIp);
         }
 
         if (function_exists('inet_pton')) {

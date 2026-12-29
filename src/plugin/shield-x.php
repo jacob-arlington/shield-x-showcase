@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Xerotact SHIELD-X Security
  * Description: Shared-hosting security with WAF logging, opt-in enforcement, malware scanning, login protection, hardening, backups, and audit tools.
- * Version: 2.9.0
+ * Version: 2.9.5
  * Plugin URI: https://xerotact.com/shield-x
  * Requires at least: 6.5
  * Requires PHP: 7.4
@@ -35,7 +35,7 @@ if (defined('SHIELDX_VERSION')) {
     return;
 }
 
-define('SHIELDX_VERSION', '2.9.0');
+define('SHIELDX_VERSION', '2.9.5');
 define('SHIELDX_PLUGIN_FILE', __FILE__);
 define('SHIELDX_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('SHIELDX_PLUGIN_URL', plugin_dir_url(__FILE__));

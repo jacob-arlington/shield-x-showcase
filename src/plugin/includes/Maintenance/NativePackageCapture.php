@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace ShieldX\Maintenance;
 
+use ShieldX\Scanner\ScheduledScanRunner;
 use ShieldX\Storage\FileStorage;
 use ShieldX\Storage\ResumableJobStore;
+use ShieldX\Support\BackgroundTime;
 use ShieldX\Support\CryptoBox;
 use ShieldX\Support\Json;
 use ShieldX\Support\PortableDigest;
@@ -20,6 +22,11 @@ defined('ABSPATH') || exit;
 final class NativePackageCapture
 {
     public const HOOK = 'shieldx_native_package_capture_step';
+    private const RUN_SECONDS = 20;
+    /** A scheduled scan is due in the same request. */
+    private const SHARED_RUN_SECONDS = 8;
+    /** An update waits up to five seconds for the package lock, so one slice must stay shorter. */
+    private const SLICE_SECONDS = 4.0;
     private const TYPE = 'native-package';
     // shortcut: bound re-seeking a directory until an indexed enumeration can resume larger single directories.
     private const CURSOR_ENTRIES = 4096;
@@ -194,38 +201,62 @@ final class NativePackageCapture
 
     public static function run(string $id, bool $interactive = false): void
     {
-        if (!self::validId($id)) {
+        if ($interactive) {
+            self::runSlice($id, true);
             return;
+        }
+        self::repeat(static function () use ($id): bool {
+            return self::runSlice($id, false);
+        }, BackgroundTime::slice(BackgroundTime::isDue(ScheduledScanRunner::HOOK) ? self::SHARED_RUN_SECONDS : self::RUN_SECONDS));
+    }
+
+    /**
+     * Repeat short slices for as long as one server job may work. A server with one job every five minutes would
+     * otherwise need hours. The pause lets an update that waits for the package lock go first.
+     */
+    private static function repeat(callable $slice, float $seconds): void
+    {
+        $stopAt = microtime(true) + $seconds;
+        while ($slice() && microtime(true) + self::SLICE_SECONDS <= $stopAt) {
+            usleep(200000);
+        }
+    }
+
+    /** @return bool Whether a saved ZIP still needs more work that can start now. */
+    private static function runSlice(string $id, bool $interactive): bool
+    {
+        if (!self::validId($id)) {
+            return false;
         }
         $service = self::fromWordPress();
         try {
             $service->directory($id);
             $state = $service->jobs->read(self::TYPE, $id);
         } catch (\RuntimeException $unavailable) {
-            return;
+            return false;
         }
         $zip = isset($state['zip']);
         if (!is_array($state) || ($state['status'] !== 'running' && !($zip && $state['status'] === 'completed'))
             || get_option($state['binding'], '') !== $id) {
-            return;
+            return false;
         }
         $settings = get_option(RestorePointSettings::OPTION_NAME, []);
         if (!$zip && !(new RestorePointSettings(is_array($settings) ? $settings : []))->enabled()) {
             $service->jobs->cancel(self::TYPE, $id, 'Automatic restore points were disabled while the package was being captured.');
             delete_option($state['binding']);
             wp_clear_scheduled_hook(self::HOOK, [$id]);
-            return;
+            return false;
         }
         // A process that is interrupted before its next checkpoint has another cron tick.
         self::schedule($id);
         try {
             $lock = PackageUpdateBackup::lock(ScopedLocalFile::stagingDirectory(), $state['scope']);
         } catch (\RuntimeException $busy) {
-            return;
+            return false;
         }
         try {
             $state = $service->jobs->read(self::TYPE, $id);
-            $end = microtime(true) + ($zip ? 4.0 : 1.25);
+            $end = microtime(true) + ($zip ? self::SLICE_SECONDS : 1.25);
             $limit = $zip ? 1024 : ($interactive || isset($state['overlay']) ? 192 : 16);
             for ($step = 0; $step < $limit && microtime(true) < $end && ($state['status'] ?? '') === 'running'; $step++) {
                 $state = $service->advance($state);
@@ -245,7 +276,10 @@ final class NativePackageCapture
         $status = $service->status($id)['status'] ?? '';
         if ($status !== 'running' && !($zip && $status === 'completed' && get_option($state['binding'], '') === $id)) {
             wp_clear_scheduled_hook(self::HOOK, [$id]);
+            return false;
         }
+
+        return $zip;
     }
 
     public function discardCoreCandidate(string $id): bool

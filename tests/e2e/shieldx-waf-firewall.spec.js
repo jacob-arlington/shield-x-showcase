@@ -762,9 +762,25 @@ test.describe('SHIELD-X firewall WAF', () => {
     expect(probe(sqlRule, marker)).toBe('403');
     assertRuleLogged(sqlRule.id, marker, 'waf.block');
 
-    const secondMarker = `sx-e2e-temporary-followup-${Date.now()}`;
-    const cleanPath = `/?sx_waf_marker=${encodeURIComponent(secondMarker)}&sx_waf_clean=1`;
-    expect(curlProbe(cleanPath)).toBe('403');
+    // Docker sends these probes from a private address. Many visitors can share one, so only the attack itself is refused.
+    const cleanPath = name => `/?sx_waf_marker=${encodeURIComponent(`sx-e2e-temporary-${name}-${Date.now()}`)}&sx_waf_clean=1`;
+    expect(curlProbe(cleanPath('shared'))).toBe('200');
+
+    // A visitor with a public address is blocked with every following request, and nobody else is.
+    configureWaf({
+      mode: 'temporary',
+      temporaryMinutes: 1,
+      ruleActions: { [sqlRule.id]: 'block' },
+      extra: { trusted_proxy_header: 'cf_connecting_ip', trusted_proxy_cidrs: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'] },
+    });
+    const attacker = { headers: { 'CF-Connecting-IP': '203.0.113.77' } };
+    const neighbour = { headers: { 'CF-Connecting-IP': '203.0.113.78' } };
+    expect(curlProbe(cleanPath('before'), attacker)).toBe('200');
+    marker = `sx-e2e-temporary-public-${Date.now()}`;
+    expect(probe({ ...sqlRule, headers: { ...sqlRule.headers, ...attacker.headers } }, marker)).toBe('403');
+    assertRuleLogged(sqlRule.id, marker, 'waf.block');
+    expect(curlProbe(cleanPath('followup'), attacker)).toBe('403');
+    expect(curlProbe(cleanPath('neighbour'), neighbour)).toBe('200');
   });
 
   test('security regression probes retain raw data, inspect PHP PATH_INFO, and report budget exhaustion', async () => {

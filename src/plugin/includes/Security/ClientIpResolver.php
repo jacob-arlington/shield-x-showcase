@@ -22,6 +22,26 @@ final class ClientIpResolver
         self::HEADER_X_FORWARDED_FOR => 'HTTP_X_FORWARDED_FOR',
     ];
 
+    /** The addresses Cloudflare publishes at https://www.cloudflare.com/ips/. They are never trusted without the owner's choice. */
+    public const CLOUDFLARE_RANGES = [
+        '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18', '108.162.192.0/18',
+        '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+        '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+        '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+    ];
+
+    /** @param array<int,string> $ranges */
+    public static function ipInRanges(string $ip, array $ranges): bool
+    {
+        foreach ($ranges as $range) {
+            if ($ip === $range || (strpos($range, '/') !== false && self::ipInCidr($ip, $range))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
      * @param array<string,mixed> $server
      */

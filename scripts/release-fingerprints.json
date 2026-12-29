@@ -1,10 +1,10 @@
 {
     "schema":  1,
-    "generated_at":  "2026-12-28T16:05:22.2426162Z",
+    "generated_at":  "2026-12-29T15:25:28.2378230Z",
     "products":  {
                      "shield-x":  {
-                                      "version":  "2.9.0",
-                                      "fingerprint":  "229ed8629bc44afe96014c2a0c1474da96744a3f76dea73cd027705bcff0b576"
+                                      "version":  "2.9.5",
+                                      "fingerprint":  "ed941d5c73d122e36bfd83d3b69bc0d9d39a9c40d674fad5aa26bb0c128b8910"
                                   },
                      "shieldx-ai":  {
                                         "version":  "1.0.80",
@@ -40,7 +40,7 @@
                                          }
                  },
     "update_server":  {
-                          "build":  "20261228.1",
-                          "fingerprint":  "92ee8805bc10bfb363d8fe74e586fa81b3453c289331ca6f3a021e13200ba795"
+                          "build":  "20261229.1",
+                          "fingerprint":  "0dcbcccfec17b29f0c27a2031da2115bfa90b2d9048a37edacb3a0de03f4ba0b"
                       }
 }

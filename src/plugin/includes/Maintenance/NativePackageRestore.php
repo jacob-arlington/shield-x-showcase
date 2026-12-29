@@ -74,7 +74,7 @@ final class NativePackageRestore
             throw new \RuntimeException('The package restore does not match an authenticated backup.');
         }
         $storage = ScopedLocalFile::stagingDirectory();
-        $lock = PackageUpdateBackup::lock($storage, $reference['scope']);
+        $lock = PackageUpdateBackup::lock($storage, $reference['scope'], 5000);
         $directory = $storage . '/restore-package-' . $restoreId;
         try {
             $base = PackageUpdateBackup::base($reference['scope']);

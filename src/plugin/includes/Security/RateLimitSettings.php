@@ -27,6 +27,7 @@ final class RateLimitSettings
         'password_reset',
         'comment_submission',
         'search',
+        'shop_checkout',
     ];
 
     /**

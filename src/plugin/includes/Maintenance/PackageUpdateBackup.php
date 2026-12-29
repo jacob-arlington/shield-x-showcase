@@ -54,9 +54,8 @@ final class PackageUpdateBackup
             'label' => $type . '/' . ($item ?? $new), 'action' => $install ? 'install' : 'update',
         ];
         $storage = ScopedLocalFile::stagingDirectory();
-        // The preceding ZIP verifier can hold the shared plugins lock for a four-second slice.
-        // Only plugin update preparation waits. Workers and restores still fail fast.
-        $lock = self::lock($storage, $context, $type === 'plugin' && !$install ? 5000 : 0);
+        // The preceding ZIP verifier can hold the shared package lock for a four-second slice.
+        $lock = self::lock($storage, $context, 5000);
         try {
             // A different updater may have replaced files while we waited.
             clearstatcache(true);

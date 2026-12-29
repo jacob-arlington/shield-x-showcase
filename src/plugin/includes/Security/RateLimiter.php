@@ -7,6 +7,7 @@ namespace ShieldX\Security;
 defined('ABSPATH') || exit;
 
 use ShieldX\Storage\FileStorage;
+use ShieldX\Support\Json;
 use ShieldX\Support\RequestPath;
 
 // phpcs:disable WordPress.WP.AlternativeFunctions.file_system_operations_fopen,WordPress.WP.AlternativeFunctions.file_system_operations_fwrite,WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Request-time rate limiter uses APCu when available and locked local state files as a shared-hosting fallback.
@@ -36,6 +37,11 @@ final class RateLimiter
     private const FALLBACK_LOCK_TTL_SECONDS = 5;
     private const FALLBACK_LOCK_RETRIES = 5;
     private const FALLBACK_LOCK_WAIT_MICROSECONDS = 10000;
+    // Buckets that use the limits of the search profile or the general limits.
+    private const DERIVED_BUCKETS = ['rest_search', 'options'];
+    private const SHOP_ORDER_ROUTE = '~^/wc/store(?:/v1)?/(?:checkout(?:/\d+)?|cart/(?:apply-coupon|coupons))/?$~';
+    /** WooCommerce and WordPress refuse a batch with more entries as a whole. */
+    private const MAX_BATCH_ENTRIES = 25;
     private const SENSITIVE_PROFILES = ['login_post', 'xmlrpc_post', 'rest_user_enumeration', 'password_reset', 'comment_submission'];
 
     /** @var FileStorage */
@@ -60,13 +66,18 @@ final class RateLimiter
      */
     public function assessRequest(array $request): array
     {
-        $profile = self::endpointProfileForRequest($request);
-        $profileSettings = $profile !== '' ? $this->settings->endpointProfile($profile) : [];
-        if ($profile === 'password_reset' && empty($profileSettings['enabled'])) {
-            $profile = 'login_post';
+        $options = self::isOptionsRequest($request);
+        $profile = '';
+        $profileSettings = [];
+        // The first enabled profile counts. A password reset without its own profile counts as a login.
+        $profiles = $options ? [] : self::endpointProfilesForRequest($request);
+        foreach ($profiles as $profile) {
             $profileSettings = $this->settings->endpointProfile($profile);
+            if ($profileSettings['enabled']) {
+                break;
+            }
         }
-        $endpointEnabled = $profile !== '' && !empty($profileSettings['enabled']);
+        $endpointEnabled = !empty($profileSettings['enabled']);
         $bucket = $endpointEnabled ? $profile : 'global';
         $configuration = $endpointEnabled ? $profileSettings : [
             'enabled' => $this->settings->requestRateEnabled(),
@@ -77,13 +88,28 @@ final class RateLimiter
             'burst_window_seconds' => $this->settings->burstWindowSeconds(),
         ];
 
+        if ($options) {
+            // A browser asks before each request to another site. These questions must not use up the limit of the requests.
+            $bucket = 'options';
+            $configuration['limit'] *= 2;
+            $configuration['burst_limit'] *= 2;
+        } elseif ($endpointEnabled && $profile === 'search' && self::isRestSearch($request)) {
+            // A search box can ask once per typed letter.
+            $bucket = 'rest_search';
+            $configuration['limit'] *= 3;
+            $configuration['burst_limit'] *= 3;
+        }
+
         $ip = self::normalizeIp((string) ($request['ip'] ?? 'unknown'));
         // Without a client address, never pool unrelated page views. Keep a separate
         // counter per sensitive endpoint, using its configured or inherited limits.
-        if ($ip === 'unknown' && in_array($profile, self::SENSITIVE_PROFILES, true)) {
-            $bucket = $profile;
+        $sensitive = array_values(array_intersect($endpointEnabled ? [$profile] : $profiles, self::SENSITIVE_PROFILES));
+        if ($ip === 'unknown' && $sensitive !== []) {
+            $bucket = in_array('login_post', $sensitive, true) ? 'login_post' : $sensitive[0];
         }
-        $result = $this->assessBucket($request, $bucket, $configuration, $ip);
+        // One batch can hold many orders and coupons. Each of them counts.
+        $weight = $bucket === 'shop_checkout' ? max(1, self::batchedShopOrders($request)) : 1;
+        $result = $this->assessBucket($request, $bucket, $configuration, $ip, $weight);
 
         return $this->applyStorageFailurePolicy($result, $profile, $endpointEnabled);
     }
@@ -121,7 +147,7 @@ final class RateLimiter
      * @param array<string,mixed> $configuration
      * @return array<string,mixed>
      */
-    private function assessBucket(array $request, string $profile, array $configuration, string $ip): array
+    private function assessBucket(array $request, string $profile, array $configuration, string $ip, int $weight = 1): array
     {
         $enabled = !empty($configuration['enabled']);
         $mode = (string) ($configuration['mode'] ?? 'log_only');
@@ -170,7 +196,7 @@ final class RateLimiter
             ? hash('sha256', $ip)
             : hash('sha256', $ip . '|' . $profile);
 
-        return $this->withState(function (array &$state, bool $writable) use ($base, $ip, $key, $now, $mode, $limit, $windowSeconds, $burstLimit, $burstWindowSeconds, $profile, $refresh, $cartLimit): array {
+        return $this->withState(function (array &$state, bool $writable) use ($base, $ip, $key, $now, $mode, $limit, $windowSeconds, $burstLimit, $burstWindowSeconds, $profile, $refresh, $cartLimit, $weight): array {
             $this->maybePruneState($state, $now);
             $this->pruneRequestClient($state, $key, $now);
 
@@ -191,19 +217,19 @@ final class RateLimiter
             $currentEvents = $currentEventState['events'];
             $currentWindowEvents = self::pruneTimestamps($currentEvents, $now - $windowSeconds);
             $currentBurstEvents = self::pruneTimestamps($currentEvents, $now - $burstWindowSeconds);
-            $alreadyWindowLimited = $otherCount + count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'] >= $limit;
-            $alreadyBurstLimited = count($currentBurstEvents) + (int) $currentEventState['burst_overflow_count'] >= $burstLimit;
+            $alreadyWindowLimited = $otherCount + count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'] + $weight > $limit;
+            $alreadyBurstLimited = count($currentBurstEvents) + (int) $currentEventState['burst_overflow_count'] + $weight > $burstLimit;
             $refreshCount = count($currentWindowEvents) + (int) $currentEventState['request_overflow_count'];
             $alreadyCartLimited = $cartLimit > 0 && $refreshCount >= $cartLimit;
             $eventState = ($alreadyWindowLimited || $alreadyBurstLimited || $alreadyCartLimited)
                 ? $currentEventState
-                : $this->requestEventState($active, $now, true);
+                : $this->requestEventState($active, $now, true, $weight);
             $events = $eventState['events'];
 
             $windowEvents = self::pruneTimestamps($events, $now - $windowSeconds);
             $burstEvents = self::pruneTimestamps($events, $now - $burstWindowSeconds);
-            $count = $otherCount + count($windowEvents) + (int) $eventState['request_overflow_count'] + ($alreadyWindowLimited ? 1 : 0);
-            $burstCount = count($burstEvents) + (int) $eventState['burst_overflow_count'] + ($alreadyBurstLimited ? 1 : 0);
+            $count = $otherCount + count($windowEvents) + (int) $eventState['request_overflow_count'] + ($alreadyWindowLimited ? $weight : 0);
+            $burstCount = count($burstEvents) + (int) $eventState['burst_overflow_count'] + ($alreadyBurstLimited ? $weight : 0);
             $limited = $alreadyWindowLimited || $alreadyBurstLimited || $alreadyCartLimited || $count > $limit || $burstCount > $burstLimit;
             $reason = '';
             $retryAfter = 0;
@@ -227,6 +253,15 @@ final class RateLimiter
                     $windowSeconds,
                     $now
                 ));
+            }
+
+            if ($limited && $weight > 1) {
+                // A batch needs room for all its entries, not only for one.
+                $retryAfter = max(
+                    $retryAfter,
+                    $burstCount > $burstLimit ? self::secondsUntilExpired($eventState['burst_overflow_buckets'], $burstEvents, $burstCount - $burstLimit, $burstWindowSeconds, $now) : 0,
+                    $count > $limit ? self::secondsUntilExpired($eventState['request_overflow_buckets'], $windowEvents, $count - $limit, $windowSeconds, $now) : 0
+                );
             }
 
             if ($alreadyCartLimited) {
@@ -396,7 +431,7 @@ final class RateLimiter
 
         $requestStateRemoved = 0;
         $requestKeys = [hash('sha256', $ip)];
-        foreach (RateLimitSettings::ENDPOINT_PROFILES as $profile) {
+        foreach (array_merge(RateLimitSettings::ENDPOINT_PROFILES, self::DERIVED_BUCKETS) as $profile) {
             $requestKeys[] = hash('sha256', $ip . '|' . $profile);
         }
 
@@ -539,6 +574,15 @@ final class RateLimiter
      */
     public static function endpointProfileForRequest(array $request): string
     {
+        return self::endpointProfilesForRequest($request)[0] ?? '';
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @return array<int,string>
+     */
+    private static function endpointProfilesForRequest(array $request): array
+    {
         $method = strtoupper((string) ($request['method'] ?? 'GET'));
         $uri = (string) ($request['uri'] ?? '');
         $paths = RequestPath::scriptPaths($uri !== '' ? $uri : self::requestPath($request, $uri), (string) ($request['script'] ?? ''));
@@ -553,27 +597,275 @@ final class RateLimiter
 
         if ($method === 'POST' && preg_grep('~/wp-login\.php$~', $paths) !== []) {
             if (in_array(self::requestActionName($request, $query), ['lostpassword', 'retrievepassword', 'resetpass', 'rp'], true)) {
-                return 'password_reset';
+                return ['password_reset', 'login_post'];
             }
-            return 'login_post';
+            return ['login_post'];
         }
-        if ($method === 'POST' && preg_grep('~/xmlrpc\.php$~', $paths) !== []) {
-            return 'xmlrpc_post';
-        }
-        $restRoute = isset($queryValues['rest_route']) && is_scalar($queryValues['rest_route'])
-            ? strtolower((string) $queryValues['rest_route'])
-            : '';
-        if (preg_grep('~/wp-json/wp/v2/users(?:/|$)~', $paths) !== [] || preg_match('~^/?wp/v2/users(?:/|$)~', $restRoute) === 1) {
-            return 'rest_user_enumeration';
-        }
-        if ($method === 'POST' && preg_grep('~/wp-comments-post\.php$~', $paths) !== []) {
-            return 'comment_submission';
-        }
-        if ($method === 'GET' && isset($queryValues['s']) && is_scalar($queryValues['s']) && trim((string) $queryValues['s']) !== '') {
-            return 'search';
+        if ($method === 'POST' && preg_grep('~/wp-signup\.php$~', $paths) !== []) {
+            return ['login_post'];
         }
 
-        return '';
+        $routes = self::restRoutes($request, $paths, $queryValues);
+        $profiles = [];
+        if ($method === 'POST' && preg_grep('~/xmlrpc\.php$~', $paths) !== []) {
+            $profiles = ['xmlrpc_post'];
+        } elseif (preg_grep('~/wp-json/wp/v2/users(?:/|$)~', $paths) !== [] || preg_grep('~^/wp/v2/users(?:/|$)~', $routes) !== []) {
+            $profiles = ['rest_user_enumeration'];
+        } elseif ($method === 'POST' && preg_grep('~/wp-comments-post\.php$~', $paths) !== []) {
+            $profiles = ['comment_submission'];
+        } elseif ($routes !== []) {
+            $profiles = self::restProfiles($request, $routes, $queryValues, $method);
+        }
+
+        // Plugins read their forms before WordPress looks at the route, so a route in a field or in the query does not stop a
+        // login. Only the plain REST address does, and apps create users there with the same field names.
+        $prefix = function_exists('rest_get_url_prefix') ? trim((string) rest_get_url_prefix(), '/') : 'wp-json';
+        $rest = preg_grep('~^/wp-json/~', $paths) !== [] && strpos(explode('?', $uri, 2)[0], '/' . $prefix . '/') !== false;
+        $fields = $method === 'POST' && !$rest ? self::formFields($request) : [];
+        if ($fields !== []) {
+            // Logins count first and orders last, so that added order fields do not give a login or comment the higher limit.
+            $profiles = array_merge(
+                self::loginFormProfiles($request, $fields, $paths, $query),
+                $profiles,
+                self::isShopForm($request, $fields, $paths, $query, $queryValues) ? ['shop_checkout'] : []
+            );
+        }
+        if ($profiles !== [] || $routes !== []) {
+            return $profiles;
+        }
+
+        $term = self::textValue($queryValues, 's');
+        if ($term === '' && preg_grep('~^/wp-admin/|\.php$~', array_diff($paths, ['/index.php'])) === []) {
+            $term = self::textValue($fields, 's');
+        }
+        $base = isset($GLOBALS['wp_rewrite']->search_base) && is_string($GLOBALS['wp_rewrite']->search_base) ? strtolower(trim($GLOBALS['wp_rewrite']->search_base, '/')) : 'search';
+        if (in_array($method, ['GET', 'HEAD', 'POST'], true)
+            && ($term !== '' || ($base !== '' && preg_grep('~^/' . preg_quote($base, '~') . '/[^/]~', $paths) !== []))) {
+            return ['search'];
+        }
+
+        return [];
+    }
+
+    /**
+     * The REST routes this address can name. WordPress reads a route from the address, the query or a posted field.
+     *
+     * @param array<string,mixed> $request
+     * @param array<int,string> $paths
+     * @param array<int|string,mixed> $query
+     * @return array<int,string>
+     */
+    private static function restRoutes(array $request, array $paths, array $query): array
+    {
+        $routes = [];
+        foreach ($paths as $path) {
+            if (strpos($path, '/wp-json/') === 0) {
+                $routes[] = substr($path, strlen('/wp-json'));
+            }
+        }
+        foreach ([self::textValue($query, 'rest_route'), self::textValue($request, 'posted_rest_route')] as $route) {
+            if ($route !== '') {
+                $routes[] = '/' . ltrim(strtolower($route), '/');
+            }
+        }
+
+        return $routes;
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @param array<int,string> $routes
+     * @param array<int|string,mixed> $query
+     * @return array<int,string>
+     */
+    private static function restProfiles(array $request, array $routes, array $query, string $method): array
+    {
+        $method = self::methodOverride($request, $query) ?: $method;
+        if ($method === 'POST') {
+            if (preg_grep('~^/(?:jwt-auth/v1/token|simple-jwt-login/v1/auth|aam/v[12]/authenticate|api-bearer-auth/v1/login)/?$~', $routes) !== []) {
+                return ['login_post'];
+            }
+            if (preg_grep('~^/wp/v2/comments/?$~', $routes) !== []) {
+                return ['comment_submission'];
+            }
+            // Before version 11.3.1 WooCommerce also accepted its routes in the batch of WordPress.
+            if (preg_grep(self::SHOP_ORDER_ROUTE, $routes) !== []
+                || (preg_grep('~^/(?:wc/store(?:/v1)?/batch|batch/v1)/?$~', $routes) !== [] && self::batchedShopOrders($request) > 0)) {
+                return ['shop_checkout'];
+            }
+        }
+        // Editors look up links, pictures and categories while they type.
+        if (in_array($method, ['GET', 'HEAD'], true) && self::textValue($query, 'search') !== '' && empty($request['signed_in_editor'])) {
+            return ['search'];
+        }
+
+        return [];
+    }
+
+    /**
+     * How many orders and coupons a REST batch holds. WordPress takes the list from the JSON body, the form fields or the
+     * address, and reads each path like a web address, so a host or a query can stand around the route.
+     *
+     * @param array<string,mixed> $request
+     */
+    private static function batchedShopOrders(array $request): int
+    {
+        $body = self::textValue($request, 'body');
+        $json = Json::decodeArrayRaw($body);
+        $orders = 0;
+        foreach ([$json ?? [], self::formFields($request), self::requestQueryValues($request)] as $source) {
+            $found = 0;
+            foreach (is_array($source['requests'] ?? null) ? array_slice($source['requests'], 0, self::MAX_BATCH_ENTRIES) : [] as $entry) {
+                if (!is_array($entry) || !is_string($entry['path'] ?? null) || !is_string($entry['method'] ?? 'POST') || strtoupper($entry['method'] ?? 'POST') !== 'POST') {
+                    continue;
+                }
+                $path = wp_parse_url($entry['path'], PHP_URL_PATH);
+                $found += is_string($path) && preg_match(self::SHOP_ORDER_ROUTE, RequestPath::clean($path)) === 1 ? 1 : 0;
+            }
+            $orders = max($orders, $found);
+        }
+
+        if ($json === null && !empty($request['body_truncated']) && !isset($request['posted_fields'])) {
+            // Only the start of a very long body is read. The rest can hold a full list of orders.
+            return self::MAX_BATCH_ENTRIES;
+        }
+
+        // A cut or broken JSON text has no list to count.
+        return $orders === 0 && $json === null && preg_match('~apply-coupon|cart\\\\?/coupons~i', $body) === 1 ? 1 : $orders;
+    }
+
+    /**
+     * Logins and password resets that a plugin or theme accepts on its own pages. The form fields show them, because the owner
+     * chooses the addresses.
+     *
+     * @param array<string,mixed> $request
+     * @param array<int|string,mixed> $fields
+     * @param array<int,string> $paths
+     * @return array<int,string>
+     */
+    private static function loginFormProfiles(array $request, array $fields, array $paths, string $query): array
+    {
+        $action = self::formAction($request, $fields, $paths, $query);
+        if ($action === null) {
+            return [];
+        }
+        if (self::textValue($fields, 'wc_reset_password') !== '' || preg_match('~(?:lost|forgot|reset|retrieve)[_-]?pass~', $action) === 1) {
+            return ['password_reset', 'login_post'];
+        }
+
+        $user = $password = false;
+        foreach ($fields as $name => $value) {
+            // Ultimate Member adds the number of the form to the field names.
+            $name = (string) preg_replace('~-\d+$~', '', strtolower((string) $name));
+            $user = $user || in_array($name, ['username', 'user', 'log', 'user_login', 'email', 'user_email'], true);
+            $password = $password || in_array($name, ['password', 'pwd', 'pass', 'user_pass', 'user_password'], true);
+        }
+
+        return ($user && $password) || isset($fields['woocommerce-register-nonce']) ? ['login_post'] : [];
+    }
+
+    /**
+     * An order or a coupon that WooCommerce accepts outside its REST addresses.
+     *
+     * @param array<string,mixed> $request
+     * @param array<int|string,mixed> $fields
+     * @param array<int,string> $paths
+     * @param array<int|string,mixed> $queryValues
+     */
+    private static function isShopForm(array $request, array $fields, array $paths, string $query, array $queryValues): bool
+    {
+        $action = self::formAction($request, $fields, $paths, $query);
+        if ($action === null) {
+            return false;
+        }
+
+        // WooCommerce cleans the name of the action in the same way before it runs it.
+        return in_array(sanitize_text_field(self::textValue($queryValues, 'wc-ajax')), ['checkout', 'apply_coupon'], true)
+            || in_array($action, ['woocommerce_checkout', 'woocommerce_apply_coupon'], true)
+            || array_intersect_key($fields, ['woocommerce-process-checkout-nonce' => 1, 'woocommerce_checkout_place_order' => 1, 'woocommerce_pay' => 1]) !== []
+            || (self::textValue($fields, 'apply_coupon') !== '' && self::textValue($fields, 'coupon_code') !== '');
+    }
+
+    /**
+     * The AJAX action of a form, an empty text for a form on a page, and null for a form in the dashboard.
+     *
+     * @param array<string,mixed> $request
+     * @param array<int|string,mixed> $fields
+     * @param array<int,string> $paths
+     */
+    private static function formAction(array $request, array $fields, array $paths, string $query): ?string
+    {
+        // The dashboard is a file that runs. An address that only contains the folder name is an ordinary page.
+        $script = strtolower(self::textValue($request, 'script'));
+        $files = $script !== '' ? [$script] : $paths;
+        if (preg_grep('~/wp-admin/admin-ajax\.php$~', $files) !== []) {
+            return strtolower(self::textValue($fields, 'action')) ?: self::requestActionName($request, $query);
+        }
+
+        return preg_grep('~/wp-admin/~', $files) !== [] ? null : '';
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @return array<int|string,mixed>
+     */
+    private static function formFields(array $request): array
+    {
+        if (isset($request['posted_fields']) && is_array($request['posted_fields'])) {
+            return $request['posted_fields'];
+        }
+        $fields = [];
+        if (stripos(self::textValue($request, 'content_type'), 'application/x-www-form-urlencoded') !== false) {
+            parse_str(self::textValue($request, 'body'), $fields);
+        }
+
+        return $fields;
+    }
+
+    /** @param array<int|string,mixed> $values */
+    private static function textValue(array $values, string $name): string
+    {
+        return isset($values[$name]) && is_scalar($values[$name]) ? trim((string) $values[$name]) : '';
+    }
+
+    /**
+     * WordPress lets a REST request name another method than the one it was sent with.
+     *
+     * @param array<string,mixed> $request
+     * @param array<int|string,mixed> $query
+     */
+    private static function methodOverride(array $request, array $query): string
+    {
+        $headers = isset($request['headers']) && is_array($request['headers']) ? $request['headers'] : [];
+
+        return strtoupper(self::textValue($query, '_method') ?: self::textValue($headers, 'x-http-method-override'));
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function isRestSearch(array $request): bool
+    {
+        $query = self::requestQueryValues($request);
+
+        return self::restRoutes($request, RequestPath::cleanPaths((string) ($request['uri'] ?? '')), $query) !== [];
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function isOptionsRequest(array $request): bool
+    {
+        return strtoupper((string) ($request['method'] ?? '')) === 'OPTIONS'
+            && self::methodOverride($request, self::requestQueryValues($request)) === '';
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @return array<int|string,mixed>
+     */
+    private static function requestQueryValues(array $request): array
+    {
+        $values = [];
+        parse_str(self::textValue($request, 'query_string') ?: self::queryString((string) ($request['uri'] ?? '')), $values);
+
+        return $values;
     }
 
     /**
@@ -582,10 +874,6 @@ final class RateLimiter
     public static function isSkippedRequest(array $request): bool
     {
         $method = strtoupper((string) ($request['method'] ?? ''));
-        if ($method === 'OPTIONS') {
-            return true;
-        }
-
         $uri = (string) ($request['uri'] ?? '');
         $query = isset($request['query_string']) && is_scalar($request['query_string'])
             ? (string) $request['query_string']
@@ -596,7 +884,8 @@ final class RateLimiter
 
         $path = self::requestPath($request, $uri);
         // The server decodes an address only once. Decoding it twice here would skip the limit for another page.
-        $path = str_replace('\\', '/', strtolower(rawurldecode($path !== '' ? $path : $uri)));
+        $decoded = rawurldecode($path !== '' ? $path : $uri);
+        $path = str_replace('\\', '/', strtolower($decoded));
         $script = (string) ($request['script'] ?? '');
 
         if (in_array($path, [RequestPath::adminEndpointPath('admin-ajax.php'), RequestPath::adminEndpointPath('admin-post.php')], true)) {
@@ -606,13 +895,18 @@ final class RateLimiter
             }
         }
 
+        // With a query, another method or another spelling WordPress builds a full page for this address.
+        if ($decoded === '/robots.txt' && $query === '' && in_array($method, ['', 'GET', 'HEAD'], true)
+            && ($script === '' || $script === $path || basename($script) === 'index.php')) {
+            return true;
+        }
+
         $skipExact = [
-            '/robots.txt',
             '/wp-admin/load-styles.php',
             '/wp-admin/load-scripts.php',
         ];
 
-        if ((in_array($path, $skipExact, true) && ($script === '' || $script === $path || ($path === '/robots.txt' && basename($script) === 'index.php'))) || \ShieldX\Core\Plugin::isVerifiedCronSpawn($request)) {
+        if ((in_array($path, $skipExact, true) && ($script === '' || $script === $path)) || \ShieldX\Core\Plugin::isVerifiedCronSpawn($request)) {
             return true;
         }
 
@@ -922,6 +1216,19 @@ final class RateLimiter
         $scope = in_array($scope, ['requests', 'logins'], true) ? $scope : 'global';
         $this->logDegradedState($scope, $reason);
         $shieldxStateKey = $this->fallbackStateKey($scope, $shardKey);
+
+        // One stored row is always complete. A visitor who is already over the limit or locked out usually changes nothing,
+        // so the refusal needs no lock and no write. A login that is still allowed needs the lock: it shows that the next
+        // failure can be stored.
+        $seen = $this->fallbackState($shieldxStateKey);
+        if ($scope === 'logins' ? $seen['logins'] !== [] : !empty($seen['requests'][$shardKey]['last_limited_at'])) {
+            $state = $seen;
+            $result = $callback($state, true);
+            if (($scope !== 'logins' || (is_array($result) && !empty($result['locked']))) && self::compactState($state) === $seen) {
+                return $result;
+            }
+        }
+
         $lockKey = $this->fallbackLockKey($scope, $shardKey);
         $lockToken = $this->acquireFallbackLock($lockKey);
 
@@ -933,10 +1240,12 @@ final class RateLimiter
         }
 
         try {
+            $this->forgetFallbackCopy($shieldxStateKey);
             $state = $this->fallbackState($shieldxStateKey);
             $before = self::stateFingerprint($state);
             $result = $callback($state, true);
             $this->capState($state, $scope, $shardKey);
+            $state = self::compactState($state);
 
             if (self::stateFingerprint($state) !== $before && (!function_exists('set_transient') || !set_transient($shieldxStateKey, $state, self::FALLBACK_STATE_TTL_SECONDS))) {
                 if (is_array($result)) {
@@ -977,7 +1286,51 @@ final class RateLimiter
             return self::emptyState();
         }
 
-        return self::stateFromValue(get_transient($key));
+        return self::compactState(self::stateFromValue(get_transient($key)));
+    }
+
+    /**
+     * Leave out the empty values of each visitor. Every reader uses the same defaults, and the row is less than half as large.
+     *
+     * @param RateLimitState $state
+     * @return RateLimitState
+     */
+    private static function compactState(array $state): array
+    {
+        foreach ($state['requests'] as $key => $client) {
+            if (is_array($client)) {
+                $state['requests'][$key] = array_filter($client, static function ($value): bool {
+                    return !in_array($value, [0, '', [], 'global'], true);
+                });
+            }
+        }
+
+        return $state;
+    }
+
+    /** WordPress keeps what this request read earlier. Under the lock only the stored row counts. */
+    private function forgetFallbackCopy(string $key): void
+    {
+        if (function_exists('wp_using_ext_object_cache') && wp_using_ext_object_cache()) {
+            wp_cache_get($key, 'transient', true);
+        } else {
+            self::forgetOptionCopy('_transient_' . $key);
+            self::forgetOptionCopy('_transient_timeout_' . $key);
+        }
+    }
+
+    /** WordPress also remembers which options do not exist. Another worker can have added this one since then. */
+    private static function forgetOptionCopy(string $name): void
+    {
+        if (!function_exists('wp_cache_delete')) {
+            return;
+        }
+        wp_cache_delete($name, 'options');
+        $missing = wp_cache_get('notoptions', 'options', true);
+        if (is_array($missing) && isset($missing[$name])) {
+            unset($missing[$name]);
+            wp_cache_set('notoptions', $missing, 'options');
+        }
     }
 
     private function fallbackStateKey(string $scope, string $shardKey): string
@@ -1003,6 +1356,8 @@ final class RateLimiter
         $token = hash('sha256', $key . '|' . microtime(true) . '|' . (string) wp_rand());
 
         for ($attempt = 0; $attempt < self::FALLBACK_LOCK_RETRIES; $attempt++) {
+            // Without this, add_option() trusts an old copy and can replace the lock of another worker.
+            self::forgetOptionCopy($key);
             $lock = [
                 'token' => $token,
                 'until' => time() + self::FALLBACK_LOCK_TTL_SECONDS,
@@ -1252,6 +1607,7 @@ final class RateLimiter
     private function requestWindows(array $client): array
     {
         $profile = $client['profile'] ?? 'global';
+        $profile = $profile === 'rest_search' ? 'search' : $profile;
         if (is_string($profile) && $profile !== 'global') {
             $settings = $this->settings->endpointProfile($profile);
             if ($settings['enabled']) {
@@ -1271,7 +1627,7 @@ final class RateLimiter
      * @param array<string,mixed> $client
      * @return array{events:array<int,int>,request_overflow_count:int,request_overflow_until:int,request_overflow_buckets:array<int,int>,burst_overflow_count:int,burst_overflow_until:int,burst_overflow_buckets:array<int,int>}
      */
-    private function requestEventState(array $client, int $now, bool $append): array
+    private function requestEventState(array $client, int $now, bool $append, int $weight = 1): array
     {
         [$requestWindow, $burstWindow] = $this->requestWindows($client);
         $retentionWindow = max($requestWindow, $burstWindow);
@@ -1283,7 +1639,7 @@ final class RateLimiter
         $burstOverflow = self::requestOverflowState($client, 'burst', $burstWindow, $now);
 
         if ($append) {
-            $events[] = $now;
+            array_push($events, ...array_fill(0, $weight, $now));
             sort($events, SORT_NUMERIC);
         }
 

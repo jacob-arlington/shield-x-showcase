@@ -1837,6 +1837,35 @@ namespace ShieldX\Tests {
             self::assertSame([], $this->drive->deleted);
         }
 
+        /** The page shows what is sent while the request that sends it still runs. */
+        public function testARunningUploadSavesWhatItHasSent(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $point = $this->partsPoint($storage, $this->pointId('a'));
+            $manager = $this->driveManager($storage);
+            $clock = new \ReflectionProperty(BackupStorageManager::class, 'reportedAt');
+            if (PHP_VERSION_ID < 80100) {
+                $clock->setAccessible(true);
+            }
+            $seen = [];
+            $this->drive->fail = function (string $method) use (&$seen, $clock, $manager) {
+                if ($method === 'PUT') {
+                    $seen[] = BackupStorageManager::uploadProgress($this->pointId('a'));
+                    $clock->setValue($manager, 0.0); // As if a second went by.
+                }
+                return null;
+            };
+            self::assertSame('uploaded', $manager->handleRestorePointCreated($point)['remote_status']);
+            $done = array_column($seen, 'upload_done');
+            self::assertSame(0, $done[0]);
+            self::assertGreaterThan(3, count(array_unique($done)));
+            self::assertGreaterThan(0, end($seen)['upload_bytes']);
+            self::assertGreaterThanOrEqual(end($done), end($seen)['upload_total']);
+            self::assertCount(1, array_unique(array_column($seen, 'upload_size')), 'The size of the upload stays the same.');
+            $sent = filesize($point['path'] . '/manifest.json') + array_sum(array_map('filesize', glob($point['path'] . '/files/*')));
+            self::assertSame($sent, $seen[0]['upload_size']);
+        }
+
         /** Issue 1389: files of an upload that never finished do not stay in Drive when the local point is deleted. */
         public function testDeletingAPointWithAnUnfinishedUploadCleansDrive(): void
         {

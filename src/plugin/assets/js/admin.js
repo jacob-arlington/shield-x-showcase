@@ -3851,12 +3851,47 @@
     }, activeScanPollDelay);
   }
 
+  // One upload step takes about 20 seconds. Meanwhile, show what Google Drive already has.
+  function watchUploadStep(url, scanToken) {
+    var timer = 0;
+    var stopped = false;
+
+    function ask() {
+      fetchJson(url + '&shieldx_upload_status=1', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' }
+      }).then(function (payload) {
+        if (!stopped && scanToken === activeScanToken && payload && payload.batches_label) {
+          setNodeText('[data-shieldx-scan-modal-batches]', payload.batches_label);
+        }
+      }).catch(function () {
+        // The upload itself reports its problems.
+      }).then(plan);
+    }
+
+    function plan() {
+      if (!stopped && scanToken === activeScanToken) {
+        timer = window.setTimeout(ask, 3000);
+      }
+    }
+
+    if (/[?&]action=shieldx_upload_restore_point_google(&|$)/.test(url)) {
+      plan();
+    }
+
+    return function () {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }
+
   function continueModalScan(scanToken) {
     if (scanToken !== activeScanToken || !activeScanNextUrl) {
       return;
     }
 
     var url = ajaxScanUrl(activeScanNextUrl);
+    var stopWatching = watchUploadStep(url, scanToken);
 
     activeScanTimer = 0;
 
@@ -3867,8 +3902,10 @@
         'X-ShieldX-Progress': '1'
       }
     }).then(function (payload) {
+      stopWatching();
       handleScanPayload(payload, scanToken);
     }).catch(function (error) {
+      stopWatching();
       if (scanToken !== activeScanToken) {
         return;
       }

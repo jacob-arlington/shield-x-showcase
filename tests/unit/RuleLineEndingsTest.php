@@ -76,6 +76,39 @@ final class RuleLineEndingsTest extends TestCase
         self::assertNull($result[3], 'A locally edited block belongs to the administrator.');
     }
 
+    /** LiteSpeed can use the earlier rules for some seconds. A first test in that time must not give a warning. */
+    public function testNewUpdateRulesAreTestedAgainBeforeAWarning(): void
+    {
+        file_put_contents($this->root . '/.htaccess', "# rules\n");
+        file_put_contents($this->root . '/run.php', '<?php
+            namespace {
+            define("ABSPATH", __DIR__ . "/"); define("HOUR_IN_SECONDS", 3600); define("MINUTE_IN_SECONDS", 60);
+            require ' . var_export(dirname(__DIR__, 2) . '/vendor/autoload.php', true) . ';
+            function admin_url($path = "") { return "http://site.test/wp-admin/" . $path; }
+            function wp_hash($text) { return md5($text); }
+            function get_transient($key) { return $GLOBALS["kept"]; }
+            function set_transient($key, $value, $time) { $GLOBALS["kept"] = $value; $GLOBALS["saved"] = [$value["ok"], $time]; return true; }
+            function wp_safe_remote_post($url, $args) {
+                $ready = ++$GLOBALS["asked"] > $GLOBALS["old"];
+                return ["code" => 200, "body" => json_encode(["success" => true, "data" => ["challenge" => substr($args["headers"]["X-ShieldX-Route"], 0, 43), "protected" => $ready]])];
+            }
+            function wp_safe_remote_get($url, $args) { return ["code" => 200, "body" => ""]; }
+            function wp_remote_retrieve_response_code($response) { return $response["code"]; }
+            function wp_remote_retrieve_body($response) { return $response["body"]; }
+            $verify = new ReflectionMethod(ShieldX\Core\PluginUpdateProtection::class, "verifyAdminRoutes"); PHP_VERSION_ID < 80100 && $verify->setAccessible(true);
+            foreach ([[true, 99], [false, 0], [false, 99]] as [$fresh, $old]) {
+                $GLOBALS["asked"] = 0; $GLOBALS["old"] = $old; $GLOBALS["kept"] = false;
+                $out[] = [$verify->invoke(null, $fresh), $GLOBALS["saved"], $verify->invoke(null, false), $GLOBALS["asked"]];
+            }
+            echo json_encode($out); }');
+        exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($this->root . '/run.php') . ' 2>&1', $output);
+        self::assertSame([
+            [true, [false, 60], true, 2],
+            [true, [true, 43200], true, 2],
+            [false, [false, 300], false, 2],
+        ], json_decode((string) end($output), true), implode("\n", $output));
+    }
+
     public function testHardeningRulesWithWindowsLineEndingsStayActive(): void
     {
         $settings = new HardeningSettings(['direct_core_access_protection' => true, 'sensitive_file_protection' => true, 'directory_browsing_protection' => true]);

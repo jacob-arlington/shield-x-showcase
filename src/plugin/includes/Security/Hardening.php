@@ -2584,9 +2584,16 @@ final class Hardening
             $results = get_option(HardeningEvidence::OPTION, []);
             if (($results[$id]['checked'] ?? true) === false) {
                 $status = 'not_checked';
-                $detail = $id === 'cache_php' && !is_dir(WP_CONTENT_DIR . '/cache')
-                    ? __('This site has no cache folder, so there is nothing to check.', 'xerotact-shield-x-security')
-                    : __('SHIELD-X could not test this rule, because it could not create or open a test file. The rule may still work. SHIELD-X tries again every day.', 'xerotact-shield-x-security');
+                $reason = $results[$id]['reason'] ?? '';
+                if ($id === 'cache_php' && !is_dir(WP_CONTENT_DIR . '/cache')) {
+                    $detail = __('This site has no cache folder, so there is nothing to check.', 'xerotact-shield-x-security');
+                } elseif ($reason === 'read_only') {
+                    $detail = __('SHIELD-X could not test this rule, because the folder is read-only and a test file could not be created. The rule may still work. SHIELD-X tries again every day.', 'xerotact-shield-x-security');
+                } elseif ($reason === 'no_answer') {
+                    $detail = __('SHIELD-X could not test this rule, because this website did not answer a request from its own server as expected. The rule may still work. SHIELD-X tries again every day.', 'xerotact-shield-x-security');
+                } else {
+                    $detail = __('SHIELD-X could not test this rule, because it could not create or open a test file. The rule may still work. SHIELD-X tries again every day.', 'xerotact-shield-x-security');
+                }
             } elseif (empty($results[$id]['passed']) || (int) ($results[$id]['checked_at'] ?? 0) < time() - 90000) {
                 $status = 'not_enforced';
                 $detail = 'Enforcement has not been verified for this control. Configure the matching deny rule on the web server and recheck.';

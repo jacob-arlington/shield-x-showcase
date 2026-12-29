@@ -255,6 +255,22 @@ namespace ShieldX\Tests {
             self::assertSame([], glob($this->rootDir . '/wp-content/uploads/.shield-x/restore-points/restore-*'));
         }
 
+        public function testOnlyTheForcedInstallOfWpCliReplacesAnInstalledPackage(): void
+        {
+            foreach (['DestructivePluginUpgrader', 'DestructiveThemeUpgrader'] as $name) {
+                if (!class_exists('WP_CLI\\' . $name, false)) {
+                    eval('namespace WP_CLI; class ' . $name . ' {}');
+                }
+            }
+            $method = new \ReflectionMethod(UpdateCoordinator::class, 'replacesInstalled');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            self::assertTrue($method->invoke(null, new \WP_CLI\DestructivePluginUpgrader()));
+            self::assertTrue($method->invoke(null, new \WP_CLI\DestructiveThemeUpgrader()));
+            self::assertFalse($method->invoke(null, new \stdClass()));
+        }
+
         public function testStandalonePluginOmitsNativeDirectoryRollbackOnlyForThatPackage(): void
         {
             $coordinator = new UpdateCoordinator($this->lockdown(new LockdownSettings()));

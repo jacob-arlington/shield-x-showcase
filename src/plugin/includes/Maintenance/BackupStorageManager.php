@@ -63,8 +63,17 @@ final class BackupStorageManager
     /** @var bool */
     private $stepPaused = false;
 
-    /** @var array{done:int,total:int} */
-    private $stepProgress = ['done' => 0, 'total' => 0];
+    /** @var array{done:int,total:int,bytes:int} */
+    private $stepProgress = ['done' => 0, 'total' => 0, 'bytes' => 0];
+
+    /** @var string The restore point whose upload progress is saved for the page that shows it. */
+    private $reportedUpload = '';
+
+    /** @var int Bytes of all parts together: the files, the lists of files and the headers of the packs. */
+    private $reportedSize = 0;
+
+    /** @var float */
+    private $reportedAt = 0.0;
 
     /** @var array<string,true>|null Drive files on a cleanup list. */
     private $queuedFiles;
@@ -142,6 +151,34 @@ final class BackupStorageManager
 
         return ['ok' => false, 'resumable' => true, 'step_limit' => true, 'status' => 'step_limit',
             'message' => __('Google Drive needs another step. Finished files are kept.', 'xerotact-shield-x-security')];
+    }
+
+    /** Save what is sent so far, at most once a second. Another request can read it while this one still sends. */
+    private function reportUpload(int $partBytes = 0): void
+    {
+        $now = microtime(true);
+        if ($this->reportedUpload === '' || !function_exists('set_transient') || $now - $this->reportedAt < 1) {
+            return;
+        }
+        $this->reportedAt = $now;
+        set_transient(self::uploadProgressKey($this->reportedUpload), [
+            'done' => $this->stepProgress['done'], 'total' => $this->stepProgress['total'], 'bytes' => $this->stepProgress['bytes'] + $partBytes, 'size' => $this->reportedSize,
+        ], 600);
+    }
+
+    private static function uploadProgressKey(string $restoreId): string
+    {
+        return 'shieldx_upload_' . md5($restoreId);
+    }
+
+    /** @return array{upload_done:int,upload_total:int,upload_bytes:int,upload_size:int} What a running upload of this restore point has sent. */
+    public static function uploadProgress(string $restoreId): array
+    {
+        $saved = get_transient(self::uploadProgressKey($restoreId));
+        $saved = is_array($saved) ? $saved : [];
+
+        return ['upload_done' => (int) ($saved['done'] ?? 0), 'upload_total' => (int) ($saved['total'] ?? 0), 'upload_bytes' => (int) ($saved['bytes'] ?? 0),
+            'upload_size' => max((int) ($saved['size'] ?? 0), (int) ($saved['bytes'] ?? 0))];
     }
 
     /**
@@ -1791,6 +1828,7 @@ final class BackupStorageManager
             $result['upload_continues'] = true;
             $result['upload_done'] = $this->stepProgress['done'];
             $result['upload_total'] = $this->stepProgress['total'];
+            $result['upload_bytes'] = $this->stepProgress['bytes'];
         } else {
             $this->googleSettings->recordStatus($status === 'failed' ? 'upload_verify_failed' : 'upload_failed', $message);
         }
@@ -2944,7 +2982,7 @@ final class BackupStorageManager
         }
         $this->confirmedFiles = 0;
         $this->fetched = false;
-        $this->stepProgress = ['done' => 0, 'total' => 2 * $count];
+        $this->stepProgress = ['done' => 0, 'total' => 2 * $count, 'bytes' => 0];
         $available = $this->verifyRestorePointGoogleFiles($entry, $includeDatabase);
         $this->stepProgress['done'] = min($count, $this->confirmedFiles);
         if (empty($available['ok'])) {
@@ -4152,7 +4190,8 @@ final class BackupStorageManager
         $archiveKey = 'archive|' . filesize($path) . '|' . filemtime($path) . '|';
         $files = [];
         $manifestUploaded = false;
-        $this->stepProgress = ['done' => count($uploaded), 'total' => $zip->numFiles];
+        $this->stepProgress = ['done' => count($uploaded), 'total' => $zip->numFiles, 'bytes' => 0];
+        $this->reportedUpload = '';
         try {
             for ($index = 0; $index < $zip->numFiles; $index++) {
                 $name = $zip->getNameIndex($index);
@@ -4565,7 +4604,17 @@ final class BackupStorageManager
             return ['ok' => false, 'resumable' => true, 'message' => __('Google Drive could not list the backup folder. The upload continues on the next try.', 'xerotact-shield-x-security')];
         }
 
-        return $copy !== [] ? ['ok' => true] + $copy : $this->google->uploadFileResumable($path, $name, $folderId, $mimeType);
+        if ($copy !== []) {
+            return ['ok' => true] + $copy;
+        }
+        $this->google->onUploadProgress(function (int $sent): void {
+            $this->reportUpload($sent);
+        });
+        try {
+            return $this->google->uploadFileResumable($path, $name, $folderId, $mimeType);
+        } finally {
+            $this->google->onUploadProgress(null);
+        }
     }
 
     /**
@@ -4648,6 +4697,7 @@ final class BackupStorageManager
         }
 
         $packs = [];
+        $this->reportedSize = (int) array_sum(array_column($local, 'size'));
         $small = $this->filesToPack($local, $uploaded, $entry);
         if ($small !== []) {
             $kept = array_filter($uploaded, static function (string $relative) use ($local, $small): bool {
@@ -4661,11 +4711,16 @@ final class BackupStorageManager
                 $uploaded = $kept;
             }
             $packs = RestorePointPack::plan($small);
+            $this->reportedSize += RestorePointPack::overhead($packs);
             $local = array_diff_key($local, $small);
         }
         unset($small);
         $files = [];
-        $this->stepProgress = ['done' => count($uploaded), 'total' => count($local) + count($packs)];
+        $this->stepProgress = ['done' => count($uploaded), 'total' => count($local) + count($packs),
+            'bytes' => (int) array_sum(array_map('intval', array_column($uploaded, 'size')))];
+        $this->reportedUpload = $restoreId;
+        $this->reportedAt = 0.0;
+        $this->reportUpload();
 
         foreach ($local as $relative => $file) {
             $relative = (string) $relative;
@@ -4699,6 +4754,8 @@ final class BackupStorageManager
                     ];
                 }
                 ++$this->stepProgress['done'];
+                $this->stepProgress['bytes'] += (int) $record['size'];
+                $this->reportUpload();
             }
             $files[] = $record;
         }
@@ -4734,6 +4791,8 @@ final class BackupStorageManager
                     return ['ok' => false, 'resumable' => true, 'message' => 'Google Drive upload progress could not be checkpointed locally.'];
                 }
                 ++$this->stepProgress['done'];
+                $this->stepProgress['bytes'] += (int) $record['size'];
+                $this->reportUpload();
             }
             $files[] = $record;
         }

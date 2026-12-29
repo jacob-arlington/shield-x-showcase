@@ -12,6 +12,8 @@ final class HardeningEvidence
 {
     public const OPTION = 'shieldx_hardening_probe_results';
     public const HOOK = 'shieldx_verify_web_rules';
+    /** @var string Why the latest test could not run: 'read_only' or 'no_answer'. */
+    private static $reason = '';
 
     public static function schedule(): void
     {
@@ -41,11 +43,14 @@ final class HardeningEvidence
             'web_root' => $settings->webRootProtection(),
         ];
         $result = ['time' => time()];
+        $reasons = [];
+        self::$reason = '';
         if (array_filter($checks)) {
             $uploads = wp_upload_dir(null, false);
             $token = bin2hex(random_bytes(16));
+            $answers = false;
             if (empty($uploads['error'])) {
-                self::inTestFolder((string) $uploads['basedir'], (string) $uploads['baseurl'], $token, static function (string $dir, string $url) use ($checks, $token, &$result): void {
+                $answers = self::inTestFolder((string) $uploads['basedir'], (string) $uploads['baseurl'], $token, static function (string $dir, string $url) use ($checks, $token, &$result): void {
                     if ($checks['uploads_php']) {
                         $result['uploads_php'] = self::phpProbe($dir, $url, $token);
                     }
@@ -61,7 +66,11 @@ final class HardeningEvidence
                     }
                 });
             }
+            foreach (['uploads_php', 'sensitive_files', 'wp_config', 'htaccess_htpasswd', 'directory_browsing'] as $id) {
+                $reasons[$id] = self::$reason;
+            }
             if ($checks['potential_sensitive']) {
+                self::$reason = '';
                 // Uploads may hold archives for visitors, so this rule does not count there.
                 foreach ([[WP_CONTENT_DIR, content_url()], [WordPressPaths::root(), WebRootRules::rootUrl()]] as [$folder, $address]) {
                     if (WordPressPaths::contains(WordPressPaths::root(), WordPressPaths::normalizeDirectory($folder))
@@ -71,47 +80,66 @@ final class HardeningEvidence
                         break;
                     }
                 }
+                $result['potential_sensitive'] = $result['potential_sensitive'] ?? self::missingArchiveDenied($token);
+                $reasons['potential_sensitive'] = self::$reason;
             }
             if ($checks['wp_includes_php']) {
-                $base = rtrim(ABSPATH, '/\\') . '/' . WPINC;
-                $url = includes_url();
-                if (self::write($base . '/' . $token . '.txt', $token)) {
-                    try {
-                        if (self::control($url . $token . '.txt', $token)) {
-                            $result['wp_includes_php'] = self::phpProbe($base, rtrim($url, '/'), $token, false);
-                        }
-                    } finally {
-                        wp_delete_file($base . '/' . $token . '.txt');
-                    }
+                // Both files belong to WordPress, so this also works while Lockdown keeps the folder read-only.
+                self::$reason = 'no_answer';
+                if (self::response(includes_url('images/blank.gif'))[0] === 200) {
+                    $status = self::response(includes_url('version.php'))[0];
+                    $result['wp_includes_php'] = $status === 0 ? null : $status === 403;
                 }
+                $reasons['wp_includes_php'] = self::$reason;
             }
             if ($checks['cache_php'] && is_dir(WP_CONTENT_DIR . '/cache') && !is_link(WP_CONTENT_DIR . '/cache')) {
                 $cache = WP_CONTENT_DIR . '/cache';
                 $cacheUrl = rtrim(content_url('/cache'), '/');
+                self::$reason = '';
                 if (self::write($cache . '/' . $token . '.txt', $token)) {
                     try {
-                        if (self::control($cacheUrl . '/' . $token . '.txt', $token)) {
+                        [$status, $body] = self::response($cacheUrl . '/' . $token . '.txt');
+                        // Many cache plugins close the whole folder. That counts only when the site answers this server elsewhere.
+                        if (($status === 200 && $body === $token) || ($status === 403 && $answers)) {
                             $result['cache_php'] = self::phpProbe($cache, $cacheUrl, $token);
+                        } else {
+                            self::$reason = 'no_answer';
                         }
                     } finally {
                         wp_delete_file($cache . '/' . $token . '.txt');
                     }
                 }
+                $reasons['cache_php'] = self::$reason;
             }
             if ($checks['web_root']) {
                 $base = WebRootRules::rootUrl();
                 $hidden = $base . '/.shieldx-' . $token;
                 $missing = $base . '/.well-known/shieldx-' . $token;
-                $answers = WebRootRules::request([$hidden, $missing]);
-                $result['web_root'] = $answers[$hidden][0] === 0 ? null : $answers[$hidden][0] === 403
-                    && (is_multisite() || WebRootRules::answeredByServer($answers[$missing]));
+                $replies = WebRootRules::request([$hidden, $missing]);
+                $result['web_root'] = $replies[$hidden][0] === 0 ? null : $replies[$hidden][0] === 403
+                    && (is_multisite() || WebRootRules::answeredByServer($replies[$missing]));
             }
             $result['direct_access'] = self::both($result['wp_includes_php'] ?? null, $result['sensitive_files'] ?? null);
+            $reasons['direct_access'] = isset($result['wp_includes_php']) ? $reasons['sensitive_files'] : ($reasons['wp_includes_php'] ?? '');
         }
         foreach (array_filter($checks) as $id => $enabled) {
-            $result[$id] = ['passed' => !empty($result[$id]), 'checked' => isset($result[$id]), 'checked_at' => time()];
+            $result[$id] = ['passed' => !empty($result[$id]), 'checked' => isset($result[$id]), 'checked_at' => time()]
+                + (isset($result[$id]) ? [] : ['reason' => $reasons[$id] ?? '']);
         }
         update_option(self::OPTION, $result, false);
+    }
+
+    /**
+     * The rule for backup archives, without a test file. A refused name that does not exist proves the rule
+     * when the same name with a harmless ending is not refused. Any other answer proves nothing.
+     */
+    private static function missingArchiveDenied(string $token): ?bool
+    {
+        $base = rtrim(WebRootRules::rootUrl(), '/') . '/shieldx-check-' . $token;
+        $harmless = self::response($base . '.txt')[0];
+
+        // WordPress can answer an unknown name with a redirect.
+        return in_array($harmless, [200, 301, 302, 404, 410], true) && self::response($base . '.sql')[0] === 403 ? true : null;
     }
 
     /** One failed test is a failure. Without a failure, a test that could not run leaves the result open. */
@@ -144,10 +172,15 @@ final class HardeningEvidence
         }
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_mkdir -- Exclusive creation establishes ownership of the probe directory.
         if (!is_dir($parent) || !@mkdir($dir, 0755)) {
+            self::$reason = 'read_only';
             return false;
         }
         try {
-            if (!self::write($dir . '/control.txt', $token) || !self::control($url . '/control.txt', $token)) {
+            if (!self::write($dir . '/control.txt', $token)) {
+                return false;
+            }
+            self::$reason = 'no_answer';
+            if (!self::control($url . '/control.txt', $token)) {
                 return false;
             }
             $test($dir, $url);
@@ -197,6 +230,7 @@ final class HardeningEvidence
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Exclusive creation prevents overwriting an existing host file.
         $handle = @fopen($path, 'xb');
         if (!$handle) {
+            self::$reason = 'read_only';
             return false;
         }
         try {

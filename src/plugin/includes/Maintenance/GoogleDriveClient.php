@@ -33,6 +33,9 @@ final class GoogleDriveClient
     /** @var callable|null */
     private $http;
 
+    /** @var callable|null Receives the number of confirmed bytes of the file that is being uploaded. */
+    private $onUploadProgress;
+
     /** @var int */
     private $timeoutLimit;
 
@@ -45,6 +48,11 @@ final class GoogleDriveClient
         $this->http = $http;
         $this->timeoutLimit = max(0, $timeoutLimit);
         $this->maxAttempts = max(1, min(5, $maxAttempts));
+    }
+
+    public function onUploadProgress(?callable $listener): void
+    {
+        $this->onUploadProgress = $listener;
     }
 
     /** The same connection with one short attempt per request, for optional checks. */
@@ -399,6 +407,9 @@ final class GoogleDriveClient
                         }
 
                         $offset = $confirmedOffset;
+                        if ($this->onUploadProgress !== null) {
+                            ($this->onUploadProgress)($offset);
+                        }
                         continue;
                     }
 
