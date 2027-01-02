@@ -71,6 +71,8 @@ namespace ShieldX\Tests {
         {
             unset(
                 $GLOBALS['shieldx_test_transients'],
+                $GLOBALS['shieldx_test_cookie_user'],
+                $GLOBALS['shieldx_test_current_user_id'],
                 $GLOBALS['shieldx_test_current_user_can'],
                 $_SERVER['REMOTE_ADDR'],
                 $_SERVER['HTTP_X_SHIELD_X_TOKEN'],
@@ -598,7 +600,33 @@ namespace ShieldX\Tests {
             ]));
         }
 
-        public function testTrustedAdminRequestsBypassShieldXBlockers(): void
+        public function testAdminActionNeedsSameOriginCookieAndMatchingNonce(): void
+        {
+            $method = new \ReflectionMethod(Plugin::class, 'verifiedAdminAction');
+            if (PHP_VERSION_ID < 80100) {
+                $method->setAccessible(true);
+            }
+            $request = ['uri' => '/wp-admin/admin-post.php', 'body' => 'action=shieldx_save_waf_settings', 'headers' => ['origin' => 'https://example.test']];
+            $old = $_REQUEST;
+            $nonces = $GLOBALS['shieldx_test_valid_nonces'] ?? [];
+            try {
+                $GLOBALS['shieldx_test_current_user_can'] = ['manage_options' => true, 'install_plugins' => true];
+                $GLOBALS['shieldx_test_cookie_user'] = $GLOBALS['shieldx_test_current_user_id'] = 7;
+                $GLOBALS['shieldx_test_valid_nonces'] = ['shieldx_save_waf_settings' => 'fixture', 'plugin-upload' => 'upload'];
+                $_REQUEST = ['action' => 'shieldx_save_waf_settings'];
+                self::assertFalse($method->invoke(null, $request));
+                $_REQUEST['_wpnonce'] = 'fixture';
+                self::assertTrue($method->invoke(null, $request));
+                self::assertFalse($method->invoke(null, ['headers' => ['origin' => 'https://other.test']] + $request));
+                $_REQUEST = ['action' => 'upload-plugin', '_wpnonce' => 'upload'];
+                self::assertTrue($method->invoke(null, ['uri' => '/wp-admin/update.php?action=upload-plugin'] + $request));
+            } finally {
+                $_REQUEST = $old;
+                $GLOBALS['shieldx_test_valid_nonces'] = $nonces;
+            }
+        }
+
+        public function testAdministratorLockoutExemptionRequiresMatchingCookie(): void
         {
             $GLOBALS['shieldx_test_current_user_can'] = ['manage_options' => true];
             $plugin = (new \ReflectionClass(Plugin::class))->newInstanceWithoutConstructor();
@@ -607,6 +635,9 @@ namespace ShieldX\Tests {
                 $method->setAccessible(true);
             }
 
+            self::assertFalse($method->invoke($plugin, ['uri' => '/wp-admin']));
+            $GLOBALS['shieldx_test_current_user_id'] = 7;
+            $GLOBALS['shieldx_test_cookie_user'] = get_current_user_id();
             self::assertTrue($method->invoke($plugin, ['uri' => '/wp-admin']));
             self::assertTrue($method->invoke($plugin, [
                 'uri' => '/public',

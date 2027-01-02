@@ -44,7 +44,7 @@ final class PhpCodeFlow
     private const COMMANDS = ['shell_exec', 'system', 'passthru', 'proc_open', 'popen', 'exec', 'pcntl_exec'];
     private const EVALUATORS = ['eval', 'assert', 'create_function'];
     private const WRITERS = ['move_uploaded_file', 'copy', 'file_put_contents', 'fwrite', 'fputs'];
-    private const CALLERS = ['call_user_func', 'call_user_func_array', 'array_map', 'array_walk', 'array_filter', 'usort', 'register_shutdown_function'];
+    private const CALLERS = ['call_user_func', 'call_user_func_array', 'array_map', 'array_walk', 'array_walk_recursive', 'array_reduce', 'array_filter', 'usort', 'uasort', 'uksort', 'register_shutdown_function', 'register_tick_function', 'ob_start', 'header_register_callback', 'forward_static_call', 'forward_static_call_array', 'preg_replace_callback'];
 
     /** WordPress functions that find an account by its id, name or address. */
     private const ACCOUNT_FINDERS = ['wp_user', 'get_userdata', 'get_user_by', 'get_userdatabylogin', 'username_exists', 'email_exists', 'absint', 'intval'];
@@ -120,6 +120,10 @@ final class PhpCodeFlow
     private $kept = 0;
     /** @var bool Every token was read, and other servers read the same tokens. */
     private $provable = true;
+    /** @var array<int,bool> */
+    private $importedInput = [];
+    /** @var bool */
+    private $inlineEvaluation = false;
     /** @var bool|null Null before the data was followed. */
     private $followed;
 
@@ -231,6 +235,9 @@ final class PhpCodeFlow
         }
         foreach (@token_get_all($contents) as $token) {
             [$type, $text] = is_array($token) ? $token : [0, $token];
+            if ($type === T_INLINE_HTML && preg_match('~\b(?:eval|assert|create_function)\s*\(~i', $text)) {
+                $this->inlineEvaluation = true;
+            }
             if ($type === T_WHITESPACE || $type === T_COMMENT || $type === T_DOC_COMMENT) {
                 // For PHP 8 this is no comment.
                 $this->provable = $this->provable && strpos($text, '#[') !== 0;
@@ -459,7 +466,10 @@ final class PhpCodeFlow
         }
         $this->steps = 0;
         try {
-            if (preg_match($pattern, $this->rest(false)) === 0) {
+            if (preg_match($pattern, $this->rest(false, !$reads)) === 0) {
+                if (!$reads && !$this->inlineEvaluation && preg_match($pattern, $this->rest(false, true, true)) === 0 && preg_match('~(?:[\w$)\]}]\s*\(|__FILE__|__DIR__|\b(?:include|require|new|class|function)\b)~i', $this->rest(false, true, true)) === 0) {
+                    return '';
+                }
                 return 'medium';
             }
 
@@ -469,13 +479,71 @@ final class PhpCodeFlow
         }
     }
 
-    private function rest(bool $withoutReads): string
+    /** A role and visitor input in separate functions are weaker evidence than both in one scope. */
+    public function separateRoleInputs(): bool
+    {
+        if (!$this->provable) {
+            return false;
+        }
+        $this->steps = 0;
+        $found = false;
+        foreach ($this->home as $at => $scope) {
+            $this->step();
+            if (($this->code[$at - 1] ?? '') !== '(' || !in_array(strtolower($this->code[$at - 2] ?? ''), ['set_role', 'add_role'], true)) {
+                continue;
+            }
+            if (!$scope || array_intersect_key($this->places[$scope], array_flip(['$_GET', '$_POST', '$_COOKIE', '$_REQUEST', '$_FILES', '$GLOBALS']))) {
+                return false;
+            }
+            $found = true;
+        }
+        return $found;
+    }
+
+    private function booleanAssertion(int $open): bool
+    {
+        $args = $this->arguments($open);
+        if (!isset($args[0]) || count($args) > 2) {
+            return false;
+        }
+        [$from, $to] = $args[0];
+        $first = $this->code[$from] ?? '';
+        if ($to === $from + 1 && in_array($first, ['true', 'false'], true)) {
+            return true;
+        }
+        if ($first === '!' && ($this->kinds[$from + 1] ?? '') === 'v' && $this->variable($from + 1)[1] === $to) {
+            return true;
+        }
+        if (($this->code[$from + 1] ?? '') === '(' && ($this->pairs[$from + 1] ?? -1) === $to - 1
+            && in_array($first, ['isset', 'empty', 'is_array', 'is_object', 'is_string', 'is_bool', 'is_int', 'is_numeric', 'is_null', 'in_array'], true)) {
+            return true;
+        }
+        $comparison = false;
+        for ($i = $from; $i < $to; ++$i) {
+            $this->step();
+            if (isset($this->pairs[$i])) {
+                $i = $this->pairs[$i];
+            } elseif (in_array($this->code[$i], ['?', '??', '=', '=>', 'yield', 'fn', '...'], true)) {
+                return false;
+            } elseif (in_array($this->code[$i], ['===', '!==', '==', '!=', 'instanceof', '<', '>', '<=', '>='], true)) {
+                $comparison = true;
+            }
+        }
+        return $comparison;
+    }
+
+    private function rest(bool $withoutReads, bool $skipChecks = false, bool $keepMethods = false): string
     {
         $rest = '';
         for ($at = 0; $at < $this->total; ++$at) {
             $this->step();
             $text = $this->texts[$at];
-            if ($this->kinds[$at] !== 's' && ($this->code[$at + 1] ?? '') === '(' && ($this->isMember($at) || ($withoutReads && strtolower($text) === 'file_get_contents'))) {
+            if ($skipChecks && strtolower($text) === 'assert' && $this->kinds[$at] === 'n' && !$this->isMember($at)
+                && ($this->code[$at + 1] ?? '') === '(' && $this->booleanAssertion($at + 1)) {
+                $text = '';
+            }
+            if ($this->kinds[$at] !== 's' && ($this->code[$at + 1] ?? '') === '('
+                && ((!$keepMethods && $this->isMember($at)) || ($withoutReads && strtolower($text) === 'file_get_contents'))) {
                 $text = '_';
             }
             $rest .= $text . ' ' . (isset($this->written[$at]) ? $this->written[$at] . ' ' : '');
@@ -869,15 +937,22 @@ final class PhpCodeFlow
             return;
         }
         // A function of a plugin can have the name of a command.
+        $resolved = $variable && !isset($this->own[$name]) && !isset($this->imported[$name]);
         $variable = $variable || isset($this->own[$name]) || isset($this->imported[$name]);
+        if ($name === 'assert' && !$variable && $this->booleanAssertion($open)) {
+            return;
+        }
+        if (($name === 'extract' || ($name === 'parse_str' && count($arguments) === 1)) && isset($arguments[0]) && $this->flow(...$arguments[0]) === self::STRONG) {
+            $this->importedInput[$this->scope] = true;
+        }
         if (in_array($name, self::EVALUATORS, true)) {
             foreach ($arguments as [$from, $to]) {
-                $this->report('evaluation', $from, $to, $variable);
+                $this->report('evaluation', $from, $to, $variable, $resolved);
             }
         } elseif (in_array($name, self::COMMANDS, true)) {
             // The other arguments, such as the environment of the program, are no command.
             foreach (array_slice($arguments, 0, $name === 'pcntl_exec' ? 2 : 1) as [$from, $to]) {
-                $this->report('command', $from, $to, $variable);
+                $this->report('command', $from, $to, $variable, $resolved);
             }
         } elseif (in_array($name, self::CALLERS, true) && count($arguments) > 1) {
             foreach (array_slice($arguments, 0, 2) as $argument) {
@@ -898,10 +973,19 @@ final class PhpCodeFlow
         }
     }
 
-    /** The only place that decides between high and medium. */
-    private function report(string $sink, int $from, int $to, bool $indirect = false): void
+    private function indirectRequest(int $at): bool
     {
-        if (!$indirect && $this->isDirect($from, $to, true)) {
+        return ($this->code[$at] ?? '') === '$' && ($this->code[$at + 1] ?? '') === '{' && isset($this->pairs[$at + 1])
+            && in_array($this->text($at + 2, $this->pairs[$at + 1]), ['_GET', '_POST', '_COOKIE', '_REQUEST', '_FILES'], true);
+    }
+
+    /** The only place that decides between high and medium. */
+    private function report(string $sink, int $from, int $to, bool $indirect = false, bool $resolved = false): void
+    {
+        if ((!$indirect && $this->isDirect($from, $to, true))
+            || ($resolved && ($this->kinds[$from] ?? '') === 'v' && $this->source($from) === self::STRONG)
+            || (!empty($this->importedInput[$this->scope]) && $to === $from + 1 && $this->kinds[$from] === 'v')
+            || $this->indirectRequest($from)) {
             $this->found[$sink] = 'high';
         } elseif ($this->found[$sink] === '' && $this->flow($from, $to) !== 0) {
             $this->found[$sink] = 'medium';
@@ -1076,6 +1160,9 @@ final class PhpCodeFlow
     {
         $kind = $this->kinds[$at];
         $text = $this->code[$at];
+        if ($this->indirectRequest($at)) {
+            return [self::STRONG, $this->pairs[$at + 1]];
+        }
         if ($kind === 's') {
             return [0, $at];
         }
@@ -1152,7 +1239,18 @@ final class PhpCodeFlow
             $kind = $this->kinds[$at];
             $value = $this->texts[$at];
             $next = $this->code[$at + 1] ?? '';
-            if ($kind === 's') {
+            if ($kind === 'o' && $value === '~' && $at + 1 < $to && $this->kinds[$at + 1] === 's') {
+                $text .= ~$this->texts[++$at];
+            } elseif ($kind === 's' && $next === '^' && $at + 2 < $to && $this->kinds[$at + 2] === 's') {
+                $text .= ($value ^ $this->texts[$at + 2]);
+                $at += 2;
+            } elseif ($kind === 'n' && strtolower($value) === 'pack' && $next === '(' && $at + 5 < $to
+                && $this->kinds[$at + 2] === 's' && in_array($this->texts[$at + 2], ['H*', 'h*'], true)
+                && $this->code[$at + 3] === ',' && $this->kinds[$at + 4] === 's' && $this->code[$at + 5] === ')'
+                && preg_match('/^[0-9a-f]{1,512}$/Di', $this->texts[$at + 4])) {
+                $text .= pack($this->texts[$at + 2], $this->texts[$at + 4]);
+                $at += 5;
+            } elseif ($kind === 's') {
                 $text .= $value;
             } elseif ($kind === 'v') {
                 [$key, $end] = $this->variable($at);

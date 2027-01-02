@@ -59,6 +59,8 @@ final class PluginUpdateProgress
             'skip' => __('Skip this backup and update', 'xerotact-shield-x-security'),
             'close' => __('Cancel', 'xerotact-shield-x-security'),
             'failed' => __('The update could not continue. Return to Plugins to review and retry.', 'xerotact-shield-x-security'),
+            'dashboard' => __('Go to dashboard', 'xerotact-shield-x-security'),
+            'dashboardUrl' => self_admin_url('index.php'),
             'credentialFailed' => __('WordPress could not connect with these credentials. Check them and try again.', 'xerotact-shield-x-security'),
         ]);
     }

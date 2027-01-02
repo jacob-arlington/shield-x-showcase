@@ -93,7 +93,7 @@ final class DatabaseRemediation
     /**
      * @return array<string,mixed>
      */
-    public function previewIssue(string $threatId): array
+    public function previewIssue(string $threatId, bool $includeFingerprint = false): array
     {
         $issue = $this->repository->issueByThreatId($threatId);
         if (!$issue) {
@@ -136,7 +136,7 @@ final class DatabaseRemediation
             ];
         }
 
-        return [
+        $preview = [
             'ok' => true,
             'issue' => $issue,
             'target' => $target,
@@ -145,6 +145,10 @@ final class DatabaseRemediation
             'resolved' => $issueStatus !== 'active',
             'history' => $this->backupsForPath((string) ($issue['affected_path'] ?? ''), 5),
         ];
+        if ($includeFingerprint) {
+            $preview['review_fingerprint'] = $this->reviewFingerprint($issue, $target, $row);
+        }
+        return $preview;
     }
 
     /**
@@ -165,10 +169,13 @@ final class DatabaseRemediation
         ];
     }
 
-    /**
-     * @return array{ok:bool,message:string,path:string}
-     */
-    public function remediate(string $threatId, string $action, int $userId = 0, string $nonceAction = 'shieldx_remediate_db_issue', string $nonce = ''): array
+    private function reviewFingerprint(array $issue, array $target, array $row): string
+    {
+        return hash_hmac('sha256', serialize([$issue['threat_id'], $issue['rule_id'] ?? '', $issue['type'] ?? '', $target, $row]), wp_salt('auth'));
+    }
+
+    /** @return array{ok:bool,message:string,path:string} */
+    public function remediate(string $threatId, string $action, int $userId = 0, string $nonceAction = 'shieldx_remediate_db_issue', string $nonce = '', string $fingerprint = ''): array
     {
         $guardError = $this->adminWriteGuard($nonceAction, $nonce);
         if ($guardError !== '') {
@@ -202,14 +209,17 @@ final class DatabaseRemediation
         if (!in_array($action, $allowed, true)) {
             return $this->result(false, $this->text('This action is not available for that database finding.'), (string) ($issue['affected_path'] ?? ''));
         }
+        if ($fingerprint !== '' && (!defined('WPINC') || !in_array($action, ['sanitize_post', 'sanitize_postmeta', 'sanitize_comment', 'sanitize_option', 'disable_autoload'], true))) {
+            return $this->result(false, $this->text('This repair cannot verify a reviewed row.'));
+        }
         if ($action === 'disable_autoload') {
-            return $this->remediateAutoload($issue, $target, $userId);
+            return $this->remediateAutoload($issue, $target, $userId, $fingerprint);
         }
         if ($action === 'accept_baseline') {
             return $this->acceptBaseline($issue, $target, $userId);
         }
         if (defined('WPINC') && TargetedDatabaseRepair::supports($action)) {
-            return $this->remediateContent($issue, $target, $action, $userId);
+            return $this->remediateContent($issue, $target, $action, $userId, $fingerprint);
         }
 
         $row = $this->readTarget($target);
@@ -343,7 +353,7 @@ final class DatabaseRemediation
         ]);
     }
 
-    private function remediateContent(array $issue, array $target, string $action, int $userId): array
+    private function remediateContent(array $issue, array $target, string $action, int $userId, string $fingerprint = ''): array
     {
         $path = $target['path'];
         $id = '';
@@ -355,8 +365,11 @@ final class DatabaseRemediation
         try {
             $remote = $protect && BackupStorageSettings::fromWordPress()->usesGoogle();
             $editor = new TargetedDatabaseRepair($this->wpdb);
-            $changed = $editor->transaction($action, function () use ($editor, $issue, $target, $action, $userId, $protect, $remote, &$remoteReceipt, &$backup, &$id, &$lock): bool {
+            $changed = $editor->transaction($action, function () use ($editor, $issue, $target, $action, $userId, $protect, $remote, &$remoteReceipt, &$backup, &$id, &$lock, $fingerprint): bool {
                 $row = $editor->readLocked($action, $target);
+                if ($fingerprint !== '' && (!$protect || !hash_equals($fingerprint, $this->reviewFingerprint($issue, $target, $this->readTarget($target) ?: [])))) {
+                    throw new \RuntimeException('The reviewed row or backup policy changed.');
+                }
                 $flag = $action === 'flag_admin';
                 $change = $flag ? $this->planReviewFlag($row['flag'], $issue, $userId) : $this->planTargetedRepair($editor, $action, $target, $row);
                 if ($change === null) {
@@ -699,7 +712,7 @@ final class DatabaseRemediation
         }
     }
 
-    private function remediateAutoload(array $issue, array $target, int $userId): array
+    private function remediateAutoload(array $issue, array $target, int $userId, string $fingerprint = ''): array
     {
         $id = '';
         $backup = null;
@@ -714,6 +727,10 @@ final class DatabaseRemediation
             $this->requireAutoloadTransactions($editor, $plan);
             $rawPolicy = get_option(RestorePointSettings::OPTION_NAME, []);
             $protect = (new RestorePointSettings(is_array($rawPolicy) ? $rawPolicy : []))->enabled();
+            if ($fingerprint !== '' && (!$protect || ($plan['finding']['id'] ?? '') !== $issue['threat_id']
+                || !hash_equals($fingerprint, $this->reviewFingerprint($issue, $target, $this->readTarget($target) ?: [])))) {
+                throw new \RuntimeException('The reviewed option or backup policy changed.');
+            }
             if ($protect) {
                 $fields = $plan['finding'] === null ? ['autoload'] : ['autoload', 'finding.status', 'finding.resolved_at'];
                 if (BackupStorageSettings::fromWordPress()->usesGoogle()) {
@@ -2036,6 +2053,7 @@ final class DatabaseRemediation
             return null;
         }
 
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Bounded local read of a private backup, never a URL.
         $contents = file_get_contents($path, false, null, 0, self::MAX_REPAIR_BACKUP_BYTES + 1);
         if (!is_string($contents) || strlen($contents) > self::MAX_REPAIR_BACKUP_BYTES) {
             return null;
@@ -2205,7 +2223,11 @@ final class DatabaseRemediation
     {
         $path = $this->repairBackupMetadataPath($backupId);
         // A missing sidecar is normal for backups created before metadata listing support.
-        $raw = @file_get_contents($path);
+        if (is_link($path) || !is_file($path)) {
+            return null;
+        }
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Bound the local metadata read before decoding.
+        $raw = @file_get_contents($path, false, null, 0, 65537);
         $decoded = is_string($raw) ? \ShieldX\Support\Json::decodeArray($raw, 65536) : null;
 
         return is_array($decoded) ? $decoded : null;

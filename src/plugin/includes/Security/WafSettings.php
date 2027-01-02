@@ -39,6 +39,12 @@ final class WafSettings
         'x-real-ip',
     ];
 
+    // Saved lists are cleaned on every request. An entry that matches needs no cleaning: its cleaning function would return
+    // it unchanged. Every other entry, such as an IPv6 address, still goes through that function.
+    private const CLEAN_IP_RANGE = '~^(?!(?:0|127|169|2[45]\d)\.)(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?:/(?:3[0-2]|[12]\d|[1-9]))?$~D';
+    private const CLEAN_HOSTNAME = '~^(?!0$)[a-z0-9](?:[a-z0-9._:-]{0,158}[a-z0-9])?$~D';
+    private const CLEAN_TEXT = '~^(?!0$)[^<>\x00-\x20\x7F](?:[^<>\x00-\x1F\x7F]{0,158}[^<>\x00-\x20\x7F])?$~D';
+
     /** @var array<string,mixed> */
     private $settings;
 
@@ -46,7 +52,7 @@ final class WafSettings
     private $configurationUnavailable = false;
 
     /**
-     * @var array<string,array{exact:array<string,string>,cidr:array<int,string>}>
+     * @var array<int,array{list:array<int,string>,exact:array<string,string>,cidr:array<int,string>}>
      */
     private $ipListCache = [];
 
@@ -349,7 +355,7 @@ final class WafSettings
         $country = $this->countryFromRequest($request);
         $hostname = $this->hostnameFromRequest($request, $ip);
 
-        if ($ip !== '' && $ip !== 'unknown' && $this->matchesIpList($ip, (array) $this->settings['ip_allowlist'])) {
+        if ($this->allowsIp($ip)) {
             return [
                 'action' => 'allow',
                 'reason' => 'ip_allowlist',
@@ -423,9 +429,12 @@ final class WafSettings
         ];
     }
 
-    /**
-     * @param array<string,mixed> $request
-     */
+    public function allowsIp(string $ip): bool
+    {
+        return $ip !== '' && $ip !== 'unknown' && $this->matchesIpList($ip, (array) $this->settings['ip_allowlist']);
+    }
+
+    /** @param array<string,mixed> $request */
     public function isPluginWhitelistedRequest(array $request): bool
     {
         return $this->whitelistedPluginForRequest($request) !== '';
@@ -696,20 +705,20 @@ final class WafSettings
             'disabled_rules' => self::uniqueCleanList((array) ($settings['disabled_rules'] ?? []), [self::class, 'sanitizeRuleId']),
             'rule_actions' => self::cleanRuleActions((array) ($settings['rule_actions'] ?? [])),
             'plugin_whitelist' => self::uniqueCleanList((array) ($settings['plugin_whitelist'] ?? []), [self::class, 'sanitizePluginSlug']),
-            'ip_allowlist' => self::uniqueCleanList(self::coerceList($settings['ip_allowlist'] ?? []), [self::class, 'sanitizeIpRange']),
-            'ip_blocklist' => self::uniqueCleanList(self::coerceList($settings['ip_blocklist'] ?? []), [self::class, 'sanitizeIpRange']),
+            'ip_allowlist' => self::uniqueCleanList(self::coerceList($settings['ip_allowlist'] ?? []), [self::class, 'sanitizeIpRange'], self::CLEAN_IP_RANGE),
+            'ip_blocklist' => self::uniqueCleanList(self::coerceList($settings['ip_blocklist'] ?? []), [self::class, 'sanitizeIpRange'], self::CLEAN_IP_RANGE),
             'country_blocklist' => self::uniqueCleanList(self::coerceList($settings['country_blocklist'] ?? []), [self::class, 'sanitizeCountryCode']),
             // Browser names and web addresses can contain commas.
-            'user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['user_agent_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken']),
-            'referrer_blocklist' => self::uniqueCleanList(self::coerceList($settings['referrer_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken']),
-            'hostname_blocklist' => self::uniqueCleanList(self::coerceList($settings['hostname_blocklist'] ?? []), [self::class, 'sanitizeHostnameToken']),
+            'user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['user_agent_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken'], self::CLEAN_TEXT),
+            'referrer_blocklist' => self::uniqueCleanList(self::coerceList($settings['referrer_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken'], self::CLEAN_TEXT),
+            'hostname_blocklist' => self::uniqueCleanList(self::coerceList($settings['hostname_blocklist'] ?? []), [self::class, 'sanitizeHostnameToken'], self::CLEAN_HOSTNAME),
             'hostname_resolution_enabled' => self::toBool($settings['hostname_resolution_enabled'] ?? false),
             'reputation_enabled' => self::toBool($settings['reputation_enabled'] ?? false),
             'reputation_feed_url' => self::sanitizeFeedUrl((string) ($settings['reputation_feed_url'] ?? '')),
             'reputation_allowlist' => self::uniqueCleanList(self::coerceList($settings['reputation_allowlist'] ?? []), [self::class, 'sanitizeReputationToken']),
-            'reputation_ip_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_ip_blocklist'] ?? []), [self::class, 'sanitizeIpRange']),
-            'reputation_hostname_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_hostname_blocklist'] ?? []), [self::class, 'sanitizeHostnameToken']),
-            'reputation_user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_user_agent_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken']),
+            'reputation_ip_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_ip_blocklist'] ?? []), [self::class, 'sanitizeIpRange'], self::CLEAN_IP_RANGE),
+            'reputation_hostname_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_hostname_blocklist'] ?? []), [self::class, 'sanitizeHostnameToken'], self::CLEAN_HOSTNAME),
+            'reputation_user_agent_blocklist' => self::uniqueCleanList(self::coerceList($settings['reputation_user_agent_blocklist'] ?? [], false), [self::class, 'sanitizeTextToken'], self::CLEAN_TEXT),
             'reputation_last_refresh' => max(0, (int) ($settings['reputation_last_refresh'] ?? 0)),
             'reputation_last_attempt' => max(0, (int) ($settings['reputation_last_attempt'] ?? 0)),
             'reputation_last_status' => self::sanitizeTextToken((string) ($settings['reputation_last_status'] ?? '')),
@@ -771,20 +780,23 @@ final class WafSettings
     /**
      * @param array<int,mixed> $values
      * @param callable         $sanitize
+     * @param string           $cleanPattern Matches only entries that $sanitize returns unchanged.
      * @return array<int,string>
      */
-    private static function uniqueCleanList(array $values, callable $sanitize): array
+    private static function uniqueCleanList(array $values, callable $sanitize, string $cleanPattern = ''): array
     {
-        $clean = [];
-
-        foreach ($values as $value) {
-            $sanitized = (string) call_user_func($sanitize, (string) $value);
-
-            if ($sanitized !== '') {
-                $clean[$sanitized] = $sanitized;
-            }
+        if ($values === []) {
+            return [];
         }
 
+        $values = array_map('strval', $values);
+        $unclean = $cleanPattern !== '' ? preg_grep($cleanPattern, $values, PREG_GREP_INVERT) : $values;
+        foreach (is_array($unclean) ? $unclean : $values as $key => $value) {
+            $values[$key] = (string) call_user_func($sanitize, $value);
+        }
+
+        $clean = array_combine($values, $values);
+        unset($clean['']);
         ksort($clean);
 
         return array_values($clean);
@@ -1142,7 +1154,13 @@ final class WafSettings
             return $lookup['exact'][$ip];
         }
 
+        // An IPv4 range of /10 or smaller starts with the same first number as each address in it.
+        $firstNumber = strpos($ip, ':') === false ? (string) strstr($ip, '.', true) . '.' : '';
+        $length = strlen($firstNumber);
         foreach ($lookup['cidr'] as $entry) {
+            if ($length > 1 && substr($entry, -2, 1) !== '/' && strncmp($entry, $firstNumber, $length) !== 0) {
+                continue;
+            }
             if ($this->ipInCidr($ip, $entry)) {
                 return $entry;
             }
@@ -1153,37 +1171,28 @@ final class WafSettings
 
     /**
      * @param array<int,string> $list
-     * @return array{exact:array<string,string>,cidr:array<int,string>}
+     * @return array{list:array<int,string>,exact:array<string,string>,cidr:array<int,string>}
      */
     private function ipLookupFor(array $list): array
     {
-        $cacheKey = md5(implode("\n", array_map('strval', $list)));
-        if (isset($this->ipListCache[$cacheKey])) {
-            return $this->ipListCache[$cacheKey];
+        foreach ($this->ipListCache as $lookup) {
+            // PHP sees at once that both are the same saved list, whatever its length.
+            if ($lookup['list'] === $list) {
+                return $lookup;
+            }
         }
 
-        $lookup = [
-            'exact' => [],
-            'cidr' => [],
-        ];
-
+        $lookup = ['list' => $list, 'exact' => [], 'cidr' => []];
         foreach ($list as $entry) {
             $entry = (string) $entry;
-            if ($entry === '') {
-                continue;
-            }
-
-            if (strpos($entry, '/') === false && filter_var($entry, FILTER_VALIDATE_IP)) {
-                $lookup['exact'][$entry] = $entry;
-                continue;
-            }
-
             if (strpos($entry, '/') !== false) {
                 $lookup['cidr'][] = $entry;
+            } elseif ($entry !== '') {
+                $lookup['exact'][$entry] = $entry;
             }
         }
 
-        $this->ipListCache[$cacheKey] = $lookup;
+        $this->ipListCache[] = $lookup;
 
         return $lookup;
     }
@@ -1260,18 +1269,17 @@ final class WafSettings
             return '';
         }
 
-        foreach ($tokens as $token) {
-            $token = self::sanitizeHostnameToken((string) $token);
-            if ($token === '') {
-                continue;
-            }
-
-            if ($hostname === $token || substr($hostname, -strlen('.' . $token)) === '.' . $token) {
-                return $token;
+        // Look up the name and each of its parent domains. The entries were cleaned when the settings were loaded.
+        $positions = array_flip($tokens);
+        $found = null;
+        for ($name = $hostname; $name !== ''; $name = (string) substr((string) strstr($name, '.'), 1)) {
+            // An entry such as ".0" is saved as "0". It has never matched a name.
+            if ($name !== '0' && isset($positions[$name]) && ($found === null || $positions[$name] < $found)) {
+                $found = $positions[$name];
             }
         }
 
-        return '';
+        return $found === null ? '' : (string) $tokens[$found];
     }
 
     private function isReputationAllowlisted(string $ip, string $hostname, string $userAgent, string $referrer): bool

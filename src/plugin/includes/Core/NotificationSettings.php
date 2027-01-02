@@ -330,6 +330,7 @@ final class NotificationSettings
                     'hardening.lockdown_reverted',
                     'backup.restore_failed',
                     'backup.backup_failed',
+                    'backup.integrity_failed',
                     'system.settings_changed',
                     'system.setup_mode_applied',
                 ],
@@ -353,6 +354,7 @@ final class NotificationSettings
                     'backup.restore_point_created',
                     'backup.restore_restored',
                     'backup.backup_failed',
+                    'backup.integrity_failed',
                     'backup.restore_failed',
                     'hardening.hardening_applied',
                     'hardening.lockdown_applied',
@@ -420,6 +422,7 @@ final class NotificationSettings
             'backup.restore_handoff_downloaded' => self::event(__('Hosting handoff downloaded', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('An administrator downloaded a restore handoff for hosting support.', 'xerotact-shield-x-security'), false, false),
             'cleanup.report' => self::event(__('Database cleanup report', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('Read-only database analysis is ready in SHIELD-X Cleanup.', 'xerotact-shield-x-security'), true, false),
             'backup.backup_completed' => self::event(__('Backup completed', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A scheduled database backup completed.', 'xerotact-shield-x-security'), true, false),
+            'backup.integrity_failed' => self::event(__('Backup integrity check failed', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A scheduled check could not verify a saved backup.', 'xerotact-shield-x-security'), false, true),
             'backup.backup_failed' => self::event(__('Backup failed', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A database or file backup failed.', 'xerotact-shield-x-security'), false, false),
             'backup.shadow_changes' => self::event(__('Shadow changes awaiting review', 'xerotact-shield-x-security'), __('Backup/Restore', 'xerotact-shield-x-security'), __('A shadow-copy session found changed files.', 'xerotact-shield-x-security'), true, false),
 

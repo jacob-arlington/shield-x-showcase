@@ -1336,6 +1336,7 @@ final class RestorePointManager
                     'message' => (string) ($dbProgress['message'] ?? ''),
                     'warning_count' => max(0, (int) ($dbProgress['warning_count'] ?? 0)),
                     'warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($dbProgress['warning_details'] ?? [])),
+                    'restore_engines' => (array) ($dbProgress['restore_engines'] ?? []),
                 ];
                 $job['manifest'] = $manifest;
                 $job['phase'] = $this->filesPhase($manifest);
@@ -1748,6 +1749,7 @@ final class RestorePointManager
                 'database_backup_id' => (string) ($manifest['database_backup']['backup_id'] ?? ''),
                 'database_warning_count' => max(0, (int) ($manifest['database_backup']['warning_count'] ?? 0)),
                 'database_warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
+                'database_restore_engines' => (array) ($manifest['database_backup']['restore_engines'] ?? []),
                 'truncated' => !empty($manifest['truncated']),
                 'skipped_links_count' => max(0, (int) ($manifest['skipped_links_count'] ?? 0)),
                 'restored_at' => (string) ($manifest['restored_at'] ?? ''),
@@ -2027,7 +2029,7 @@ final class RestorePointManager
                     break;
                 }
                 $this->saveDriveBaseline($id, $points);
-                if (empty($this->deleteVerifiedRestorePoint($root, $id, $point)['ok'])) {
+                if (empty($this->deleteVerifiedRestorePoint($root, $id, $point, true)['ok'])) {
                     break;
                 }
                 unset($remaining[$id]);
@@ -2565,6 +2567,7 @@ final class RestorePointManager
                     'size' => is_array($backup) && isset($backup['_path']) && is_file((string) $backup['_path']) ? (int) filesize((string) $backup['_path']) : 0,
                     'warning_count' => max(0, (int) ($databaseBackup['warning_count'] ?? ($backup['warning_count'] ?? 0))),
                     'warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($databaseBackup['warning_details'] ?? ($backup['warning_details'] ?? []))),
+                    'restore_engines' => (array) ($databaseBackup['restore_engines'] ?? []),
                     'tables' => $tables,
                     'available' => is_array($backup),
                 ];
@@ -4066,6 +4069,7 @@ final class RestorePointManager
             'database_backup_id' => (string) ($manifest['database_backup']['backup_id'] ?? ''),
             'database_warning_count' => max(0, (int) ($manifest['database_backup']['warning_count'] ?? 0)),
             'database_warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
+            'database_restore_engines' => (array) ($manifest['database_backup']['restore_engines'] ?? []),
             'truncated' => !empty($manifest['truncated']),
             'snapshot_scope' => self::effectiveScope($manifest),
             'space_limited' => !empty($manifest['space_limited']),
@@ -4239,6 +4243,84 @@ final class RestorePointManager
     }
 
     /** Verify a signed generation in its original or temporary download directory. */
+    public function verifyPointIntegrity(string $id, float $seconds = 4.0, array $cursor = [], ?callable $writer = null): array
+    {
+        if (!preg_match('/^restore-\d{8}-\d{6}-[a-f0-9]{32}$/D', $id) || !is_dir($this->restoreDirectory() . '/' . $id)) {
+            return ['status' => 'missing'];
+        }
+        $deadline = microtime(true) + $seconds;
+        return $this->withRestoreInventoryLock(LOCK_SH, function () use ($id, $cursor, $deadline, $writer): array {
+            $manifest = $this->manifestById($id, 'local');
+            $chain = $manifest ? $this->restoreManifestChain($manifest, 'local') : [];
+            if (!$chain) {
+                return ['status' => 'invalid'];
+            }
+            $identity = hash('sha256', implode('|', array_column($chain, 'manifest_hmac')));
+            if ($cursor && ($cursor['identity'] ?? '') !== $identity) {
+                return ['status' => 'changed'];
+            }
+            $index = (int) ($cursor['index'] ?? 0);
+            $page = $cursor['page'] ?? [];
+            $db = $cursor['db'] ?? [];
+            $offset = (int) ($cursor['offset'] ?? 0);
+            if (!isset($chain[$index])) {
+                return ['status' => 'invalid'];
+            }
+            while (isset($chain[$index])) {
+                $part = $chain[$index];
+                $point = $part['restore_id'];
+                if (!empty($part['truncated']) || ($part['snapshot_scope'] ?? '') === 'setup_changes') {
+                    return ['status' => 'incomplete'];
+                }
+                if (!$page && !empty($part['include_database'])) {
+                    $result = $this->databaseBackups->verifyArchiveIntegrity((string) ($part['database_backup']['backup_id'] ?? ''), $deadline - microtime(true), $db, $writer);
+                    if ($result['status'] === 'running') {
+                        return ['status' => 'running', 'cursor' => ['identity' => $identity, 'index' => $index, 'db' => $result['cursor']]];
+                    }
+                    if ($result['status'] !== 'verified') {
+                        return $result;
+                    }
+                    $db = [];
+                }
+                $directory = $this->restoreDirectory() . '/' . $point;
+                $batch = $this->snapshotPage($part, $directory, $page);
+                if (empty($batch['ok'])) {
+                    return ['status' => 'invalid'];
+                }
+                foreach ($batch['entries'] as $position => $entry) {
+                    if ($position < $offset) {
+                        continue;
+                    }
+                    if (!$writer && $position > $offset && microtime(true) >= $deadline) {
+                        return ['status' => 'running', 'cursor' => compact('identity', 'index', 'page') + ['offset' => $position]];
+                    }
+                    $path = $this->safeBackupPath($entry['relative_path'], $directory);
+                    if ($path === '' || !is_readable($path)) {
+                        return ['status' => $path === '' ? 'missing' : 'unavailable'];
+                    }
+                    if (filesize($path) !== $entry['size']) {
+                        return ['status' => 'corrupt'];
+                    }
+                    if ($writer) {
+                        $writer($point . '/' . $entry['relative_path'], null, $path, $entry['sha256']);
+                    } elseif (!hash_equals($entry['sha256'], (string) hash_file('sha256', $path))) {
+                        return ['status' => 'corrupt'];
+                    }
+                }
+                $offset = 0;
+                $page = $batch['cursor'];
+                if ($batch['done']) {
+                    ++$index;
+                    $page = [];
+                }
+                if (!$writer && isset($chain[$index]) && microtime(true) >= $deadline) {
+                    return ['status' => 'running', 'cursor' => compact('identity', 'index', 'page')];
+                }
+            }
+            return ['status' => 'verified'];
+        }) + ['status' => 'unavailable'];
+    }
+
     public function snapshotFilesValid(array $manifest, string $directory): bool
     {
         $cursor = [];
@@ -4450,6 +4532,9 @@ final class RestorePointManager
         $job['updated_at'] = gmdate('c');
         $this->removeRestoreJob($restoreId, $job);
         $this->resumableJobs->complete('restore_point', $restoreId);
+        if (empty($manifest['truncated'])) {
+            BackupIntegrity::remember('point', $restoreId);
+        }
         // Checking and removing old backups can outlast the request. The new point must already be finished then.
         $this->enforceRetention();
 
@@ -4703,6 +4788,7 @@ final class RestorePointManager
             'database_backup_id' => (string) ($manifest['database_backup']['backup_id'] ?? $job['database_backup_id'] ?? ''),
             'database_warning_count' => max(0, (int) ($manifest['database_backup']['warning_count'] ?? 0)),
             'database_warning_details' => $this->sanitizeDatabaseWarningDetails((array) ($manifest['database_backup']['warning_details'] ?? [])),
+            'database_restore_engines' => (array) ($manifest['database_backup']['restore_engines'] ?? []),
             'truncated' => !empty($manifest['truncated']),
             'snapshot_scope' => self::effectiveScope($manifest),
             'space_limited' => !empty($manifest['space_limited']),
@@ -7716,7 +7802,7 @@ final class RestorePointManager
         return $result;
     }
 
-    private function deleteVerifiedRestorePoint(string $root, string $id, array $point): array
+    private function deleteVerifiedRestorePoint(string $root, string $id, array $point, bool $retainedOnDrive = false): array
     {
         if ($point['failed']) {
             return $this->deleteFailedRestorePoint($root, $id);
@@ -7731,7 +7817,11 @@ final class RestorePointManager
             // A copied site has the same upload record, but the files in Drive can belong to the original.
             $remote->releaseUnfinishedUpload($id, $root . '/' . $id, $point['database']);
         }
-        return $this->deleteScopedRestoreDirectory($root . '/' . $id, $root, $manifest);
+        $removed = $this->deleteScopedRestoreDirectory($root . '/' . $id, $root, $manifest);
+        if (!$retainedOnDrive && !empty($removed['ok'])) {
+            BackupIntegrity::retired('point', $id);
+        }
+        return $removed;
     }
 
     /**

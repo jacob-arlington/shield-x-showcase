@@ -512,6 +512,9 @@ final class NotificationManager
      */
     private function backupEventKey(string $event, array $context): string
     {
+        if ($event === 'backup.integrity_failed') {
+            return $event;
+        }
         if (strpos($event, 'schedule_skipped') !== false) {
             return '';
         }

@@ -13,7 +13,7 @@ final class ShadowRestoreBackup
 {
     public const COMPONENT = 'file.shadow_restore';
 
-    public static function apply(string $relative, int $userId): array
+    public static function apply(string $relative, int $userId, string $reviewedCurrent = '', string $reviewedTrusted = ''): array
     {
         $sharedError = BackupScope::sharedFilesError($userId);
         if ($sharedError !== '') {
@@ -25,7 +25,7 @@ final class ShadowRestoreBackup
         $lock = ScopedLocalFile::lock($storage, $relative);
         try {
             $result = FileShadowCopyManager::fromWordPress()->withRestoreEntry($relative, static function (?array $item, string $shadowPath, callable $store) use (
-                $target, $parent, $storage, $relative, $userId
+                $target, $parent, $storage, $relative, $userId, $reviewedCurrent, $reviewedTrusted
             ): array {
                 $copyIdentity = ScopedLocalFile::currentIdentity($shadowPath);
                 $copyLarge = ($copyIdentity['size'] ?? 0) > ScopedLocalFile::MAX_INLINE_BYTES;
@@ -43,6 +43,13 @@ final class ShadowRestoreBackup
                     throw new \RuntimeException('The trusted shadow failed file verification.');
                 }
                 $enabled = RestorePointSettings::fromWordPress()->enabled();
+                if ($reviewedCurrent !== '' || $reviewedTrusted !== '') {
+                    if (!$enabled || ($item['status'] ?? '') !== 'pending' || !hash_equals($reviewedTrusted, $trustedHash)
+                        || !hash_equals($reviewedCurrent, $item['current_hash'] ?? '')
+                        || !hash_equals($reviewedCurrent, $large ? ScopedLocalFile::hashOnIdentity($target, $identity) : ($current['state']['sha256'] ?? ''))) {
+                        throw new \RuntimeException('The reviewed shadow change or backup policy changed.');
+                    }
+                }
                 $remote = $enabled && BackupStorageSettings::fromWordPress()->usesGoogle();
                 $stream = $enabled && $fileChanged && ($large || $copyLarge);
                 $modified = $fileChanged ? time() : $current['state']['mtime'];

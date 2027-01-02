@@ -110,6 +110,15 @@ HTACCESS;
     public static function uploadsBody(): string
     {
         return <<<'HTACCESS'
+<FilesMatch "\.(?i:php[0-9]?|phtml|pht|phps|phar)(?:\.|$)">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
 <IfModule mod_headers.c>
   Header set X-Content-Type-Options "nosniff"
   <FilesMatch "\.(?i:svgz?|html?|xhtml)$">

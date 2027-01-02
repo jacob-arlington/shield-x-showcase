@@ -2491,6 +2491,13 @@ final class AdminPage
                 </div>
             </section>
 
+            <?php foreach ((array) ($backupStorage['integrity'] ?? []) as $check) : ?>
+                <p class="shieldx-muted"><?php echo esc_html(sprintf(
+                    /* translators: 1: archive ID, 2: local result, 3: remote result, 4: UTC time. */
+                    __('Integrity check for %1$s — local %2$s, Drive %3$s (%4$s UTC)', 'xerotact-shield-x-security'),
+                    $check['id'], self::integrityWord((string) $check['local']), self::integrityWord((string) $check['remote']), gmdate('Y-m-d H:i', $check['checked'])
+                )); ?></p>
+            <?php endforeach; ?>
             <?php $this->renderBackupStoragePanel($backupStorage); ?>
 
             <section class="shieldx-panel shieldx-panel--full" id="shieldx-database-backups">
@@ -9690,7 +9697,8 @@ final class AdminPage
         return $this->formatLabel($scopeId);
     }
 
-    private function progressiveBackupUrl(string $backupId, bool $ajax = false): string
+    /** @return array<string,mixed> */
+    private function progressiveBackupUrl(string $backupId, bool $ajax = false): array
     {
         $query = [
             'action' => 'shieldx_continue_backup',
@@ -9702,10 +9710,11 @@ final class AdminPage
             $query['shieldx_ajax_progress'] = '1';
         }
 
-        return add_query_arg($query, admin_url('admin-post.php'));
+        return ['url' => admin_url('admin-post.php'), 'fields' => $query];
     }
 
-    private function progressiveBackupResumeUrl(string $backupId, bool $ajax = false): string
+    /** @return array<string,mixed> */
+    private function progressiveBackupResumeUrl(string $backupId, bool $ajax = false): array
     {
         $query = [
             'action' => 'shieldx_resume_backup',
@@ -9717,10 +9726,41 @@ final class AdminPage
             $query['shieldx_ajax_progress'] = '1';
         }
 
-        return add_query_arg($query, admin_url('admin-post.php'));
+        return ['url' => admin_url('admin-post.php'), 'fields' => $query];
     }
 
-    private function progressiveRestorePointUploadUrl(string $restoreId, bool $ajax = false): string
+    private function backupPostId(string $action, string $idField = 'backup_id'): string
+    {
+        if (sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'] ?? '')) !== 'POST' || $this->postedText('action', '') !== $action) {
+            return '';
+        }
+        foreach (['action', 'backup_id', 'restore_id', '_wpnonce', 'drive_destination', 'archive_sha256', 'shieldx_ajax_progress'] as $field) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.NonceVerification.Recommended -- Reject ambiguous inputs before verifying the action-specific nonce in the caller.
+            if (isset($_GET[$field]) || $this->queryRaw($field) !== null || (isset($_POST[$field]) && !is_string($_POST[$field]))) {
+                return '';
+            }
+        }
+        return strtolower($this->postedText($idField, ''));
+    }
+
+    /** @param array<string,mixed> $request */
+    private function backupPostForm(array $request, string $label, bool $automatic = false): void
+    {
+        ?>
+        <form method="post" action="<?php echo esc_url($request['url']); ?>" <?php if ($automatic) : ?>id="shieldx-next-backup"<?php endif; ?>>
+            <?php foreach ($request['fields'] as $field => $value) : ?>
+                <input type="hidden" name="<?php echo esc_attr($field); ?>" value="<?php echo esc_attr((string) $value); ?>">
+            <?php endforeach; ?>
+            <button type="submit" class="button button-small shieldx-row-action-button"><?php echo esc_html($label); ?></button>
+        </form>
+        <?php
+        if ($automatic && function_exists('wp_print_inline_script_tag')) {
+            wp_print_inline_script_tag('(function(){var form=document.getElementById("shieldx-next-backup"),timer=document.querySelector("[data-shieldx-elapsed]"),start=Date.now();form.hidden=true;if(timer){timer.hidden=false;setInterval(function(){var s=Math.floor((Date.now()-start)/1000);timer.querySelector("strong").textContent=Math.floor(s/60)+":"+("0"+s%60).slice(-2);},1000);}setTimeout(function(){form.submit();},1000);setTimeout(function(){form.hidden=false;},330000);})();');
+        }
+    }
+
+    /** @return array<string,mixed> */
+    private function progressiveRestorePointUploadUrl(string $restoreId, bool $ajax = false): array
     {
         $query = [
             'action' => 'shieldx_upload_restore_point_google',
@@ -9732,7 +9772,7 @@ final class AdminPage
             $query['shieldx_ajax_progress'] = '1';
         }
 
-        return add_query_arg($query, admin_url('admin-post.php'));
+        return ['url' => admin_url('admin-post.php'), 'fields' => $query];
     }
 
     private function progressivePluginPackagesUrl(string $jobId, bool $ajax = false): string
@@ -10449,7 +10489,7 @@ final class AdminPage
     /**
      * @param array<string,mixed> $progress
      */
-    private function renderProgressiveScanPage(array $progress, string $nextUrl): void
+    private function renderProgressiveScanPage(array $progress, $nextUrl): void
     {
         status_header(200);
         nocache_headers();
@@ -10487,7 +10527,7 @@ final class AdminPage
         <head>
             <meta charset="<?php bloginfo('charset'); ?>">
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <?php if (!$paused && $nextUrl !== '') : ?>
+            <?php if (!$paused && is_string($nextUrl) && $nextUrl !== '') : ?>
                 <meta http-equiv="refresh" content="<?php echo esc_attr((string) max(1, (int) ($progress['refresh_seconds'] ?? 1))); ?>;url=<?php echo esc_url($nextUrl); ?>">
             <?php endif; ?>
             <title><?php echo esc_html($title); ?></title>
@@ -10512,7 +10552,9 @@ final class AdminPage
                 <?php if ($pausedReason !== '') : ?>
                     <p class="notice notice-warning"><strong><?php echo esc_html__('Paused:', 'xerotact-shield-x-security'); ?></strong> <?php echo esc_html($pausedReason); ?></p>
                 <?php endif; ?>
-                <?php if ($actionUrl !== '' && $longStep) : ?>
+                <?php if (is_array($actionUrl)) : ?>
+                    <?php $this->backupPostForm($actionUrl, $actionLabel, !$paused); ?>
+                <?php elseif ($actionUrl !== '' && $longStep) : ?>
                     <div hidden data-shieldx-late>
                         <p><?php echo esc_html__('This is taking longer than expected. You can check the restore now.', 'xerotact-shield-x-security'); ?></p>
                         <a class="button" href="<?php echo esc_url($actionUrl); ?>"><?php echo esc_html($actionLabel); ?></a>
@@ -10685,7 +10727,7 @@ final class AdminPage
             ]);
         }
 
-        wp_safe_redirect($this->progressiveBackupUrl($restoreId));
+        $this->renderProgressiveScanPage($this->progressiveBackupPayload($result), $this->progressiveBackupUrl($restoreId));
         exit;
     }
 
@@ -11533,7 +11575,7 @@ final class AdminPage
             ]);
         }
 
-        wp_safe_redirect($this->progressiveBackupUrl($backupId));
+        $this->renderProgressiveScanPage($this->progressiveBackupPayload($result), $this->progressiveBackupUrl($backupId));
         exit;
     }
 
@@ -11587,7 +11629,7 @@ final class AdminPage
         $this->assertMultisiteBackupAccess();
         $this->denyUnauthorizedProgressiveRequest();
         $ajax = $this->isProgressiveScanAjax();
-        $backupId = strtolower($this->progressiveScanQueryText('backup_id'));
+        $backupId = $this->backupPostId('shieldx_continue_backup');
         if ($backupId === '' || preg_match('/^(restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}|db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32})$/', $backupId) !== 1) {
             if ($ajax) {
                 $this->sendProgressiveScanJson([
@@ -11601,13 +11643,13 @@ final class AdminPage
             wp_die(esc_html__('The SHIELD-X backup session is invalid.', 'xerotact-shield-x-security'));
         }
 
-        $destination = $this->progressiveScanQueryText('drive_destination');
-        $digest = $this->progressiveScanQueryText('archive_sha256');
+        $destination = $this->postedText('drive_destination', '');
+        $digest = $this->postedText('archive_sha256', '');
         $retryDelivery = strpos($backupId, 'db-') === 0 && ($destination !== '' || $digest !== '');
         $nonceAction = $retryDelivery
             ? 'shieldx_retry_drive_' . $backupId . '_' . $destination . '_' . $digest
             : 'shieldx_continue_backup_' . $backupId;
-        $nonce = $this->progressiveScanQueryText('_wpnonce');
+        $nonce = $this->postedText('_wpnonce', '');
         if (!$this->canSaveWithNonce($nonceAction, $nonce)) {
             if ($ajax) {
                 $this->sendProgressiveScanJson([
@@ -11664,14 +11706,14 @@ final class AdminPage
             if (!empty($result['local_exists']) && !empty($result['ok'])
                 && preg_match('/^[a-f0-9]{64}$/D', $destination) && preg_match('/^[a-f0-9]{64}$/D', $digest)) {
                 // The retry authorizes this file and destination only, never a second capture.
-                $deliveryUrl = add_query_arg([
+                $deliveryUrl = ['url' => admin_url('admin-post.php'), 'fields' => [
                     'action' => 'shieldx_continue_backup',
                     'backup_id' => $backupId,
                     'drive_destination' => $destination,
                     'archive_sha256' => $digest,
                     '_wpnonce' => wp_create_nonce('shieldx_retry_drive_' . $backupId . '_' . $destination . '_' . $digest),
                     'shieldx_ajax_progress' => $ajax ? '1' : false,
-                ], admin_url('admin-post.php'));
+                ]];
                 $result['status'] = 'paused';
                 $result['percent'] = 99;
                 $result['title_label'] = __('Google Drive upload paused', 'xerotact-shield-x-security');
@@ -11819,7 +11861,7 @@ final class AdminPage
         $this->assertMultisiteBackupAccess();
         $this->denyUnauthorizedProgressiveRequest();
         $ajax = $this->isProgressiveScanAjax();
-        $backupId = strtolower($this->progressiveScanQueryText('backup_id'));
+        $backupId = $this->backupPostId('shieldx_resume_backup');
         if ($backupId === '' || preg_match('/^(restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}|db-[0-9]{8}-[0-9]{6}-[a-f0-9]{32})$/', $backupId) !== 1) {
             if ($ajax) {
                 $this->sendProgressiveScanJson([
@@ -11834,7 +11876,7 @@ final class AdminPage
         }
 
         $nonceAction = 'shieldx_resume_backup_' . $backupId;
-        $nonce = $this->progressiveScanQueryText('_wpnonce');
+        $nonce = $this->postedText('_wpnonce', '');
         if (!$this->canSaveWithNonce($nonceAction, $nonce)) {
             if ($ajax) {
                 $this->sendProgressiveScanJson([
@@ -11882,11 +11924,11 @@ final class AdminPage
                 'scan_id' => $backupId,
                 'paused_reason' => (string) ($result['paused_reason'] ?? ''),
                 'progress' => $this->progressiveBackupPayload($result),
-                'next_url' => $status === 'paused' ? $this->progressiveBackupResumeUrl($backupId, true) : $nextUrl,
+                ($status === 'paused' ? 'resume_url' : 'next_url') => $status === 'paused' ? $this->progressiveBackupResumeUrl($backupId, true) : $nextUrl,
             ]);
         }
 
-        wp_safe_redirect($status === 'paused' ? $this->progressiveBackupResumeUrl($backupId) : $nextUrl);
+        $this->renderProgressiveScanPage($this->progressiveBackupPayload($result), $status === 'paused' ? $this->progressiveBackupResumeUrl($backupId) : $nextUrl);
         exit;
     }
 
@@ -11895,7 +11937,7 @@ final class AdminPage
         $this->assertMultisiteBackupAccess();
         $this->denyUnauthorizedProgressiveRequest();
         $ajax = $this->isProgressiveScanAjax();
-        $restoreId = strtolower($this->progressiveScanQueryText('restore_id'));
+        $restoreId = $this->backupPostId('shieldx_upload_restore_point_google', 'restore_id');
         if ($restoreId === '' || preg_match('/^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$/', $restoreId) !== 1) {
             if ($ajax) {
                 $this->sendProgressiveScanJson([
@@ -11910,7 +11952,7 @@ final class AdminPage
         }
 
         $nonceAction = 'shieldx_upload_restore_point_google_' . $restoreId;
-        $nonce = $this->progressiveScanQueryText('_wpnonce');
+        $nonce = $this->postedText('_wpnonce', '');
         if (!$this->canSaveWithNonce($nonceAction, $nonce)) {
             if ($ajax) {
                 $this->sendProgressiveScanJson([
@@ -11924,7 +11966,7 @@ final class AdminPage
             $this->assertCanSaveWithNonce($nonceAction, $nonce);
         }
 
-        if ($ajax && $this->progressiveScanQueryText('shieldx_upload_status') === '1') {
+        if ($ajax && $this->postedText('shieldx_upload_status', '') === '1') {
             // The page asks this while another request sends the files. It only reads.
             $sent = BackupStorageManager::uploadProgress($restoreId);
             $this->sendProgressiveScanJson(['ok' => true, 'status' => 'running',
@@ -12050,7 +12092,7 @@ final class AdminPage
         $backupId = $this->postedText('backup_id', '');
         $result = DatabaseBackupManager::fromWordPress()->startRestoreFromBackupPage($backupId, (int) get_current_user_id());
         if (($result['status'] ?? '') === 'running' && !empty($result['prepare_restore_apply'])) {
-            wp_safe_redirect($this->progressiveBackupUrl((string) $result['backup_id']));
+            $this->renderProgressiveScanPage($this->progressiveBackupPayload($result), $this->progressiveBackupUrl((string) $result['backup_id']));
             exit;
         }
         if (empty($result['ok'])) {
@@ -14839,6 +14881,7 @@ final class AdminPage
                     <div class="notice notice-success is-dismissible">
                         <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
                         <p><?php echo esc_html(sprintf(__('Database backup created: %s.', 'xerotact-shield-x-security'), $databaseBackupCreated)); ?></p>
+                        <?php $this->renderDatabaseBackupWarnings(DatabaseBackupManager::fromWordPress()->completionWarnings($databaseBackupCreated)); ?>
                     </div>
                 <?php endif; ?>
                 <?php if ($databaseBackupRestored !== '') : ?>
@@ -22962,9 +23005,7 @@ final class AdminPage
                 <?php $this->renderStorageBadges($backup); ?>
             </div>
             <?php if ($protected && $backupId !== '' && in_array(($backup['restore_apply_status'] ?? ''), ['ready', 'running'], true)) : ?>
-                <a class="button button-small shieldx-row-action-button" href="<?php echo esc_url($this->progressiveBackupUrl($backupId)); ?>">
-                    <?php echo esc_html__('Continue protected restore', 'xerotact-shield-x-security'); ?>
-                </a>
+                <?php $this->backupPostForm($this->progressiveBackupUrl($backupId), __('Continue protected restore', 'xerotact-shield-x-security')); ?>
             <?php elseif ($backupId !== '') : ?>
                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('<?php echo esc_js($protected
                     ? __('Undo the database restore? If the site changed since then, SHIELD-X saves the current tables first and replaces them. Visitors may briefly see a maintenance page.', 'xerotact-shield-x-security')
@@ -22995,6 +23036,16 @@ final class AdminPage
             }
         }
 
+        $affected = [];
+        foreach ((array) ($backup['restore_engines'] ?? []) as $table => $engine) {
+            if (is_string($engine) && $engine !== 'INNODB') {
+                $affected[] = $table . ' (' . $engine . ')';
+            }
+        }
+        if ($affected) {
+            echo '<details class="shieldx-muted"><summary>' . esc_html__('Check restore compatibility. Manual restore requires InnoDB on the destination.', 'xerotact-shield-x-security')
+                . '</summary>' . esc_html(implode(', ', $affected)) . '</details>';
+        }
         if ($warningCount <= 0 && empty($warnings)) {
             return;
         }
@@ -23298,6 +23349,7 @@ final class AdminPage
                 <?php $this->renderDatabaseBackupWarnings([
                     'warning_count' => max(0, (int) ($restorePoint['database_warning_count'] ?? 0)),
                     'warning_details' => (array) ($restorePoint['database_warning_details'] ?? []),
+                    'restore_engines' => (array) ($restorePoint['database_restore_engines'] ?? []),
                 ]); ?>
                 <?php if ($restoredAt !== '') : ?>
                     <?php /* translators: Placeholder values are generated from SHIELD-X status data, file paths, counts, or action names. */ ?>
@@ -23309,7 +23361,7 @@ final class AdminPage
                     <div class="shieldx-restore-point-primary-actions">
                         <?php if ($localAvailable && !$googleAvailable && !empty($restorePoint['manual_drive_destination'])
                             && $restorePoint['manual_drive_destination'] === \ShieldX\Maintenance\ScheduledTransferQueue::captureDestination()) : ?>
-                            <a class="button button-small shieldx-row-action-button" href="<?php echo esc_url($this->progressiveRestorePointUploadUrl($restoreId)); ?>"><?php echo esc_html__('Retry Drive upload', 'xerotact-shield-x-security'); ?></a>
+                            <?php $this->backupPostForm($this->progressiveRestorePointUploadUrl($restoreId), __('Retry Drive upload', 'xerotact-shield-x-security')); ?>
                         <?php endif; ?>
                         <a class="button button-small shieldx-row-action-button" href="<?php echo esc_url(add_query_arg(['page' => 'shield-x-backup-restore', 'shieldx_restore_view' => $restoreId], admin_url('admin.php'))); ?>"><?php echo esc_html($pluginPackage !== '' ? __('View restore options', 'xerotact-shield-x-security') : __('View contents', 'xerotact-shield-x-security')); ?></a>
                         <button
@@ -27780,6 +27832,25 @@ final class AdminPage
         }
 
         return preg_split('~[\r\n]+~', $this->postedRawText($key), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    }
+
+    private static function integrityWord(string $status): string
+    {
+        $words = [
+            'verified' => __('checked, intact', 'xerotact-shield-x-security'),
+            'metadata_only' => __('names and sizes match', 'xerotact-shield-x-security'),
+            'remote_only' => __('stored only in Google Drive', 'xerotact-shield-x-security'),
+            'disabled' => __('not used', 'xerotact-shield-x-security'),
+            'no_receipt' => __('not uploaded', 'xerotact-shield-x-security'),
+            'other_destination' => __('stored in another account or folder', 'xerotact-shield-x-security'),
+            'running' => __('check in progress', 'xerotact-shield-x-security'),
+            'pending' => __('waiting', 'xerotact-shield-x-security'),
+            'incomplete' => __('not all parts are saved', 'xerotact-shield-x-security'),
+            'missing' => __('file missing', 'xerotact-shield-x-security'),
+            'unavailable' => __('could not be checked', 'xerotact-shield-x-security'),
+        ];
+
+        return $words[$status] ?? __('damaged or changed', 'xerotact-shield-x-security');
     }
 
     private function postedText(string $key, string $default): string

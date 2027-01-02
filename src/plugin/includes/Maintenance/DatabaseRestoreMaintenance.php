@@ -128,9 +128,12 @@ final class DatabaseRestoreMaintenance
             . '$upgrading = ' . $until . ";\n"
             . (function_exists('is_multisite') && is_multisite() ? self::networkRule($until, (int) get_current_blog_id()) : "if ((defined('WP_CLI') && WP_CLI)\n"
             . "    || (basename((string) (\$_SERVER['SCRIPT_NAME'] ?? '')) === 'admin-post.php'\n"
-            . "        && in_array(\$_GET['action'] ?? '', ['shieldx_continue_backup', 'shieldx_resume_backup'], true)\n"
-            . "        && is_string(\$_GET['backup_id'] ?? null)\n"
-            . "        && hash('sha256', \$_GET['backup_id']) === '" . self::key($backupId) . "')) {\n"
+            . "        && (\$_SERVER['REQUEST_METHOD'] ?? '') === 'POST'\n"
+            . "        && !isset(\$_GET['action']) && !isset(\$_GET['backup_id']) && !isset(\$_GET['_wpnonce'])\n"
+            . "        && is_string(\$_POST['_wpnonce'] ?? null) && \$_POST['_wpnonce'] !== ''\n"
+            . "        && in_array(\$_POST['action'] ?? '', ['shieldx_continue_backup', 'shieldx_resume_backup'], true)\n"
+            . "        && is_string(\$_POST['backup_id'] ?? null)\n"
+            . "        && hash('sha256', \$_POST['backup_id']) === '" . self::key($backupId) . "')) {\n"
             . "    \$upgrading = 0;\n"
             . "}\n");
         $path = self::path();

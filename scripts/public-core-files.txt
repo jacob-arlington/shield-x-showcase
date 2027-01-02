@@ -78,6 +78,7 @@ includes/Maintenance/BackupCatalogDrainLease.php
 includes/Maintenance/BackupCatalogDrainProvider.php
 includes/Maintenance/BackupCleanupExclusion.php
 includes/Maintenance/BackupCleanupExclusionLease.php
+includes/Maintenance/BackupIntegrity.php
 includes/Maintenance/BackupInventoryCursorProvider.php
 includes/Maintenance/BackupScope.php
 includes/Maintenance/BackupStorageManager.php
@@ -144,6 +145,7 @@ includes/Maintenance/NativeUpdateRemoteBackup.php
 includes/Maintenance/PackageCaptureRequired.php
 includes/Maintenance/PackageRestorePublication.php
 includes/Maintenance/PackageUpdateBackup.php
+includes/Maintenance/PortableBackup.php
 includes/Maintenance/QuarantineBackup.php
 includes/Maintenance/RecoveryStatusMemory.php
 includes/Maintenance/RemoteFileProof.php
@@ -222,6 +224,7 @@ includes/Scanner/ScopedScannerMetadata.php
 includes/Scanner/TargetedCronEvents.php
 includes/Scanner/TargetedDatabaseRepair.php
 includes/Scanner/TemporaryScanFailure.php
+includes/Scanner/ThemeFileVerifier.php
 includes/Scanner/VulnerabilityScanner.php
 includes/Security/AuditLogger.php
 includes/Security/ClientIpResolver.php
@@ -286,6 +289,7 @@ includes/WPCLI/DatabaseCommand.php
 includes/WPCLI/LockdownCommand.php
 includes/WPCLI/LogCommand.php
 includes/WPCLI/ManualRestoreConfirmation.php
+includes/WPCLI/recover-portable.php
 includes/WPCLI/ScanCommand.php
 includes/WPCLI/StatusCommand.php
 includes/WPCLI/WafCommand.php

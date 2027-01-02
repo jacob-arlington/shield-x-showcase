@@ -125,6 +125,17 @@ final class UserProfiler
      */
     public function recordRequest(array $request): void
     {
+        // Do not read the visitor identifier or record optional analytics without consent.
+        if (function_exists('wp_has_consent')) {
+            try {
+                if (!wp_has_consent('statistics', SHIELDX_PLUGIN_BASENAME)) {
+                    return;
+                }
+            } catch (\Throwable $error) {
+                // A broken consent provider must not interrupt the security checks.
+                return;
+            }
+        }
         if (!$this->hasDatabase() || !$this->tableExists() || !self::enabled() || !$this->shouldTrack($request)) {
             return;
         }

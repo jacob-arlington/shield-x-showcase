@@ -67,6 +67,12 @@ final class Uninstaller
         'shieldx_waf_access_dismissed_events',
         'shieldx_hardening_htaccess_preflight',
         'shieldx_scheduler_settings',
+        'shieldx_integrity_database',
+        'shieldx_integrity_database_check',
+        'shieldx_integrity_database_retired',
+        'shieldx_integrity_point',
+        'shieldx_integrity_point_check',
+        'shieldx_integrity_point_retired',
         'shieldx_scheduler_setup_wizard_completed',
         'shieldx_scheduler_self_heal_bootstrap',
         'shieldx_updates_settings',
@@ -224,6 +230,7 @@ final class Uninstaller
                 self::rememberRecoveryVault();
             }
             AddonRegistry::fromWordPress()->loadForDeletion();
+            self::removeMcpData();
             self::restoreVisitorCron();
             // Loading the Scheduler can plan its own timer again.
             wp_clear_scheduled_hook(SchedulerBridge::SELF_HEAL_ACTION);
@@ -668,6 +675,7 @@ final class Uninstaller
         wp_clear_scheduled_hook(HardeningEvidence::HOOK);
         self::teardownRecoveryLayers();
         wp_clear_scheduled_hook('shieldx_hourly_maintenance');
+        wp_clear_scheduled_hook('shieldx_verify_backup_step');
         wp_clear_scheduled_hook('shieldx_temp_cleanup');
         wp_clear_scheduled_hook('shieldx_cleanup_report_continue');
         wp_clear_scheduled_hook('shieldx_updates_refresh_recovery');
@@ -935,6 +943,71 @@ final class Uninstaller
         }
     }
 
+    /** Revoke credentials and transient MCP state even when the private add-on is absent. */
+    public static function removeMcpData(): void
+    {
+        if (class_exists(\WP_Application_Passwords::class) && function_exists('get_users') && !is_multisite()) {
+            $users = get_users([
+                'fields' => 'ID',
+                'count_total' => false,
+                // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- Runs once, when the plugin is removed.
+                'meta_key' => '_application_passwords',
+                'meta_compare' => 'EXISTS',
+            ]);
+            foreach ($users as $userId) {
+                foreach (\WP_Application_Passwords::get_user_application_passwords((int) $userId) as $password) {
+                    if (($password['app_id'] ?? '') === '9ec32169-22d9-458b-a8e1-24eda8c12971') {
+                        \WP_Application_Passwords::delete_application_password((int) $userId, $password['uuid']);
+                    }
+                }
+            }
+        }
+        if (function_exists('wp_unschedule_hook')) {
+            foreach (['shieldx_ai_mcp_scan_batch', 'shieldx_ai_mcp_expire', 'shieldx_ai_mcp_end_lockdown', 'shieldx_ai_mcp_execute'] as $hook) {
+                wp_unschedule_hook($hook);
+            }
+        }
+        if (function_exists('delete_transient')) {
+            delete_transient('shieldx_ai_mcp_lookups');
+            delete_transient('shieldx_ai_mcp_failed_auth');
+            delete_transient('shieldx_ai_mcp_health_snapshot');
+            delete_transient('shieldx_ai_jetpack_refresh');
+            delete_transient('shieldx_ai_health_archive_plugin_version');
+            delete_transient('shieldx_ai_health_archive_theme_version');
+            foreach (array_keys((array) get_option('shieldx_ai_mcp_requests', [])) as $key) {
+                if (preg_match('/^[a-f0-9]{64}$/D', (string) $key)) {
+                    delete_transient('shieldx_ai_mcp_undo_' . $key);
+                    delete_transient('shieldx_ai_mcp_body_' . $key);
+                }
+            }
+        }
+        if (function_exists('delete_post_meta_by_key')) {
+            delete_post_meta_by_key('_shieldx_mcp_agent');
+        }
+        // A lockdown that an assistant started has no one left to end it.
+        $lease = get_option('shieldx_ai_mcp_lockdown_until');
+        $lockdown = $lease ? LockdownSettings::fromWordPress() : null;
+        if ($lockdown && $lockdown->enabled() && (!is_array($lease) || ($lease['applied'] ?? '') === $lockdown->all()['applied_at'])) {
+            Lockdown::fromWordPress()->revert();
+        }
+        $options = ['shieldx_ai_mcp_agents', 'shieldx_ai_mcp_requests', 'shieldx_ai_mcp_scans', 'shieldx_ai_mcp_lockdown_until',
+            'shieldx_ai_rest_diagnostic'];
+        foreach (['loopback_requests', 'rest_availability', 'woocommerce_uploads_directory_protection'] as $test) {
+            $options[] = 'shieldx_ai_health_allow_' . $test;
+        }
+        foreach (['rest_availability', 'dotorg_communication', 'php_version', 'neve_api_test', 'jetpack_test__wpcom_connection_test',
+            'background_updates', 'php_extensions', 'http_requests', 'wp-consent-api'] as $test) {
+            $options[] = 'shieldx_ai_health_fix_' . $test;
+        }
+        // The list of archived packages is the only record of which folder holds which plugin.
+        if (!get_option('shieldx_ai_health_archived')) {
+            $options[] = 'shieldx_ai_health_archived';
+        }
+        foreach ($options as $option) {
+            delete_option($option);
+        }
+    }
+
     /**
      * Remove the AI Gateway's confidential data even when the administrator
      * keeps ordinary SHIELD-X settings. WordPress loads only the core plugin
@@ -943,6 +1016,7 @@ final class Uninstaller
      */
     private static function removeAiGatewayData(FileStorage $storage): void
     {
+        self::removeMcpData();
         delete_option('shieldx_ai_settings');
         if (function_exists('delete_transient')) {
             delete_transient('shieldx_ai_openrouter_models');

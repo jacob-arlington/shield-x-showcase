@@ -993,6 +993,101 @@ final class LocalScannerTest extends TestCase
         self::assertContains('SX-SCAN-CONFIG-002', array_column($repo->issues, 'rule_id'));
     }
 
+    public function testFirstScanUsesOfficialPluginAndThemePackagesOnlyForTheirOwnFiles(): void
+    {
+        if (!class_exists(\ZipArchive::class)) {
+            self::markTestSkipped('Requires ZipArchive.');
+        }
+        $storage = new FileStorage($this->rootDir . '/private');
+        $packages = new \ShieldX\Scanner\PluginFileVerifier($storage, $this->rootDir, $this->contentDir . '/plugins', static function (): array {
+            return ['example/example.php' => ['Name' => 'Example', 'Version' => '1.0']];
+        }, static function (): object {
+            return (object) ['versions' => ['1.0' => 'https://downloads.wordpress.org/plugin/example.1.0.zip']];
+        }, static function (string $url, string $file): void {
+            $zip = new \ZipArchive();
+            $zip->open($file, \ZipArchive::CREATE);
+            $name = strpos($url, '/theme/') !== false ? 'site' : 'example';
+            $zip->addFromString($name . '/style.css', '/* Version: 1.0 */');
+            $zip->addFromString($name . '/' . $name . '.php', '<?php return 1;');
+            $zip->addFromString($name . '/clean.php', '<?php return 3;');
+            $zip->close();
+        });
+        $themes = new \ShieldX\Scanner\ThemeFileVerifier($storage, $packages, ['site' => '1.0'], static function (): object {
+            return (object) ['slug' => 'site', 'versions' => ['1.0' => 'https://downloads.wordpress.org/theme/site.1.0.zip']];
+        });
+        $paths = ['plugins/example' => 'example', 'themes/site' => 'site'];
+        foreach ($paths as $folder => $name) {
+            file_put_contents($this->contentDir . '/' . $folder . '/' . $name . '.php', '<?php return 2;');
+            file_put_contents($this->contentDir . '/' . $folder . '/extra.php', '<?php return 1;');
+            file_put_contents($this->contentDir . '/' . $folder . '/clean.php', '<?php return 3;');
+            file_put_contents($this->contentDir . '/' . $folder . '/data.json', '{}');
+        }
+        $previous = new MemoryScanRepository();
+        (new LocalScanner($previous, new ScanRuleEngine(), $this->rootDir, $this->contentDir))->runQuickScan(50, ['plugins', 'themes']);
+        self::assertArrayHasKey('wp-content/themes/site/site.php', $previous->records);
+        $packages->prepareAllInstalled(true);
+        $themes->refreshHashesFor('wp-content/themes/site/site.php');
+        $repo = new MemoryScanRepository();
+        $scanner = new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, $storage, $packages, null, null, null, $themes);
+        $scanner->runQuickScan(50, ['plugins', 'themes']);
+        self::assertEqualsCanonicalizing(['SX-SCAN-PLUGIN-001', 'SX-SCAN-PLUGIN-002', 'SX-SCAN-THEME-001', 'SX-SCAN-THEME-002'], array_column($repo->issues, 'rule_id'));
+        $repeat = new LocalScanner($previous, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, null, $storage, $packages, null, null, null, $themes);
+        $repeat->runQuickScan(50, ['plugins', 'themes']);
+        self::assertEqualsCanonicalizing(array_column($repo->issues, 'rule_id'), array_column($previous->issues, 'rule_id'));
+        foreach ($paths as $folder => $name) {
+            self::assertArrayHasKey('wp-content/' . $folder . '/clean.php', $repo->records);
+            self::assertArrayNotHasKey('wp-content/' . $folder . '/' . $name . '.php', $repo->records);
+            self::assertArrayNotHasKey('wp-content/' . $folder . '/extra.php', $repo->records);
+        }
+    }
+
+    public function testReplacedImageDoesNotInheritDiscoveryProbe(): void
+    {
+        $scanner = new LocalScanner(new MemoryScanRepository(), new ScanRuleEngine(), $this->rootDir, $this->contentDir);
+        $image = $this->contentDir . '/photo.jpg';
+        $allowed = new \ReflectionMethod($scanner, 'fileTypeAllowed');
+        $payload = new \ReflectionMethod($scanner, 'filePayload');
+        if (PHP_VERSION_ID < 80100) {
+            $allowed->setAccessible(true);
+            $payload->setAccessible(true);
+        }
+        file_put_contents($image, '<?php echo 1;');
+        self::assertTrue($allowed->invoke($scanner, $image, 'malware'));
+        file_put_contents($image, str_repeat('x', 13));
+        $file = $payload->invoke($scanner, ['absolute_path' => $image, 'size' => 13], hash_file('sha256', $image));
+        self::assertFalse($file['embedded_php']);
+    }
+
+    public function testFirstScanReportsUntrustedCoreAndEmbeddedImages(): void
+    {
+        $repo = new MemoryScanRepository();
+        $clean = sys_get_temp_dir() . '/sx-reference-' . bin2hex(random_bytes(6));
+        mkdir($clean . '/wp-includes', 0700, true);
+        $storage = new FileStorage($clean . '/storage');
+        file_put_contents($clean . '/wp-includes/version.php', '<?php');
+        file_put_contents($clean . '/wp-includes/user.php', '<?php return 1;');
+        foreach (['user.php', 'extra.php'] as $name) {
+            file_put_contents($this->rootDir . '/wp-includes/' . $name, '<?php return 2;');
+        }
+        $verifier = new CoreFileVerifier($storage, $this->rootDir, '6.8.2', 'https://wordpress.org', $clean);
+        $scanner = new LocalScanner($repo, new ScanRuleEngine(), $this->rootDir, $this->contentDir, null, null, $verifier);
+        $scanner->runQuickScan(50, ['core-includes']);
+        $rules = array_column($repo->issues, 'severity', 'rule_id');
+        self::assertSame('critical', $rules['SX-SCAN-CORE-001'] ?? '');
+        self::assertSame('high', $rules['SX-SCAN-CORE-003'] ?? '');
+        self::assertArrayNotHasKey('wp-includes/user.php', $repo->records);
+        foreach (['jpg' => 24000, 'ico' => 65534] as $ext => $size) {
+            $image = $clean . '/photo.' . $ext;
+            file_put_contents($image, str_repeat('x', $size) . "<?=" . "\xff\x00\xfe");
+            self::assertFalse(\ShieldX\Scanner\ScanFile::hasEmbeddedPhp($image));
+            file_put_contents($image, str_repeat('x', $size) . '<?' . '= $value ?>');
+            self::assertTrue(\ShieldX\Scanner\ScanFile::hasEmbeddedPhp($image));
+            file_put_contents($image, str_repeat('x', $size) . '<?php echo 1;');
+            self::assertTrue(\ShieldX\Scanner\ScanFile::hasEmbeddedPhp($image));
+        }
+        $this->removePath($clean);
+    }
+
     public function testOfficialCoreHashMatchSuppressesFalsePositiveScannerIssues(): void
     {
         $repo = new MemoryScanRepository();

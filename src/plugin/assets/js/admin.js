@@ -3500,6 +3500,7 @@
   }
 
   function htmlScanUrl(url) {
+    if (url && url.fields) { return '#'; }
     var parsed;
 
     if (!url) {
@@ -3677,6 +3678,9 @@
 
   // Only a plain scan or backup step is repeated by itself. A new job, a resume and an upload never are.
   function canRetryScanStep(url) {
+    if (url && url.fields) {
+      return url.fields.action === 'shieldx_continue_backup' && !url.fields.drive_destination;
+    }
     return /[?&]action=shieldx_(recovery_)?continue_(scan|backup|restore_point)(&|$)/.test(url) && !/[?&](drive_destination|resume)=/.test(url);
   }
 
@@ -3852,12 +3856,16 @@
   }
 
   // One upload step takes about 20 seconds. Meanwhile, show what Google Drive already has.
-  function watchUploadStep(url, scanToken) {
+  function watchUploadStep(request, scanToken) {
     var timer = 0;
     var stopped = false;
 
     function ask() {
-      fetchJson(url + '&shieldx_upload_status=1', {
+      var fields = new URLSearchParams(request.fields);
+      fields.set('shieldx_upload_status', '1');
+      fetchJson(request.url, {
+        method: 'POST',
+        body: fields,
         credentials: 'same-origin',
         headers: { Accept: 'application/json' }
       }).then(function (payload) {
@@ -3875,7 +3883,7 @@
       }
     }
 
-    if (/[?&]action=shieldx_upload_restore_point_google(&|$)/.test(url)) {
+    if (request.fields && request.fields.action === 'shieldx_upload_restore_point_google') {
       plan();
     }
 
@@ -3890,12 +3898,15 @@
       return;
     }
 
-    var url = ajaxScanUrl(activeScanNextUrl);
-    var stopWatching = watchUploadStep(url, scanToken);
+    var fields = activeScanNextUrl.fields;
+    var url = fields ? activeScanNextUrl.url : ajaxScanUrl(activeScanNextUrl);
+    var stopWatching = watchUploadStep(activeScanNextUrl, scanToken);
 
     activeScanTimer = 0;
 
     fetchJson(url, {
+      method: fields ? 'POST' : 'GET',
+      body: fields ? new URLSearchParams(fields) : undefined,
       credentials: 'same-origin',
       headers: {
         Accept: 'application/json',

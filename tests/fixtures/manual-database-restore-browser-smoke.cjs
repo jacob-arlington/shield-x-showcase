@@ -94,7 +94,7 @@ echo wp_json_encode(['value' => $wpdb->get_var('SELECT body FROM ' . $table)]);
     page.on('dialog', (dialog) => dialog.accept());
     let continueRequests = 0;
     page.on('request', (request) => {
-      const search = new URL(request.url()).searchParams;
+      const search = new URLSearchParams(request.postData() || '');
       if (search.get('action') === 'shieldx_continue_backup') {
         continueRequests++;
         jobIds.add(search.get('backup_id'));

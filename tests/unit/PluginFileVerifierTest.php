@@ -59,6 +59,48 @@ final class PluginFileVerifierTest extends TestCase
         $this->removePath(dirname($this->rootDir));
     }
 
+    public function testPackageChecksReuseInventoryOnlyWithinOneScanVerifier(): void
+    {
+        $reads = 0;
+        $provider = static function () use (&$reads): array {
+            ++$reads;
+            return $GLOBALS['shieldx_test_plugins'];
+        };
+        $storage = new FileStorage($this->storageDir);
+        $dir = $this->rootDir . '/wp-content/plugins';
+        $verifier = new PluginFileVerifier($storage, $this->rootDir, $dir, $provider);
+        $path = 'wp-content/plugins/example/example.php';
+        $verifier->downloadNeededFor($path);
+        $verifier->downloadNeededFor('wp-content/plugins/example/other.php');
+        $verifier->reviewChecksum($path, hash('sha256', 'test'), true);
+        $verifier->isOfficialPluginMatch($path, '', false, true);
+        self::assertSame(1, $reads);
+        (new PluginFileVerifier($storage, $this->rootDir, $dir, $provider))->downloadNeededFor($path);
+        self::assertSame(2, $reads);
+    }
+
+    public function testThemeManifestIsVersionBoundAndSigned(): void
+    {
+        $this->createArchive($this->archivePath, ['example/style.css' => '/* Version: 1.2.3 */', 'example/functions.php' => '<?php return 1;', 'example/pad.txt' => str_repeat('x', 512)]);
+        $storage = new FileStorage($this->storageDir);
+        $make = function (string $version) use ($storage): \ShieldX\Scanner\ThemeFileVerifier {
+            return new \ShieldX\Scanner\ThemeFileVerifier($storage, $this->verifier(), ['example' => $version], static function (): object {
+                return (object) ['slug' => 'example', 'versions' => ['1.2.3' => 'https://downloads.wordpress.org/theme/example.1.2.3.zip']];
+            });
+        };
+        $path = 'wp-content/themes/example/functions.php';
+        $hash = hash('sha256', '<?php return 1;');
+        $themes = $make('1.2.3');
+        self::assertSame('theme:example:1.2.3', $themes->downloadNeededFor($path));
+        $themes->refreshHashesFor($path);
+        self::assertSame('verified', $make('1.2.3')->reviewChecksum($path, $hash));
+        self::assertSame('mismatch', $themes->reviewChecksum($path, hash('sha256', 'changed')));
+        self::assertSame('unexpected', $themes->reviewChecksum($path . '.php', $hash));
+        self::assertSame('unverified', $make('1.2.4')->reviewChecksum($path, $hash));
+        file_put_contents($this->storageDir . '/cache/wordpress-themes/example.manifest', 'broken');
+        self::assertSame('unverified', $make('1.2.3')->reviewChecksum($path, $hash));
+    }
+
     public function testPrepareBuildsOfficialPluginHashesAndMatchesInstalledFile(): void
     {
         $verifier = $this->verifier();
@@ -88,6 +130,7 @@ final class PluginFileVerifierTest extends TestCase
         self::assertSame('mismatch', $review->reviewChecksum($path, hash('sha256', 'different')));
         self::assertSame('unexpected', $review->reviewChecksum('wp-content/plugins/example/extra.php', $hash));
         self::assertSame('unexpected', $review->reviewChecksum('wp-content/plugins/unknown/file.php', $hash));
+        self::assertSame('unverified', $review->reviewChecksum('wp-content/plugins/unknown/file.php', $hash, true));
         self::assertSame(1, $calls);
     }
 

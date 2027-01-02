@@ -16,6 +16,144 @@ final class MinimalWafTest extends TestCase
         $_FILES = [];
     }
 
+    public function testAdditionalRequestSignalsAndOrdinaryFields(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $request = ['uri' => '/', 'method' => 'POST', 'user_agent' => 'Mozilla'];
+        foreach (['cmd=_notify-validate', 'cmd=_xclick', 'cmd=_cart', 'message=$(document).ready(fn)', 'message=$("#header").hide()', 'note=How to unserialize this value', 'note={{unsubscribe_url}}'] as $value) {
+            self::assertSame('log', $waf->evaluate($request + ['body' => $value])['action'], $value);
+        }
+        foreach ([
+            'SX-WAF-CRS-002' => '{"name":"\u00252e\u00252e\u00252fwp-config.php"}',
+            'SX-WAF-CRS-003' => '<a href="jav&#x09;ascript:demo()">',
+            'SX-WAF-CRS-004' => 'cmd=_cart;id',
+            'SX-WAF-CRS-005' => 'url=http://2130706433/',
+            'SX-WAF-CRS-011' => "filename*=UTF-8''file%2epht",
+            'SX-WAF-CRS-017' => str_repeat('field_identifier_name=x&', 7) . 'data=' . base64_encode('<?' . 'php echo 1;'),
+        ] as $id => $body) {
+            self::assertContains($id, $waf->evaluate($request + ['body' => $body])['rules'], $body);
+        }
+        $part = "--a\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n" . 'UNION SELECT 1' . "\r\n--a--";
+        self::assertContains('SX-WAF-CRS-001', $waf->evaluate($request + ['body' => $part, 'content_type' => 'multipart/form-data; boundary=a'])['rules']);
+        self::assertContains('SX-WAF-CRS-013', $waf->evaluate($request + ['headers' => ['x-forwarded-host' => 'foreign.example']])['rules']);
+        self::assertContains('SX-WAF-CRS-020', $waf->evaluate($request + ['query_string' => 'next=//other-domain.example/path'])['rules']);
+        self::assertSame('block', $waf->evaluate($request + ['body_sources' => ['upload_code']], true)['action']);
+    }
+
+    public function testWordPressUploadsAndOrdinaryRedirectFieldsRemainUsable(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        foreach ([true, false] as $early) {
+            foreach (['action=upload-plugin', 'action=upload-theme', 'action=upload-attachment', 'name=Jacob&redirect_to=/wp-admin/index.php'] as $query) {
+                $request = ['uri' => '/wp-admin/update.php?' . $query, 'query_string' => $query, 'method' => 'POST', 'user_agent' => 'Mozilla'];
+                self::assertSame('log', $waf->evaluate($request, $early)['action'], $query);
+                self::assertContains('SX-WAF-CRS-011', $waf->evaluate($request + ['body' => 'filename="test&file.pht"'], $early)['rules']);
+            }
+            self::assertContains('SX-WAF-CRS-012', $waf->evaluate(['query_string' => 'action=upload'], $early)['rules']);
+        }
+    }
+
+    public function testShortTagInPictureBytesIsNoCode(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'uploadCode');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        // Bytes such as these occur in about one of a hundred pictures of 1 MB.
+        foreach (["\x91<?\$a\x02\xF3\x88=", "<? \$Q(\x00\x10", "<?\x07\$_", '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'] as $picture) {
+            self::assertFalse($method->invoke(null, "\xFF\xD8\xFF\xE0" . $picture . "\xFF\xD9"), bin2hex($picture));
+        }
+        foreach (['<' . '?php system(1);', '<' . '?=`id`; $a=$b;', '<' . '?$a=$_GET[1];$a();', '<' . "? \$f = \$_POST['f'];"] as $code) {
+            self::assertTrue($method->invoke(null, "\xFF\xD8\xFF\xE0" . $code), $code);
+        }
+    }
+
+    public function testVisitorPagesOfOtherSitesInHeadersAreNoRedirect(): void
+    {
+        $waf = new MinimalWaf(null, new WafSettings(['mode' => 'enforce']));
+        $own = (string) parse_url(home_url('/'), PHP_URL_HOST);
+        foreach ([
+            ['headers' => ['cookie' => 'a=1; return_to=https://other.example/checkout', 'referer' => 'https://search.example/?next=https://other.example/']],
+            ['headers' => ['x-forwarded-host' => $own]],
+            ['headers' => ['x-forwarded-host' => $own . ', www.' . $own]],
+            ['query_string' => 'redirect_to=//www.' . $own . '/cart'],
+        ] as $request) {
+            self::assertSame([], $waf->evaluate($request + ['uri' => '/', 'method' => 'GET', 'user_agent' => 'Mozilla'])['rules'], (string) json_encode($request));
+        }
+        foreach (['other.example', $own . ', other.example', 'other.example, ' . $own] as $host) {
+            self::assertContains('SX-WAF-CRS-013', $waf->evaluate(['uri' => '/', 'method' => 'GET', 'headers' => ['x-forwarded-host' => $host]])['rules'], $host);
+        }
+    }
+
+    public function testOnlyAPageOfTheSameAddressCountsAsSamePage(): void
+    {
+        $method = new \ReflectionMethod(\ShieldX\Core\Plugin::class, 'sentFromSamePage');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $host = ['host' => 'admin.example:8443'];
+        foreach ([
+            [true, ['sec-fetch-site' => 'same-origin', 'origin' => 'https://other-name.example']],
+            [true, ['origin' => 'https://admin.example:8443']],
+            [true, ['referer' => 'https://admin.example:8443/wp-admin/']],
+            [false, []],
+            [false, ['origin' => 'null']],
+            [false, ['sec-fetch-site' => 'cross-site', 'origin' => 'https://admin.example:8443']],
+            [false, ['sec-fetch-site' => 'none']],
+            [false, ['origin' => 'https://admin.example']],
+            [false, ['origin' => 'https://evil.example', 'referer' => 'https://admin.example:8443/']],
+            [false, ['referer' => 'https://admin.example:8443@evil.example/']],
+        ] as [$expected, $headers]) {
+            self::assertSame($expected, $method->invoke(null, ['headers' => $headers + $host]), (string) json_encode($headers));
+        }
+    }
+
+    public function testKnownSenderIsCheckedByVirtualPatchesOnly(): void
+    {
+        $patch = ['id' => 'SX-VP-TEST', 'category' => 'virtual_patch', 'virtual_patch' => true, 'fields' => ['body'], 'patterns' => ['~weak_field=1~'], 'score' => 100, 'action' => 'block'];
+        $waf = new MinimalWaf(array_merge(MinimalWaf::defaultRules(), [$patch]), new WafSettings(['mode' => 'enforce']));
+        $request = ['uri' => '/wp-admin/admin-ajax.php', 'method' => 'POST', 'body' => 'code=<script>track()</script>' . str_repeat('x', 700000)];
+        self::assertSame('block', $waf->evaluate($request)['action']);
+        foreach ([true, false] as $early) {
+            self::assertSame([], $waf->evaluate($request + ['patches_only' => true], $early)['rules']);
+            self::assertSame(['SX-VP-TEST'], $waf->evaluate(['body' => 'weak_field=1&code=<script>'] + $request + ['patches_only' => true], $early)['rules']);
+        }
+    }
+
+    public function testMultipartCodeSampleIsNotAnUploadedFile(): void
+    {
+        $method = new \ReflectionMethod(MinimalWaf::class, 'multipartInspectionText');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $type = 'multipart/form-data; boundary=test';
+        foreach (['' => false, '; filename="sample.txt"' => true] as $filename => $expected) {
+            $body = "--test\r\nContent-Disposition: form-data; name=\"sample\"$filename\r\n\r\n<?php echo 1;\r\n--test--";
+            $code = false;
+            $text = $method->invokeArgs(null, [$body, $type, 8192, &$code]);
+            self::assertStringContainsString('<?php echo 1;', $text);
+            self::assertSame($expected, $code);
+        }
+    }
+
+    public function testUploadInspectionIsBoundedAndSpansChunks(): void
+    {
+        $stream = fopen('php://memory', 'w+b');
+        fwrite($stream, str_repeat('X', 65534) . '<?' . 'php echo 1;');
+        rewind($stream);
+        $method = new \ReflectionMethod(MinimalWaf::class, 'uploadStreamContainsCode');
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
+        $budget = 65536;
+        self::assertFalse($method->invokeArgs(null, [$stream, &$budget]));
+        self::assertSame(0, $budget);
+        rewind($stream);
+        $budget = 131072;
+        self::assertTrue($method->invokeArgs(null, [$stream, &$budget]));
+        fclose($stream);
+    }
+
     public function testRequestTextSanitizerRemovesUnicodeLineSeparators(): void
     {
         $method = new \ReflectionMethod(MinimalWaf::class, 'sanitizeRequestText');
@@ -550,6 +688,7 @@ final class MinimalWafTest extends TestCase
             'body' => 'option_name=users_can_register',
         ];
         self::assertContains('SX-WAF-WP-008', $waf->evaluate($request)['blocking_rules']);
+        self::assertContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['body' => 'users_can_register=1']))['blocking_rules']);
         self::assertNotContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['uri' => '/contact']))['rules']);
         self::assertNotContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['method' => 'GET']))['rules']);
         self::assertNotContains('SX-WAF-WP-008', $waf->evaluate(array_replace($request, ['body' => 'option_name=widget_title']))['rules']);
@@ -1920,7 +2059,7 @@ final class MinimalWafTest extends TestCase
         ]);
         $local = $waf->evaluate([
             'uri' => '/wp-login.php',
-            'query_string' => 'redirect_to=http%3A%2F%2Flocalhost%3A8080%2Fwp-admin%2F%3Fsecretpath',
+            'query_string' => 'redirect_to=https%3A%2F%2Fexample.test%2Fwp-admin%2F%3Fsecretpath',
             'user_agent' => 'Mozilla',
             'method' => 'GET',
         ]);

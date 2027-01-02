@@ -162,6 +162,9 @@ namespace ShieldX\Tests {
                 new GoogleDriveClient($googleSettings, $this->fakeGoogleHttp())
             );
 
+            $before = file_get_contents($catalogPath);
+            self::assertSame('unavailable', $fresh->integrityMetadata('db-20260628-010203-abcdef0123456789abcdef0123456789', false));
+            self::assertSame($before, file_get_contents($catalogPath));
             self::assertSame([], $fresh->mergeDatabaseBackups([], 8));
         }
 
@@ -1821,6 +1824,36 @@ namespace ShieldX\Tests {
         }
 
         /** Issue 1389: the browser sends a large backup in short requests. */
+        public function testWeeklyChecksVerifyParentsPairedDatabaseAndRemoteMetadata(): void
+        {
+            $storage = new FileStorage($this->baseDir);
+            $base = $this->partsPoint($storage, $this->pointId('a'));
+            $leaf = $this->partsPoint($storage, $this->pointId('b'), 2, $base['restore_id']);
+            $db = new \ShieldX\Maintenance\DatabaseBackupManager(null, $storage);
+            $manager = new \ShieldX\Maintenance\RestorePointManager($storage, $db);
+            $cursor = [];
+            for ($i = 0; $i < 50; $i++) {
+                $step = $manager->verifyPointIntegrity($leaf['restore_id'], 0.0, $cursor);
+                if ($step['status'] !== 'running') {
+                    break;
+                }
+                $cursor = $step['cursor'];
+            }
+            self::assertGreaterThan(2, $i);
+            self::assertSame('verified', $step['status']);
+            $drive = $this->driveManager($storage);
+            self::assertSame('uploaded', $drive->handleRestorePointCreated($base)['remote_status']);
+            self::assertSame('metadata_only', $drive->integrityMetadata($base['restore_id'], true));
+            self::assertSame('metadata_only', $drive->integrityMetadata($base['database_backup_id'], false));
+            $this->drive->fail = static function () { return FakeDrive::outage(); };
+            self::assertSame('unavailable', $drive->integrityMetadata($base['restore_id'], true));
+            self::assertSame([], $this->drive->deleted);
+            $file = $base['path'] . '/files/f0.txt';
+            file_put_contents($file, str_repeat('x', filesize($file)));
+            self::assertSame('corrupt', $manager->verifyPointIntegrity($leaf['restore_id'])['status']);
+            self::assertFileExists($leaf['path'] . '/manifest.json');
+        }
+
         public function testUploadStepsContinueUntilTheBackupIsComplete(): void
         {
             $storage = new FileStorage($this->baseDir);
@@ -2326,12 +2359,16 @@ namespace ShieldX\Tests {
             $manager = $this->driveManager($storage);
             $total = count($this->drive->names());
 
+            \ShieldX\Maintenance\BackupIntegrity::remember('point', $child['restore_id']);
+            \ShieldX\Maintenance\BackupIntegrity::remember('database', $child['database_backup_id']);
             $refused = $manager->forgetDrivePoint($point['restore_id']);
             self::assertFalse($refused['ok']);
             self::assertStringContainsString('newer restore point', $refused['message']);
             self::assertFalse($manager->forgetDrivePoint($this->pointId('d'))['ok']);
 
             self::assertTrue($manager->forgetDrivePoint($child['restore_id'])['ok']);
+            self::assertSame($child['restore_id'], get_option('shieldx_integrity_point_retired'));
+            self::assertSame($child['database_backup_id'], get_option('shieldx_integrity_database_retired'));
             self::assertSame([], $this->drive->deleted);
             self::assertArrayNotHasKey($child['restore_id'], $this->driveCatalog($storage)['restore_points']);
             // An outage keeps the list. The next run continues.

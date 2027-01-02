@@ -43,6 +43,61 @@ final class DatabaseExactRestoreTest extends TestCase
         return $method->invoke($manager, ...$args);
     }
 
+    public function testResumableVerificationAndPortableRecovery(): void
+    {
+        $manager = new DatabaseBackupManager(new ExactRestoreWpdb(['id']), new FileStorage($this->root));
+        $id = 'db-20261222-170809-23e5058ff4be6be5dd00fad9a979d1d6';
+        self::assertSame('missing', $manager->verifyArchiveIntegrity($id)['status']);
+        mkdir($manager->backupDirectory(), 0700, true);
+        $path = $this->invoke($manager, 'backupPath', $id, true);
+        $zip = new \ZipArchive();
+        self::assertTrue($zip->open($path, \ZipArchive::CREATE));
+        $table = ['name' => 'wp_data', 'create_sql' => 'CREATE TABLE wp_data (id text) ENGINE=MyISAM', 'rows_exported' => 2];
+        $engines = $this->invoke($manager, 'restoreEngines', [$table, ['name' => 'wp_unknown'], ['name' => 'wp_ok', 'create_sql' => 'CREATE TABLE wp_ok (id int) ENGINE=InnoDB']]);
+        self::assertSame(['wp_data' => 'MYISAM', 'wp_unknown' => 'UNKNOWN', 'wp_ok' => 'INNODB'], $engines);
+        foreach (['first', str_repeat('secret row', 120000)] as $n => $value) {
+            $raw = json_encode([['id' => $value]]);
+            $name = sprintf('parts/table-000000-page-%012d.json', $n);
+            $table['pages'][] = ['path' => $name, 'bytes' => strlen($raw), 'sha256' => hash('sha256', $raw), 'rows' => 1];
+            $zip->addFromString($name, $raw);
+        }
+        $manifest = ['backup_id' => $id, 'format' => 'shieldx-db-json-v2', 'tables' => [$table]];
+        $manifest['signature'] = ['value' => $this->invoke($manager, 'signPayload', $manifest)];
+        $zip->addFromString($id . '.json', json_encode($manifest));
+        self::assertTrue($zip->close());
+        $step = $manager->verifyArchiveIntegrity($id, 0);
+        self::assertSame('running', $step['status']);
+        self::assertSame('verified', $manager->verifyArchiveIntegrity($id, 0, $step['cursor'])['status']);
+        self::assertSame('changed', $manager->verifyArchiveIntegrity($id, 0, ['identity' => 'old'])['status']);
+
+        $key = \ShieldX\Maintenance\PortableBackup::key($this->root . '/key', true);
+        $copy = $this->root . '/copy';
+        \ShieldX\Maintenance\PortableBackup::seal($copy, $key, 'site-a', static function ($writer) use ($manager, $id) {
+            return $manager->verifyArchiveIntegrity($id, 0, [], $writer);
+        });
+        $stored = file_get_contents($copy);
+        self::assertStringNotContainsString('secret row', $stored);
+        self::assertStringNotContainsString('wp_data', $stored);
+        $out = $this->root . '/out';
+        foreach ([[random_bytes(32), 'site-a', $stored], [$key, 'site-b', $stored], [$key, 'site-a', substr($stored, 0, -2)],
+            [$key, 'site-a', $stored . '!'], [$key, 'site-a', substr_replace($stored, '!', 120, 1)]] as [$candidate, $scope, $bytes]) {
+            file_put_contents($copy, $bytes);
+            try {
+                \ShieldX\Maintenance\PortableBackup::recover($copy, $candidate, $scope, $out);
+                self::fail('Expected rejection before extraction');
+            } catch (\RuntimeException $error) {
+                self::assertDirectoryDoesNotExist($out);
+            }
+        }
+        file_put_contents($copy, $stored);
+        \ShieldX\Maintenance\PortableBackup::recover($copy, $key, 'site-a', $out);
+        self::assertSame($raw, file_get_contents($out . '/' . $id . '/0/1.json'));
+        self::assertTrue($zip->open($path));
+        $zip->addFromString($name, '[]');
+        $zip->close();
+        self::assertSame('invalid', $manager->verifyArchiveIntegrity($id)['status']);
+    }
+
     public function testIssue1408EveryColumnNameOfTheServerIsWrittenBack(): void
     {
         $names = ['id', 'Phone Number', "na\xC3\xAFve", 'a.b', '50%', '%s x', 'b`t', "q'x\"y", '2024'];
@@ -224,7 +279,7 @@ SQL;
             ['`n` varchar(20) COLLATE utf8mb4_unicode_ci', '`n` varchar(20) COLLATE utf8mb4_bin'],
             ['utf8mb3 COLLATE utf8mb3_general_ci', 'utf8mb4 COLLATE utf8mb4_general_ci'],
             ["it''s, (x) int(11)'", "it''s, (x) int'"],
-            ["  KEY `k` (`n`(5)),\n", ''],
+            ['  KEY `k` (`n`(5)),', ''],
             ['KEY `k` (`n`(5))', 'KEY `k` (`n`(6))'],
             ['UNIQUE KEY', 'KEY'],
             ['REFERENCES `wp_s2` (`id`)', 'REFERENCES `wp_s3` (`id`)'],

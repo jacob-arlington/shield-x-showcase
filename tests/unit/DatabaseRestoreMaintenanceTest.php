@@ -47,6 +47,20 @@ final class DatabaseRestoreMaintenanceTest extends TestCase
         self::assertFileDoesNotExist(self::path());
     }
 
+    public function testRejectsQueryContinuationAndConflictingFields(): void
+    {
+        self::assertTrue(DatabaseRestoreMaintenance::begin(self::ID));
+        $valid = ['action' => 'shieldx_continue_backup', 'backup_id' => self::ID];
+        self::assertTrue($this->closed('admin-post.php', $valid + ['_wpnonce' => '']));
+        $_GET = $valid;
+        try {
+            self::assertTrue($this->closed('admin-post.php'));
+            self::assertTrue($this->closed('admin-post.php', $valid));
+        } finally {
+            $_GET = [];
+        }
+    }
+
     public function testMarkerOfAnUpdateOrAnotherRestoreIsKept(): void
     {
         $update = '<?php $upgrading = ' . time() . '; ?>';
@@ -132,13 +146,15 @@ final class DatabaseRestoreMaintenanceTest extends TestCase
     {
         $server = $_SERVER['SCRIPT_NAME'] ?? null;
         $_SERVER['SCRIPT_NAME'] = '/wp-admin/' . $script;
-        $_GET = $query;
+        $old = [$_POST, $_SERVER['REQUEST_METHOD'] ?? ''];
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+        $_POST = $query + ['_wpnonce' => 'test'];
         try {
             require self::path();
             return time() + $later - $upgrading < 600;
         } finally {
             $_SERVER['SCRIPT_NAME'] = $server;
-            $_GET = [];
+            [$_POST, $_SERVER['REQUEST_METHOD']] = $old;
         }
     }
 
@@ -199,9 +215,12 @@ final class DatabaseRestoreMaintenanceTest extends TestCase
         self::assertMatchesRegularExpression('/^<\?php\n\/\/ SHIELD-X database restore ' . $key . '\n\/\/ Started \d+\n\$upgrading = \d+;\n'
             . preg_quote("if ((defined('WP_CLI') && WP_CLI)\n"
                 . "    || (basename((string) (\$_SERVER['SCRIPT_NAME'] ?? '')) === 'admin-post.php'\n"
-                . "        && in_array(\$_GET['action'] ?? '', ['shieldx_continue_backup', 'shieldx_resume_backup'], true)\n"
-                . "        && is_string(\$_GET['backup_id'] ?? null)\n"
-                . "        && hash('sha256', \$_GET['backup_id']) === '" . $key . "')) {\n    \$upgrading = 0;\n}\n", '/') . '$/D',
+                . "        && (\$_SERVER['REQUEST_METHOD'] ?? '') === 'POST'\n"
+                . "        && !isset(\$_GET['action']) && !isset(\$_GET['backup_id']) && !isset(\$_GET['_wpnonce'])\n"
+                . "        && is_string(\$_POST['_wpnonce'] ?? null) && \$_POST['_wpnonce'] !== ''\n"
+                . "        && in_array(\$_POST['action'] ?? '', ['shieldx_continue_backup', 'shieldx_resume_backup'], true)\n"
+                . "        && is_string(\$_POST['backup_id'] ?? null)\n"
+                . "        && hash('sha256', \$_POST['backup_id']) === '" . $key . "')) {\n    \$upgrading = 0;\n}\n", '/') . '$/D',
             (string) file_get_contents(self::path()));
     }
 

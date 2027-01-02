@@ -39,7 +39,7 @@ final class FileTypeSettingsTest extends TestCase
     {
         self::assertSame([
             'php', 'php0', 'php1', 'php2', 'php3', 'php4', 'php5', 'php6', 'php7', 'php8', 'php9',
-            'phtml', 'phar', 'inc', 'js',
+            'phtml', 'pht', 'phps', 'phar', 'inc', 'js',
             'htaccess', 'env', 'sql', 'json',
             'other',
         ], FileTypeSettings::defaultTypes());

@@ -12,8 +12,8 @@ use ShieldX\Support\Json;
 
 final class DatabaseScanner
 {
-    public const ENGINE_VERSION = 'shieldx-db-scanner-0.3.0';
-    public const DEEP_ENGINE_VERSION = 'shieldx-db-scanner-deep-1.1.0';
+    public const ENGINE_VERSION = 'shieldx-db-scanner-0.4.0';
+    public const DEEP_ENGINE_VERSION = 'shieldx-db-scanner-deep-1.2.0';
     public const DEEP_PHASE_OPTIONS = 'options';
     public const DEEP_PHASE_POSTS = 'posts';
     public const DEEP_PHASE_POSTMETA = 'postmeta';
@@ -1187,12 +1187,25 @@ final class DatabaseScanner
             return true;
         }
 
-        if (preg_match('~<iframe\b[^>]*(?:display\s*:\s*none|width\s*=\s*["\']?0|height\s*=\s*["\']?0)~is', $value)) {
+        if (preg_match('~<iframe\b[^>]*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?![\d.])|(?:left|top)\s*:\s*-\d{3,}|\s(?:width|height)\s*=\s*["\']?[01](?!\d)|\bsrc\s*=\s*["\']?\s*data:)~is', $value)) {
             return true;
         }
 
+        if (stripos($value, 'srcdoc') !== false && preg_match('~<iframe\b[^>]*\bsrcdoc\s*=\s*(?:"[^"]{0,4096}|\x27[^\x27]{0,4096})(?:<script\b|\bon[a-z]+\s*=)~i', html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8'))) {
+            return true;
+        }
         if ($this->containsSuspiciousIframeSource($value)) {
             return true;
+        }
+
+        // Remove only the handler itself so other attributes still get inspected.
+        if (stripos($value, 'preload') !== false) {
+            $value = preg_replace_callback('~<link\s[^<>]{1,512}>~i', static function (array $match): string {
+                if (!preg_match('~\srel\s*=\s*(["\x27])preload\1~i', $match[0])) {
+                    return $match[0];
+                }
+                return preg_replace('~\sonload\s*=\s*(["\x27])\s*(?:this\.onload\s*=\s*null\s*;\s*)?this\.rel\s*=\s*(["\x27])stylesheet\2\s*;?\s*\1~i', '', $match[0]) ?? $match[0];
+            }, $value) ?? $value;
         }
 
         // Skip only a complete quoted no-op href. Continue checking the rest of the row.
@@ -1222,7 +1235,18 @@ final class DatabaseScanner
             return false;
         }
 
-        foreach (['youtube.com', 'youtube-nocookie.com', 'youtu.be', 'vimeo.com', 'player.vimeo.com', 'soundcloud.com', 'open.spotify.com', 'maps.google.com', 'www.google.com'] as $trustedHost) {
+        $port = wp_parse_url($url, PHP_URL_PORT);
+        if (preg_match('~(?:^|\.)xn--|/(?:gate|inject|tds)\b~i', $url)
+            || (stripos($this->homeUrl, 'https://') === 0 && stripos($url, 'http://') === 0)) {
+            return false;
+        }
+        if ($this->sameSite($url)) {
+            return true;
+        }
+        if ($port !== null && $port !== 443) {
+            return false;
+        }
+        foreach (['calendar.google.com', 'docs.google.com', 'drive.google.com', 'calendly.com', 'loom.com', 'hubspot.com', 'hsforms.com', 'wistia.net', 'cloudflarestream.com', 'videodelivery.net', 'mediadelivery.net', 'embed.music.apple.com', 'typeform.com', 'airtable.com', 'figma.com', 'js.stripe.com', 'paypal.com', 'platform.twitter.com', 'instagram.com', 'facebook.com', 'tiktok.com', 'linkedin.com', 'datawrapper.dwcdn.net', 'canva.com', 'miro.com', 'slideshare.net', 'scribd.com', 'openstreetmap.org', 'youtube.com', 'youtube-nocookie.com', 'youtu.be', 'vimeo.com', 'player.vimeo.com', 'soundcloud.com', 'open.spotify.com', 'maps.google.com', 'www.google.com'] as $trustedHost) {
             if ($host === $trustedHost || substr($host, -strlen('.' . $trustedHost)) === '.' . $trustedHost) {
                 return true;
             }
@@ -1231,11 +1255,43 @@ final class DatabaseScanner
         return false;
     }
 
+    private function sameSite(string $url): bool
+    {
+        // A localized path can be percent-encoded. Keep the stricter checks on the authority.
+        if ($this->homeUrl === '' || !function_exists('wp_parse_url')
+            || preg_match('~[\\\\\s]~', $url)
+            || !preg_match('~^(?:https?:)?//[^/?#&@%]+(?:[/?#]|$)~i', $url)) {
+            return false;
+        }
+        $home = strtolower((string) wp_parse_url($this->homeUrl, PHP_URL_HOST));
+        $host = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
+        return $host !== '' && preg_replace('/^www\./', '', $host) === preg_replace('/^www\./', '', $home)
+            && wp_parse_url($url, PHP_URL_PORT) === wp_parse_url($this->homeUrl, PHP_URL_PORT);
+    }
+
+    private function localRedirect(string $target): bool
+    {
+        if (preg_match('~[\\\\\x00-\x20]|&(?:#|[a-z]+;)~i', $target)) {
+            return false;
+        }
+        return preg_match('~^(?:/(?!/)|[?#])~', $target) === 1
+            || (preg_match('~^https?://~i', $target) && $this->sameSite($target));
+    }
+
     private function containsSuspiciousRedirect(string $value): bool
     {
-        return (bool) preg_match('~<meta\b[^>]+http-equiv\s*=\s*["\']?refresh[^>]+url\s*=~is', $value)
-            || (bool) preg_match('~\b(?:window|document|top)\.location(?:\.href|\.replace)?\s*=~i', $value)
-            || (bool) preg_match('~\blocation\.(?:href|replace)\s*\(~i', $value);
+        $pattern = '~<meta\b[^>]+http-equiv\s*=\s*["\x27]?refresh[^>]+url\s*=\s*|\b(?:window|document|top)\.location(?:\.href|\.replace)?\s*=(?!=)\s*|\blocation\.(?:href|replace)\s*\(\s*~i';
+        $offset = 0;
+        while (preg_match($pattern, $value, $match, PREG_OFFSET_CAPTURE, $offset)) {
+            $offset = $match[0][1] + strlen($match[0][0]);
+            $literal = $match[0][0][0] === '<'
+                ? '~\G([^<>"\x27\s]+)(?=["\x27]\s*/?>|>)~'
+                : '~\G(["\x27])([^"\x27<>]*+)\1\s*(?=[;)}]|</script>|\z)~i';
+            if (!preg_match($literal, $value, $target, 0, $offset) || !$this->localRedirect($target[2] ?? $target[1])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function containsRemoteLoader(string $value): bool

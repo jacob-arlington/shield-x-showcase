@@ -427,6 +427,29 @@ final class CoreFileVerifier
         return $this->officialHashesCache;
     }
 
+    public function reviewChecksum(string $path, string $localHash, bool $savedOnly = false): string
+    {
+        if (!$this->isCorePath($path) || !preg_match('/^[a-f0-9]{64}$/Di', $localHash)) {
+            return 'unverified';
+        }
+        $path = $this->releasePath($path);
+        if ($savedOnly && $this->preparedSourceDir === '' && $this->officialHashesCache === null) {
+            $hashes = $this->readHashManifest();
+            if (!$hashes) {
+                return 'unverified';
+            }
+            $this->officialHashesCache = $hashes;
+        }
+        $hashes = $this->officialHashes();
+        if (isset($hashes[$path])) {
+            return hash_equals($hashes[$path], strtolower($localHash)) ? 'verified' : 'mismatch';
+        }
+        if (!$hashes || strpos($path, '/') === false || in_array(basename($path), ['error_log', '.htaccess', '.user.ini'], true)) {
+            return 'unverified';
+        }
+        return 'unexpected';
+    }
+
     public function isOfficialCoreMatch(string $path, string $localHash = ''): bool
     {
         try {

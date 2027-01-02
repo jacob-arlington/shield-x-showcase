@@ -40,6 +40,15 @@ if (!function_exists('wp_salt')) {
     }
 }
 
+if (!function_exists('plugin_basename')) {
+    function plugin_basename($file)
+    {
+        $file = str_replace('\\', '/', $file);
+        $root = defined('WP_PLUGIN_DIR') ? rtrim(str_replace('\\', '/', WP_PLUGIN_DIR), '/') . '/' : '';
+        return $root !== '' && strpos($file, $root) === 0 ? substr($file, strlen($root)) : basename($file);
+    }
+}
+
 if (!function_exists('wp_json_encode')) {
     function wp_json_encode($data, $options = 0, $depth = 512)
     {

@@ -13,7 +13,7 @@ use ShieldX\Support\RequestPath;
 
 final class MinimalWaf
 {
-    public const ENGINE_VERSION = 'shieldx-regex-waf-v6';
+    public const ENGINE_VERSION = 'shieldx-regex-waf-v7';
     public const TRUNCATED_BODY_RULE = 'SHIELDX-WAF-BODY-TRUNCATED';
     public const MAX_BODY_BYTES = WafSettings::DEFAULT_MAX_BODY_INSPECTION_BYTES;
     public const TRUNCATED_ADDRESS_RULE = 'SHIELDX-WAF-REQUEST-TRUNCATED';
@@ -143,7 +143,7 @@ final class MinimalWaf
     private const WEBSHELL_NAMES = [
         '~\b(?:wso|r57|b374k|indoxploit|filesman|alfacgiapi|minishell)\b~i',
         '~\bc99\.(?:php[0-9]?|phtml|phar)\b~i',
-        '~(?:^|[?&\s])(?:a|act|action)\s*=\s*(?:shell|cmd|upload(?!-attachment(?:[&\s]|$))|filemanager|terminal)\b~i',
+        '~(?:^|[?&\s])(?:a|act|action)\s*=\s*(?:shell|cmd|upload(?!-(?:attachment|plugin|theme)(?:[&\s]|$))|filemanager|terminal)\b~i',
     ];
     private const PHP_CODE = [
         '~<\?(?:php\b|=)~i',
@@ -351,7 +351,7 @@ final class MinimalWaf
      * @param array<string,mixed> $request
      * @return array<string,mixed>
      */
-    public function evaluate(array $request): array
+    public function evaluate(array $request, bool $early = false): array
     {
         $startedAt = self::elapsedClock();
         $cpuStartedAt = self::processCpuSeconds();
@@ -369,17 +369,31 @@ final class MinimalWaf
         $pcreErrors = [];
         $pcreErrorEncountered = false;
         $scoreThresholdAction = 'none';
-        $jetpackBackupRequest = $this->isSignedJetpackBackupRequest($request);
+        $jetpackBackupRequest = !$early && $this->isSignedJetpackBackupRequest($request);
         $bodyBytes = min($this->maxBodyBytes, is_scalar($request['body'] ?? null) ? strlen((string) $request['body']) : 0);
         $timeLimitMs = self::MAX_EVALUATION_TIME_MS * max(1, (int) ceil($bodyBytes / self::MAX_BODY_BYTES));
         $addressBytes = max(0, self::addressBytes($request) - self::FREE_ADDRESS_BYTES);
         $timeLimitMs += min(self::MAX_EXTRA_ADDRESS_TIME_MS, (int) floor(self::MAX_EVALUATION_TIME_MS * $addressBytes / self::ADDRESS_BYTES_PER_SHARE));
         $deadline = $startedAt + ($timeLimitMs / 1000);
+        $rules = $this->rules;
+        $patchesOnly = !empty($request['patches_only']);
+        if ($patchesOnly) {
+            $rules = array_filter($rules, static function (array $rule): bool {
+                return !empty($rule['virtual_patch']);
+            });
+        } elseif ($early) {
+            $rules = array_filter($rules, static function (array $rule): bool {
+                return !empty($rule['virtual_patch']) || in_array($rule['id'] ?? '', [
+                    'SX-WAF-CRS-010', 'SX-WAF-CRS-011', 'SX-WAF-CRS-012', 'SX-WAF-CRS-014', 'SX-WAF-CRS-018',
+                    'SX-WAF-CRS-019', 'SX-WAF-WP-002', 'SX-WAF-WP-CS-001', 'SX-WAF-WP-008',
+                ], true);
+            });
+        }
         // Preparing many long headers takes time too. When this stops early, the first check below finds the same limit.
         $isLate = static function () use ($deadline, $cpuStartedAt, $timeLimitMs): bool {
             return self::evaluationBudgetReason($deadline, 0, self::elapsedClock(), $cpuStartedAt, self::MAX_PATTERN_EVALUATIONS, $timeLimitMs) !== '';
         };
-        [$surfaces, $surfaceParts] = self::buildInspectionSurfaces($request, $this->maxBodyBytes, self::requiredInspectionSurfaces($this->rules), self::MAX_HEADER_VALUE_BYTES, $isLate);
+        [$surfaces, $surfaceParts] = self::buildInspectionSurfaces($request, $this->maxBodyBytes, self::requiredInspectionSurfaces($rules), self::MAX_HEADER_VALUE_BYTES, $isLate);
         $bodyRepresentations = $surfaceParts['body'] ?? [];
         $extraParts = 0;
         foreach (array_diff_key($surfaceParts, ['body' => 0]) as $parts) {
@@ -389,7 +403,8 @@ final class MinimalWaf
             + self::PATTERN_EVALUATIONS_PER_EXTRA_PART * min(self::MAX_EXTRA_PARTS, $extraParts);
         $requestPaths = null;
         $requestMethods = null;
-        $editorTrusted = !empty($request['body']) && self::trustedEditorBody($request);
+        $editorTrusted = !$early && !empty($request['body']) && self::trustedEditorBody($request);
+        $externalRedirects = [];
         $copiesWithoutPlainText = [];
         $copiesWithoutPostText = null;
         $patchCopies = [];
@@ -399,7 +414,7 @@ final class MinimalWaf
         $step = 'prepare';
         $longestStep = [$preparedAt - $startedAt, $step];
 
-        foreach ($this->rules as $rule) {
+        foreach ($rules as $rule) {
             $now = self::elapsedClock();
             $longestStep = $now - $checkedAt > $longestStep[0] ? [$now - $checkedAt, $step] : $longestStep;
             $lastStep = $now - $checkedAt;
@@ -420,8 +435,11 @@ final class MinimalWaf
             }
 
             $ruleId = (string) ($rule['id'] ?? '');
-            $matchedField = '';
+            $matchedField = $ruleId === 'SX-WAF-CRS-011' && in_array('upload_code', (array) ($request['body_sources'] ?? []), true) ? 'body' : '';
 
+            if ($ruleId === 'SX-WAF-CRS-013' && self::unexpectedForwardedHost($request)) {
+                $matchedField = 'headers';
+            }
             foreach (self::ruleFieldsForRequest($rule, $jetpackBackupRequest) as $field) {
                 // The endpoint name alone is not enumeration on a verified Jetpack callback, or when the owner allows XML-RPC.
                 // Keep this rule's query_string inspection and every other rule intact.
@@ -448,6 +466,11 @@ final class MinimalWaf
                 }
 
                 foreach ($values as $value) {
+                    if ($field === 'query_string' && ($ruleId === 'SX-WAF-CRS-013' || $ruleId === 'SX-WAF-CRS-020')) {
+                        $value = $externalRedirects[$value] = $externalRedirects[$value] ?? self::externalRedirects($value);
+                    } elseif ($field === 'headers' && $ruleId === 'SX-WAF-CRS-013') {
+                        $value = self::hostLines($value);
+                    }
                     if ($signedInEditor && $ruleId === 'SX-WAF-WP-003') {
                         // Authors and users are ordinary editor requests. Install and XML-RPC probes still count.
                         $value = (string) preg_replace('~(?:/wp-json|\brest_route=)/+wp/v2/users|[?&]author=[\s,.+-]*\d+~i', '', $value);
@@ -595,7 +618,7 @@ final class MinimalWaf
             ];
         }
 
-        if (!$jetpackBackupRequest && self::hasTruncatedBody($request, $surfaces, $this->maxBodyBytes)) {
+        if (!$early && !$patchesOnly && !$jetpackBackupRequest && self::hasTruncatedBody($request, $surfaces, $this->maxBodyBytes)) {
             $truncatedBodyRuleId = self::TRUNCATED_BODY_RULE;
             $matched[] = $truncatedBodyRuleId;
             if (!$editorTrusted) {
@@ -719,6 +742,104 @@ final class MinimalWaf
                 return $value !== '';
             })),
             'analysis_time_ms' => round((self::elapsedClock() - $startedAt) * 1000, 3),
+        ];
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function unexpectedForwardedHost(array $request): bool
+    {
+        if (!empty($request['trusted_proxy']) || !is_array($request['headers'] ?? null)) {
+            return false;
+        }
+        $forwarded = $request['headers']['x-forwarded-host'] ?? '';
+        if (!is_string($forwarded) || trim($forwarded) === '' || !function_exists('wp_parse_url')) {
+            return false;
+        }
+        $own = self::ownHosts();
+        // Several proxies in a row write a list: "shop.example, shop.example".
+        foreach (explode(',', $forwarded) as $part) {
+            $host = self::plainHost((string) wp_parse_url('https://' . trim($part), PHP_URL_HOST));
+            if ($host === '' || !in_array($host, $own, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @return array<int,string> */
+    private static function ownHosts(): array
+    {
+        $hosts = [];
+        foreach ([function_exists('home_url') ? home_url('/') : '', function_exists('site_url') ? site_url('/') : ''] as $url) {
+            if ($url !== '' && function_exists('wp_parse_url')) {
+                $hosts[] = self::plainHost((string) wp_parse_url($url, PHP_URL_HOST));
+            }
+        }
+        return array_values(array_unique(array_filter($hosts)));
+    }
+
+    /** A site answers with and without www. */
+    private static function plainHost(string $host): string
+    {
+        return (string) preg_replace('~^www\.~', '', strtolower($host));
+    }
+
+    /** The lines that name the site. Pages of other sites in Referer or Cookie are ordinary. */
+    private static function hostLines(string $headers): string
+    {
+        return preg_match_all('~^(?:host|x-forwarded-host|x-original-host):.*~mi', $headers, $lines) ? implode("\n", $lines[0]) : '';
+    }
+
+    private static function externalRedirects(string $query): string
+    {
+        if ((strpos($query, '/') === false && strpos($query, '\\') === false)
+            || !preg_match('~(?:^|[?&\s])(?:redirect_to|redirect|return|return_to|returnurl|next|target|continue|dest|destination|rurl|goto|out|checkout_url)=~i', $query)) {
+            return '';
+        }
+        $sites = self::ownHosts();
+        $allowed = [];
+        $query = str_replace('\\', '/', $query);
+        return preg_replace_callback('~(?:^|[?&\s])(?:redirect_to|redirect|return|return_to|returnurl|next|target|continue|dest|destination|rurl|goto|out|checkout_url)=((?:https?:)?//[^/&?\s]+)~i', static function (array $match) use ($sites, &$allowed): string {
+            $host = function_exists('wp_parse_url') ? strtolower((string) wp_parse_url($match[1], PHP_URL_HOST)) : '';
+            if ($host === '' || strpos($match[1], '@') !== false) {
+                return $match[0];
+            }
+            if (!isset($allowed[$host])) {
+                $hosts = function_exists('apply_filters') && count($allowed) < 8
+                    ? (array) apply_filters('allowed_redirect_hosts', $sites, $host) // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WordPress core filter that names the hosts a site redirects to.
+                    : $sites;
+                $allowed[$host] = in_array($host, $hosts, true) || in_array(self::plainHost($host), $sites, true);
+            }
+            return $allowed[$host] ? '' : $match[0];
+        }, $query) ?? $query;
+    }
+
+    /** Before wp_magic_quotes, request values have no WordPress slashes and the user has not been initialized.
+     * @return array<string,mixed>
+     */
+    public static function earlyRequest(WafSettings $settings): array
+    {
+        $uri = (string) ($_SERVER['REQUEST_URI'] ?? '');
+        $type = (string) ($_SERVER['CONTENT_TYPE'] ?? '');
+        $method = (string) ($_SERVER['REQUEST_METHOD'] ?? '');
+        $limit = $settings->maxBodyInspectionBytes();
+        $body = '';
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- Determine whether PHP parsed a multipart request before application authentication.
+        if (stripos($type, 'multipart/form-data') !== false && (!empty($_POST) || !empty($_FILES))) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Only metadata and text for inspection before application authentication.
+            $body = self::filesMetadataToString($_FILES, $limit);
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Inspection only.
+            self::appendParsedFields($body, $_POST, $limit, '', '', true);
+            $type = '';
+        } elseif (!in_array($method, ['GET', 'HEAD', 'OPTIONS'], true) || self::requestHasEntityBody($_SERVER)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- Bounded raw input, never a supplied file path.
+            $body = (string) file_get_contents('php://input', false, null, 0, $limit);
+        }
+        return [
+            'uri' => $uri, 'path' => explode('?', $uri, 2)[0], 'method' => $method, 'body' => $body,
+            'content_type' => $type, 'user_agent' => (string) ($_SERVER['HTTP_USER_AGENT'] ?? ''),
+            'query_string' => (string) ($_SERVER['QUERY_STRING'] ?? ''), 'headers' => self::headersFromServer($_SERVER, true),
+            'ip' => self::clientIpFromServer($_SERVER, $settings),
         ];
     }
 
@@ -2083,11 +2204,14 @@ final class MinimalWaf
      *
      * @param array<string,mixed> $request
      */
-    private static function sentFromOwnPage(array $request): bool
+    public static function sentFromOwnPage(array $request): bool
     {
+        if (!function_exists('wp_validate_auth_cookie')) {
+            return false;
+        }
         $headers = (array) ($request['headers'] ?? []);
         $origin = $headers['origin'] ?? ($headers['referer'] ?? '');
-        if ($origin === '') {
+        if (!is_string($origin) || $origin === '') {
             return false;
         }
         $source = wp_parse_url($origin);
@@ -2832,7 +2956,8 @@ final class MinimalWaf
                         . '|(?:[;|]|&&)\s*(?-i:ls|(?:(?<=[^a-z\s][;|&])|(?<=[^a-z\s][;|&]\s)|(?<=\d\s[;|&]\s))env)(?!\s\|\s)' . self::COMMAND_END
                         . '|' . self::VALUE_START . '\s*' . self::IP_ADDRESS . '\s*(?:[;|&\r\n]|\\\\[rn])++\s*(?-i:id|ls|pwd|env|dir|ps|ver|hostname)' . self::COMMAND_END . '~i',
                     'backticks' => '~`[^`]+`~',
-                    '~\$\([^)]+\)~',
+                    // jQuery in a message: $(document).ready(...), $("#menu").hide().
+                    '~\$\((?!(?:document|window|this)\)\s*\.|\s*(["\'])[.\#][\w -]{1,64}\1\s*\)\s*\.[a-z]+\()[^)]+\)~',
                     // Fields with these names are also ordinary: "?cmd=view", "?exec=1", "my system = Windows 11".
                     '~\b(?:cmd|exec|system|passthru|shell_exec)\s*=\s*["\']?(?:(?-i:' . self::CHAINED_COMMAND . '|(?:ls|dir|pwd|ps|env|echo|printf|ping|sleep|nslookup|find|rm|ifconfig|ipconfig|netstat|uptime|hostname|systeminfo|tasklist|ver|df|set|net|type|powershell)\b)(?!-)'
                         . '|' . self::COMMAND_LINE . '|\.{0,2}/[\w.*?-]+(?:/|\s|$))'
@@ -2937,7 +3062,7 @@ final class MinimalWaf
                 [
                     // {{name}} and {{first name}} are ordinary placeholders. Every other expression counts. When one "{{" has no
                     // "}}" after it, no later one has, so the search stops.
-                    '~\{\{(?!\{?\s*' . self::PLAIN_PLACEHOLDER . '\s*\}\}|\{?\s*' . self::AD_PLACEHOLDER . '\s*\}\})(?:[^}]++|\}(?!\}))*+(?:\}\}|(*COMMIT)(*FAIL))~i',
+                    '~\{\{(?!\{?\s*(?:' . self::PLAIN_PLACEHOLDER . '|unsubscribe_url|order_number|company_name|tracking_url|order_date|billing_address)\s*\}\}|\{?\s*' . self::AD_PLACEHOLDER . '\s*\}\})(?:[^}]++|\}(?!\}))*+(?:\}\}|(*COMMIT)(*FAIL))~i',
                     '~\{%.*?%\}~s',
                     // Plain dotted placeholders are common in editor copy. Still check executable expressions.
                     '~\$\{(?!(?:[a-z_]\w{0,63}(?:\.[a-z_]\w{0,63}){1,8}|' . self::AD_PLACEHOLDER . ')\})[^}]++\}~i',
@@ -3089,13 +3214,15 @@ final class MinimalWaf
                     '~\b(?:filename|name)\s*=\s*(?:"[^"\r\n]*|[^"\r\n=]{0,1000})(?:\.htaccess|\.htpasswd|\.user\.ini|(?<![\w.-])web\.config)(?:[";&\s]|$)~i',
                     // The content of such a file, which makes the server run pictures as PHP.
                     '~' . self::VALUE_START . '\s*(?:<(?:FilesMatch|Files|IfModule)\b[^>\r\n]{0,200}>(?:\s|\\\\[rnt])*+)?(?:(?:php_(?:admin_)?value\s+)?auto_(?:prepend|append)_file[\s=]+[^\s=]|(?:AddHandler|SetHandler|AddType)\s+[^\s&]{0,80}(?:php|cgi-script))~i',
+                    // The long form filename*=UTF-8''..., and other programs that a server or a computer runs.
+                    '~\bfilename\*?\s*=\s*(?:"[^"\r\n]*|[^"&;=\r\n]{0,200})(?:php\.ini|\.(?:php[0-9s]?|phtml?|pht|phar|shtml|cgi|inc|pl|py|aspx?|jsp|sh|bash|bat|cmd|exe|dll))(?=["&;\r\n]|$)~i',
                 ],
                 45,
                 'CWE-434',
                 'A05:2021 Security Misconfiguration'
             ) + [
                 'needs' => array_fill_keys([0, 1, 2, 4], '~\.(?:ph|shtml|cgi|ht(?:access|passwd)|user\.ini|config)~i')
-                    + [5 => '~_file(?<=_prepend_file|_append_file)|handler(?<=addhandler|sethandler)|dtype(?<=addtype)~i'],
+                    + [5 => '~_file(?<=_prepend_file|_append_file)|handler(?<=addhandler|sethandler)|dtype(?<=addtype)~i', 6 => '~filename\*?\s*=~i'],
                 'field_patterns' => ['field_values' => ['~^filename="[^"\r\n]*(?:\.(?:php[0-9s]?|phtml?|pht|phar|shtml|cgi)\b|(?:\.htaccess|\.htpasswd|\.user\.ini|(?<![\w.-])web\.config)(?=[";&\s]))~im']],
             ],
             self::rule(
@@ -3249,10 +3376,8 @@ final class MinimalWaf
                 'medium',
                 ['query_string', 'headers'],
                 [
-                    '~(?:^|[?&])(?:redirect_to|redirect|return|return_to|next|url|target|continue)=https?://(?:[^/&?]+\.)?(?:evil|attacker|interactsh|burpcollaborator)\b~i',
-                    '~(?:^|[?&])(?:redirect_to|redirect|return|return_to|next|url|target|continue)=https?%3a%2f%2f(?:[^&%]+\.)?(?:evil|attacker|interactsh|burpcollaborator)\b~i',
-                    '~(?:^|[?&])(?:redirect_to|redirect|return|return_to|next|target|continue)=//(?:[^/&?]+\.)?(?:evil|attacker|interactsh|burpcollaborator)\b~i',
-                    '~(?:^|\s)(?:host|x-forwarded-host|x-original-host|x-rewrite-url)\s*:\s*[^ \r\n]*(?:evil|attacker|interactsh|burpcollaborator)\b~i',
+                    '~(?:^|[?&\s])(?:redirect_to|redirect|return|return_to|returnurl|next|target|continue|dest|destination|rurl|goto|out|checkout_url)=(?:https?:)?//[^/&?\s]+~i',
+                    '~(?:^|\n)(?:host|x-forwarded-host|x-original-host):[ \t]*(?:[^\r\n]*[/@\\\\]|[^\s,]+[ \t]+[^\r\n]+|[a-z0-9.-]+:[^0-9\r\n])~i',
                 ],
                 30,
                 'CWE-601',
@@ -3270,7 +3395,8 @@ final class MinimalWaf
                 [
                     self::SERIALIZED_OBJECTS[0],
                     self::SERIALIZED_OBJECTS[1],
-                    '~\b(?:__wakeup|__destruct|unserialize)\b~i',
+                    // The words alone are ordinary in a text about PHP. A call, or a name as the whole value of a field, is not.
+                    '~\b(?:__wakeup|__destruct|unserialize)\s*\(|\bs:\+?\d+:"[^"]{0,160}__(?:wakeup|destruct)\b|[=:]\s*["\']?(?:__wakeup|__destruct|unserialize)(?=$|[&"\',}\]\r\n])~i',
                 ],
                 45,
                 'CWE-502',
@@ -3387,7 +3513,7 @@ final class MinimalWaf
                 'medium',
                 ['query_string'],
                 [
-                    '~(?:^|[?&])redirect_to=(?:/|%2f){2}(?:[a-z0-9-]+\.)*(?:evil|attacker|interactsh|burpcollaborator)(?:\.[a-z0-9-]+)*(?=$|[/?:#&\s]|%2f)~i',
+                    '~(?:^|[?&\s])(?:redirect_to|redirect|return|return_to|returnurl|next|target|continue|dest|destination|rurl|goto|out|checkout_url)=//[^/&?\s]+~i',
                 ],
                 30,
                 'CWE-601',
@@ -3443,7 +3569,7 @@ final class MinimalWaf
      * @param array<string,mixed> $server
      * @return array<string,string>
      */
-    private static function headersFromServer(array $server): array
+    private static function headersFromServer(array $server, bool $early = false): array
     {
         $headers = [];
 
@@ -3470,7 +3596,7 @@ final class MinimalWaf
                 continue;
             }
 
-            $headers[$name] = self::truncate(self::inspectionText((string) $value), self::MAX_HEADER_VALUE_BYTES + 1);
+            $headers[$name] = self::truncate($early ? (string) $value : self::inspectionText((string) $value), self::MAX_HEADER_VALUE_BYTES + 1);
         }
 
         return $headers;
@@ -3494,7 +3620,7 @@ final class MinimalWaf
         $knownFormEndpoint = self::isKnownFormEndpoint($server, $contentType);
 
         if (self::mediaType($contentType) === 'multipart/form-data') {
-            return self::multipartBodyFromGlobals($limit);
+            return self::multipartBodyFromGlobals($limit, $contentType);
         }
 
         if ($knownFormEndpoint) {
@@ -3811,7 +3937,7 @@ final class MinimalWaf
             if (isset($request['files']) && is_array($request['files'])) {
                 $parts[] = self::filesMetadataToString($request['files'], $limit);
             }
-            $parts[] = self::multipartHeadersFromBody($body, $limit);
+            $parts[] = self::multipartInspectionText($body, $contentType, $limit);
 
             return self::truncate(trim(implode("\n", array_filter($parts, static function (string $value): bool {
                 return $value !== '';
@@ -3866,7 +3992,11 @@ final class MinimalWaf
         if (strpos($current, '\\') !== false) {
             // Also look at the text with line breaks as they are. An attack can depend on the end of a comment line.
             self::appendUnique($values, $seen, self::truncate(self::decodeJsonEscapes($current, false), $limit));
-            self::appendUnique($values, $seen, self::truncate(self::decodeJsonEscapes($current, true), $limit));
+            $json = self::decodeJsonEscapes($current, true);
+            self::appendUnique($values, $seen, self::truncate($json, $limit));
+            if ($json !== $current) {
+                self::appendUnique($values, $seen, self::truncate(html_entity_decode(rawurldecode($json), ENT_QUOTES | ENT_HTML5, 'UTF-8'), $limit));
+            }
         }
 
         // Keep Base64 expansion token-scoped: encoded payloads need not contain
@@ -3877,6 +4007,12 @@ final class MinimalWaf
         self::appendEncodedAttacks($values, $seen, array_unique([$current, $withPlus]), $limit);
 
         foreach ($values as $value) {
+            if (strpbrk($value, "\t\r\n") !== false && strpos($value, ':') !== false) {
+                $joined = str_replace(["\t", "\r", "\n"], '', $value);
+                if (preg_match('~\b(?:javascript|vbscript)\s*:~i', $joined)) {
+                    self::appendUnique($values, $seen, $joined);
+                }
+            }
             $normalizedSql = self::sqlCommentNormalizedContent($value);
             if ($normalizedSql !== $value) {
                 self::appendUnique($values, $seen, self::truncate($normalizedSql, $limit));
@@ -3974,14 +4110,14 @@ final class MinimalWaf
     /**
      * @param array<string|int,mixed> $fields
      */
-    private static function appendParsedFields(string &$body, array $fields, int $limit, string $prefix = '', string $mark = ''): void
+    private static function appendParsedFields(string &$body, array $fields, int $limit, string $prefix = '', string $mark = '', bool $early = false): void
     {
         foreach ($fields as $key => $value) {
             if (strlen($body) >= $limit) {
                 return;
             }
 
-            $name = self::inspectionText((string) $key);
+            $name = $early ? (string) $key : self::inspectionText((string) $key);
             if ($name === '') {
                 continue;
             }
@@ -3990,7 +4126,7 @@ final class MinimalWaf
             $name = str_replace('&', '%26', $name);
             $fieldName = $prefix !== '' ? $prefix . '[' . $name . ']' : $name;
             if (is_array($value)) {
-                self::appendParsedFields($body, $value, $limit, $fieldName, $mark);
+                self::appendParsedFields($body, $value, $limit, $fieldName, $mark, $early);
             } elseif (is_scalar($value)) {
                 // Form values are used only for inspection. Match results contain rule metadata.
                 $remaining = $limit - strlen($body);
@@ -3998,7 +4134,7 @@ final class MinimalWaf
                 $valueBytes = $remaining - strlen($line);
                 if ($valueBytes > 0) {
                     // WordPress slashing can double the size of the inspected prefix.
-                    $line .= self::inspectionText(self::truncate((string) $value, 2 * $valueBytes));
+                    $line .= $early ? self::truncate((string) $value, $valueBytes) : self::inspectionText(self::truncate((string) $value, 2 * $valueBytes));
                 }
                 $body .= self::truncate($line, $remaining);
             }
@@ -4008,7 +4144,7 @@ final class MinimalWaf
     /**
      * @return array{body:string,truncated:bool,sources:array<int,string>}
      */
-    private static function multipartBodyFromGlobals(int $limit): array
+    private static function multipartBodyFromGlobals(int $limit, string $contentType): array
     {
         $parts = [];
         $sources = [];
@@ -4027,6 +4163,10 @@ final class MinimalWaf
             // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Upload metadata is converted to bounded inspection text only and binary file contents are never read here.
             array_unshift($parts, self::filesMetadataToString($_FILES, $limit));
             $sources[] = 'upload_metadata';
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- PHP verifies each temporary upload before any bytes are read.
+            if (self::uploadsContainCode($_FILES)) {
+                $sources[] = 'upload_code';
+            }
         }
 
         if (!empty($parts)) {
@@ -4043,7 +4183,13 @@ final class MinimalWaf
             return self::bodyInfo('', false, []);
         }
 
-        return self::bodyInfo(self::truncate($body, $limit), strlen($body) > $limit, ['multipart_raw_body'], $limit);
+        $sources = ['multipart_raw_body'];
+        $uploadCode = false;
+        $inspection = self::multipartInspectionText($body, $contentType, $limit, $uploadCode);
+        if ($uploadCode) {
+            $sources[] = 'upload_code';
+        }
+        return self::bodyInfo($inspection, strlen($body) > $limit, $sources, $limit);
     }
 
     /**
@@ -4114,17 +4260,97 @@ final class MinimalWaf
             . '" size=' . self::inspectionText(is_scalar($size) ? (string) $size : '');
     }
 
-    private static function multipartHeadersFromBody(string $body, int $limit): string
+    /** @param array<string,mixed> $files */
+    private static function uploadsContainCode(array $files): bool
     {
-        $headers = [];
-        foreach (preg_split('/\r\n|\n|\r/', $body) ?: [] as $line) {
-            $line = self::inspectionText((string) $line);
-            if (preg_match('/^(?:content-disposition|content-type)\s*:/i', $line) === 1) {
-                $headers[] = $line;
+        $remaining = 4194304;
+        $count = 0;
+        foreach ($files as $file) {
+            if (!is_array($file) || empty($file['tmp_name'])) {
+                continue;
+            }
+            $paths = new \RecursiveIteratorIterator(new \RecursiveArrayIterator((array) $file['tmp_name']));
+            $paths->setMaxDepth(32);
+            foreach ($paths as $path) {
+                if (!is_string($path) || $path === '' || !is_uploaded_file($path)) {
+                    continue;
+                }
+                if (++$count > 16 || $remaining <= 0) {
+                    return false;
+                }
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Only a PHP-verified upload, never a request-supplied filename.
+                $stream = fopen($path, 'rb');
+                if (!$stream) {
+                    continue;
+                }
+                try {
+                    if (self::uploadStreamContainsCode($stream, $remaining)) {
+                        return true;
+                    }
+                } finally {
+                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Close the verified upload.
+                    fclose($stream);
+                }
             }
         }
+        return false;
+    }
 
-        return self::truncate(implode("\n", $headers), $limit);
+    /** @param resource $stream */
+    private static function uploadStreamContainsCode($stream, int &$remaining): bool
+    {
+        $tail = '';
+        $left = min(1048576, $remaining);
+        while ($left > 0 && !feof($stream)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Bounded read with a small overlap for tags split between chunks.
+            $chunk = fread($stream, min(65536, $left));
+            if ($chunk === false || $chunk === '') {
+                break;
+            }
+            $remaining -= strlen($chunk);
+            $left -= strlen($chunk);
+            if (self::uploadCode($tail . $chunk)) {
+                return true;
+            }
+            $tail = substr($chunk, -512);
+        }
+        return false;
+    }
+
+    /** The bytes "<?" and "<?$a" occur by chance in large pictures, so a short tag counts only with readable code behind it. */
+    private static function uploadCode(string $bytes): bool
+    {
+        return preg_match('~<\?(?:php\b|=\s{0,16}(?:\$[a-z_]|[a-z_][a-z0-9_]{0,63}\s{0,16}\(|[\x20-\x7e]{1,128}?\?>|[\x20-\x7e]{12})|\s{0,16}\$[a-z_][\t\r\n\x20-\x7e]{12})|__halt_compiler\s*\(|<script\b|<svg\b[^>]{0,448}\bon\w+\s*=|(?:^|[\r\n])\s*(?:AddType|AddHandler|SetHandler)\s+[^\r\n]{0,128}php~i', $bytes) === 1;
+    }
+
+    private static function multipartInspectionText(string $body, string $type, int $limit, bool &$uploadCode = false): string
+    {
+        $body = self::truncate($body, $limit);
+        if (!preg_match('~\bboundary\s*=\s*"?([^";\s]{1,70})~i', $type, $match)) {
+            return $body;
+        }
+        $text = '';
+        $boundary = '--' . $match[1];
+        $start = strpos($body, $boundary);
+        while ($start !== false) {
+            $offset = $start + strlen($boundary);
+            $start = strpos($body, $boundary, $offset);
+            $part = substr($body, $offset, ($start === false ? strlen($body) : $start) - $offset);
+            $pieces = preg_split('~\r?\n\r?\n~', $part, 2);
+            if (!$pieces || !preg_match('~(?:^|\n)content-disposition\s*:~i', $pieces[0])) {
+                continue;
+            }
+            $text .= ($text === '' ? '' : "\n") . $pieces[0];
+            $value = $pieces[1] ?? '';
+            if (preg_match('~\bfilename\*?\s*=~i', $pieces[0])) {
+                if (!self::uploadCode($value)) {
+                    continue;
+                }
+                $uploadCode = true;
+            }
+            $text .= "\n" . $value;
+        }
+        return self::truncate($text, $limit);
     }
 
     private static function inspectionText(string $value): string
@@ -4135,6 +4361,11 @@ final class MinimalWaf
     /** Decodes \u codes, and with $all also the short escapes. */
     private static function decodeJsonEscapes(string $content, bool $all): string
     {
+        if ($all && strpos($content, '\\x') !== false) {
+            $content = preg_replace_callback('~\\\\x([0-9a-f]{2})~i', static function (array $m): string {
+                return chr((int) hexdec($m[1]));
+            }, $content) ?? $content;
+        }
         $short = ['t' => "\t", 'f' => "\f", 'b' => ''];
         // JSON inside JSON has several backslashes before a quote or a slash.
         $decoded = preg_replace_callback($all ? '~\\\\(?:u([0-9a-fA-F]{4})|([tfb]))|\\\\++(?:u(002[27])|(["/]))~' : '~\\\\u([0-9a-fA-F]{4})~', static function (array $matches) use ($short, $all): string {
@@ -4192,16 +4423,18 @@ final class MinimalWaf
             return;
         }
 
-        if (preg_match_all('/(?:^|[^A-Za-z0-9+\/_-])([A-Za-z0-9+\/_-]{16,512}={0,2})(?=$|[^A-Za-z0-9+\/_-])/', $content, $matches) < 1) {
+        if (preg_match_all('/(?:^|[^A-Za-z0-9+\/_-])([A-Za-z0-9+\/_-]{16,2048}={0,2})(?=$|[^A-Za-z0-9+\/_-])/', $content, $matches) < 1) {
             return;
         }
 
-        $checked = 0;
+        $checked = $bytes = 0;
         foreach ((array) ($matches[1] ?? []) as $token) {
-            if ($checked >= 5) {
+            if ($checked >= 12 || $bytes >= 4096) {
                 break;
             }
-            $checked++;
+            if (preg_match('/^(?:[a-z_]+|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/D', $token)) {
+                continue;
+            }
 
             $candidate = strtr((string) $token, '-_', '+/');
             $remainder = strlen($candidate) % 4;
@@ -4212,7 +4445,12 @@ final class MinimalWaf
                 $candidate .= str_repeat('=', 4 - $remainder);
             }
 
+            if ($bytes + intdiv(strlen($candidate) * 3, 4) > 4096) {
+                continue;
+            }
+            ++$checked;
             $decoded = base64_decode($candidate, true);
+            $bytes += strlen((string) $decoded);
             if (!is_string($decoded) || !self::isMostlyText($decoded)) {
                 continue;
             }

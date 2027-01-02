@@ -222,11 +222,13 @@ final class DatabaseBackupManager
             'truncated_tables' => (int) ($streamed['truncated_tables'] ?? 0),
             'warning_count' => (int) ($streamed['truncated_tables'] ?? 0),
             'warning_details' => $this->sanitizeWarningDetails((array) ($streamed['warning_details'] ?? [])),
+            'restore_engines' => (array) ($streamed['restore_engines'] ?? []),
             'duration_ms' => (int) ($streamed['duration_ms'] ?? 0),
             'size' => is_file($path) ? (int) filesize($path) : 0,
             'row_export_mode' => $completeTableExport ? 'complete' : 'capped',
         ];
         $this->writeBackupMetadata($path, $result);
+        BackupIntegrity::remember('database', $backupId);
 
         return $syncRemote ? BackupStorageManager::fromWordPress()->handleDatabaseBackupCreated($result) : $result;
     }
@@ -1149,6 +1151,24 @@ final class DatabaseBackupManager
         ), self::UNSTABLE_TABLE);
     }
 
+    private static function schemaEngine(string $sql): string
+    {
+        return preg_match('/\)\s*ENGINE\s*=\s*([a-z0-9_]+)\b/i', $sql, $match) ? strtoupper($match[1]) : 'UNKNOWN';
+    }
+
+    /** @return array<string,string> Source hints only. Restore checks the live engine again. */
+    private function restoreEngines(array $tables): array
+    {
+        $engines = [];
+        foreach ($tables as $table) {
+            $name = (string) ($table['name'] ?? '');
+            if ($this->validTableName($name)) {
+                $engines[$name] = self::schemaEngine((string) ($table['create_sql'] ?? ''));
+            }
+        }
+        return $engines;
+    }
+
     private function tableIsTransactional(string $table): bool
     {
         $row = $this->tableStatus($table);
@@ -1623,6 +1643,7 @@ final class DatabaseBackupManager
                 'size' => max(0, (int) ($stat['size'] ?? 0)),
                 'warning_count' => $warningCount,
                 'warning_details' => $warningDetails,
+                'restore_engines' => (array) ($metadata['restore_engines'] ?? []),
                 'pre_change_restore' => !empty($metadata['pre_change_restore']),
                 'table_scope' => (array) ($metadata['table_scope'] ?? []),
                 'restore_apply_status' => empty($metadata['prepare_restore_apply']) ? ''
@@ -1970,6 +1991,7 @@ final class DatabaseBackupManager
             $deletedFiles++;
             $deletedBytes += $size;
             $processedBackups[$backupId] = true;
+            BackupIntegrity::retired('database', $backupId);
 
             $metadataPath = $this->backupMetadataPath($file);
             if ($metadataPath !== '' && is_file($metadataPath)) {
@@ -2200,6 +2222,7 @@ final class DatabaseBackupManager
             'row_export_mode' => 'complete', 'created_at' => (string) ($payload['created_at'] ?? ''),
             'warning_count' => (int) ($payload['warning_count'] ?? 0),
             'warning_details' => (array) ($payload['warning_details'] ?? []),
+            'restore_engines' => (array) ($payload['restore_engines'] ?? []),
         ];
     }
 
@@ -2314,6 +2337,10 @@ final class DatabaseBackupManager
             }
             if ($userId <= 0) {
                 throw new \RuntimeException('The database restore preparation has no authorized administrator.');
+            }
+            if (!$this->restoreTablesTransactional($tables, true, $blocked)) {
+                // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Escaped by the admin notice.
+                throw new \RuntimeException($this->engineRefusal($blocked));
             }
             $driveRequired = BackupStorageManager::requiredNativeUpdateStorage() !== null;
             $started = $this->startRestoreTableBackup($backup, $tables, $userId, $driveRequired, $download !== '');
@@ -4078,20 +4105,27 @@ final class DatabaseBackupManager
     }
 
     /** A failed transaction must be able to undo every table clear. */
-    private function restoreTablesTransactional(array $tables, bool $allowMissing): bool
+    private function restoreTablesTransactional(array $tables, bool $allowMissing, ?array &$blocked = null): bool
     {
+        $blocked = [];
         foreach ($tables as $table) {
             $name = (string) ($table['name'] ?? '');
             $row = $this->tableStatus($name);
-            if ($allowMissing && !$row && empty($this->wpdb->last_error)
-                && preg_match('/\bENGINE\s*=\s*InnoDB\b/i', (string) ($table['create_sql'] ?? ''))) {
-                continue;
+            $engine = (string) ($row['Engine'] ?? $row['engine'] ?? '');
+            if (!$row && empty($this->wpdb->last_error) && $allowMissing) {
+                $engine = self::schemaEngine((string) ($table['create_sql'] ?? ''));
             }
-            if (strcasecmp((string) ($row['Engine'] ?? ''), 'InnoDB') !== 0) {
-                return false;
+            if (!empty($this->wpdb->last_error) || strcasecmp($engine, 'InnoDB') !== 0) {
+                $blocked[] = $name . ' (' . ($engine !== '' && empty($this->wpdb->last_error) ? $engine : 'UNKNOWN') . ')';
             }
         }
-        return true;
+        return !$blocked;
+    }
+
+    private function engineRefusal(array $blocked): string
+    {
+        return __('Restore requires InnoDB tables so a failed operation can be rolled back. No data was changed.', 'xerotact-shield-x-security')
+            . ' ' . implode(', ', array_slice($blocked, 0, 10));
     }
 
     /** Used by the manual restore preflight while the archive is pinned. */
@@ -4151,9 +4185,8 @@ final class DatabaseBackupManager
         } catch (\RuntimeException $error) {
             return ['ok' => false, 'backup_id' => $backupId, 'message' => $error->getMessage()];
         }
-        if (!$this->restoreTablesTransactional($tablesToRestore, true)) {
-            return ['ok' => false, 'backup_id' => $backupId,
-                'message' => __('Restore requires InnoDB tables so a failed operation can be rolled back. No data was changed.', 'xerotact-shield-x-security')];
+        if (!$this->restoreTablesTransactional($tablesToRestore, true, $blocked)) {
+            return ['ok' => false, 'backup_id' => $backupId, 'message' => $this->engineRefusal($blocked)];
         }
         if ((string) ($backup['format'] ?? '') === 'shieldx-db-json-v2') {
             return $this->restorePartBasedBackup($backup, $tablesToRestore, $expected);
@@ -4768,6 +4801,7 @@ final class DatabaseBackupManager
             'row_export_mode' => (string) ($archive['row_export_mode'] ?? ''),
             'warning_count' => (int) ($archive['warning_count'] ?? 0),
             'warning_details' => $this->sanitizeWarningDetails((array) ($archive['warning_details'] ?? [])),
+            'restore_engines' => (array) ($archive['restore_engines'] ?? []),
         ];
         if (!$this->readBackupMetadata($path)) {
             $this->writeBackupMetadata($path, $state);
@@ -4875,11 +4909,15 @@ final class DatabaseBackupManager
         $job['size'] = is_file($path) ? (int) filesize($path) : 0;
         $job['warning_count'] = (int) ($streamed['warning_count'] ?? 0);
         $job['warning_details'] = $this->sanitizeWarningDetails((array) ($streamed['warning_details'] ?? []));
+        $job['restore_engines'] = (array) ($streamed['restore_engines'] ?? []);
         $job['updated_at'] = gmdate('c');
         $state = $this->publicProgressiveBackupState($job);
         $state['integrity_checked'] = true;
         $destination = empty($job['sync_remote']) ? '' : (string) ($job['drive_destination'] ?? ScheduledTransferQueue::UNBOUND);
         $this->writeBackupMetadata($path, $state + ['manual_destination' => $destination]);
+        if (empty($state['pre_change_restore']) && empty($state['setup_restore_id']) && empty($job['setup_restore_id']) && empty($job['payload']['setup_restore_id'])) {
+            BackupIntegrity::remember('database', (string) $state['backup_id']);
+        }
         $this->removeBackupJob($backupId);
         $this->resumableJobs->complete('database_backup', $backupId);
 
@@ -5071,6 +5109,7 @@ final class DatabaseBackupManager
             $tables[] = $table;
         }
 
+        $restoreEngines = $this->restoreEngines($tables);
         $warningDetails = $this->databaseBackupWarningsFromTables($tables, 0);
         $manifest = [
             'backup_id' => $backupId,
@@ -5086,6 +5125,7 @@ final class DatabaseBackupManager
             'truncated_tables' => 0,
             'warning_count' => count($warningDetails),
             'warning_details' => $warningDetails,
+            'restore_engines' => $restoreEngines,
             'duration_ms' => $this->progressiveElapsedMilliseconds($job),
             'parts_format_version' => 2,
         ];
@@ -5124,6 +5164,7 @@ final class DatabaseBackupManager
             'truncated_tables' => 0,
             'warning_count' => count($warningDetails),
             'warning_details' => $warningDetails,
+            'restore_engines' => $restoreEngines,
             'duration_ms' => (int) ($manifest['duration_ms'] ?? 0),
         ];
     }
@@ -5229,6 +5270,7 @@ final class DatabaseBackupManager
         $payload = isset($job['payload']) && is_array($job['payload']) ? $job['payload'] : [];
         $tables = isset($payload['tables']) && is_array($payload['tables']) ? $payload['tables'] : [];
         $backupId = (string) ($payload['backup_id'] ?? $job['backup_id'] ?? '');
+        $restoreEngines = $this->restoreEngines($tables);
         $warningDetails = $this->databaseBackupWarningsFromTables($tables, (int) ($job['max_rows_per_table'] ?? 0));
         $durationMs = (int) round((microtime(true) - (float) ($job['started_at'] ?? microtime(true))) * 1000);
         $directory = dirname($path);
@@ -5373,6 +5415,7 @@ final class DatabaseBackupManager
             'ok' => true,
             'warning_count' => count($warningDetails),
             'warning_details' => $warningDetails,
+            'restore_engines' => $restoreEngines,
             'duration_ms' => $durationMs,
         ];
     }
@@ -5569,6 +5612,7 @@ final class DatabaseBackupManager
             'size' => (int) ($job['size'] ?? 0),
             'warning_count' => max(0, (int) ($job['warning_count'] ?? 0)),
             'warning_details' => $this->sanitizeWarningDetails((array) ($job['warning_details'] ?? [])),
+            'restore_engines' => (array) ($job['restore_engines'] ?? []),
             'tables' => max(0, min($tableIndex, count($tables))),
             'table_count' => count($tables),
             'rows_exported' => (int) ($job['rows_exported'] ?? 0),
@@ -5937,6 +5981,7 @@ final class DatabaseBackupManager
         $rowsExported = 0;
         $truncatedTables = 0;
         $warningDetails = [];
+        $restoreEngines = [];
         $payloadBytes = 0;
         $snapshot = '';
 
@@ -5987,7 +6032,9 @@ final class DatabaseBackupManager
 
                 $writePayload('{');
                 $writePayload('"name":' . $json($table));
-                $writePayload(',"create_sql":' . $json($this->createSql($table)));
+                $schema = $this->createSql($table);
+                $restoreEngines[$table] = self::schemaEngine($schema);
+                $writePayload(',"create_sql":' . $json($schema));
                 $writePayload(',"rows":[');
 
                 $firstRow = true;
@@ -6109,6 +6156,7 @@ final class DatabaseBackupManager
             'rows_exported' => $rowsExported,
             'truncated_tables' => $truncatedTables,
             'warning_details' => $warningDetails,
+            'restore_engines' => $restoreEngines,
             'duration_ms' => $durationMs,
         ];
     }
@@ -6183,6 +6231,7 @@ final class DatabaseBackupManager
             'table_scope' => array_slice((array) ($metadata['table_scope'] ?? []), 0, 30),
             'warning_count' => max(0, (int) ($metadata['warning_count'] ?? 0)),
             'warning_details' => $this->sanitizeWarningDetails((array) ($metadata['warning_details'] ?? [])),
+            'restore_engines' => (array) ($metadata['restore_engines'] ?? []),
             'path' => $backupPath,
             'size' => is_file($backupPath) ? (int) filesize($backupPath) : (int) ($metadata['size'] ?? 0),
             'archive_format' => substr($backupPath, -4) === '.zip' ? 'zip' : 'json',
@@ -6203,6 +6252,15 @@ final class DatabaseBackupManager
     /**
      * @return array<string,mixed>|null
      */
+    public function completionWarnings(string $id): array
+    {
+        if (!preg_match('/^db-\d{8}-\d{6}-[a-f0-9]{32}$/D', $id)) {
+            return [];
+        }
+        $path = $this->existingBackupPath($id);
+        return $path !== '' ? ($this->readBackupMetadata($path) ?? []) : [];
+    }
+
     private function readBackupMetadata(string $backupPath): ?array
     {
         $path = $this->backupMetadataPath($backupPath);
@@ -7742,6 +7800,105 @@ final class DatabaseBackupManager
         $tables = $manifest['tables'] ?? [];
         $names = is_array($tables) ? array_column($tables, 'name') : [];
         return is_array($tables) && count($tables) === count($names) && BackupScope::allowsTables($this->wpdb, $names, (string) ($manifest['setup_restore_id'] ?? ''));
+    }
+
+    /**
+     * Verify signed pages under the same shared lock used for restores. Only counters and
+     * an identity digest may survive a request. The optional offline writer receives
+     * decoded pages, including those protected with the source installation's salts.
+     */
+    public function verifyArchiveIntegrity(string $id, float $seconds = 4.0, array $cursor = [], ?callable $writer = null): array
+    {
+        $deadline = microtime(true) + max(0, $seconds);
+        $path = $this->backupPath($id);
+        if ($path === '' || !is_file($path)) {
+            return ['status' => 'missing'];
+        }
+        if (is_link($path) || !is_readable($path) || !class_exists('ZipArchive') || !($lock = $this->openCleanupLock(LOCK_SH))) {
+            return ['status' => 'unavailable'];
+        }
+        $zip = new \ZipArchive();
+        $opened = false;
+        $bad = ['status' => 'invalid'];
+        try {
+            $stat = stat($path);
+            $backup = $this->readVerifiedLocalBackup($path, $id);
+            if (!$stat || !$backup || empty($backup['tables']) || !empty($backup['setup_restore_id'])
+                || !in_array($backup['format'] ?? '', ['shieldx-db-json-v1', 'shieldx-db-json-v2'], true)
+                || (isset($backup['table_count']) && (int) $backup['table_count'] !== count($backup['tables']))) {
+                return $bad;
+            }
+            if (!empty($backup['truncated_tables'])) {
+                return ['status' => 'incomplete'];
+            }
+            $identity = hash('sha256', implode('|', [$id, $stat['ino'], $stat['ctime'], $stat['mtime'], $stat['size'], $backup['signature']['value'] ?? '']));
+            if ($cursor && ($cursor['identity'] ?? '') !== $identity) {
+                return ['status' => 'changed'];
+            }
+            $opened = $zip->open($path, \ZipArchive::CHECKCONS) === true;
+            if (!$opened) {
+                return $bad;
+            }
+            $tables = array_values($backup['tables']);
+            $i = (int) ($cursor['table'] ?? 0);
+            $j = (int) ($cursor['page'] ?? 0);
+            $rows = (int) ($cursor['rows'] ?? 0);
+            if ($i < 0 || $j < 0 || $rows < 0 || !isset($tables[$i])) {
+                return $bad;
+            }
+            if ($writer) {
+                $meta = $backup;
+                unset($meta['tables'], $meta['_path'], $meta['signature']);
+                $writer($id . '/metadata.json', $meta);
+            }
+            while (isset($tables[$i])) {
+                $table = $tables[$i];
+                $pages = $table['pages'] ?? [];
+                if (!is_array($pages) || !empty($table['truncated']) || (!$pages && !isset($table['rows']) && !isset($table['pages']))) {
+                    return ['status' => 'incomplete'];
+                }
+                if ($writer && !$j) {
+                    $schema = $table;
+                    unset($schema['rows'], $schema['pages']);
+                    $writer($id . '/' . $i . '/table.json', $schema);
+                }
+                $batch = $pages ? $this->readRestorePage($backup, $zip, $pages[$j]) : ($table['rows'] ?? []);
+                if (!is_array($batch)) {
+                    return $bad;
+                }
+                $this->requireInvisibleFields($batch, $this->invisibleArchiveFields((string) ($table['create_sql'] ?? '')));
+                $rows += count($batch);
+                if ($writer) {
+                    $writer($id . '/' . $i . '/' . $j . '.json', $batch);
+                }
+                unset($batch);
+                if (++$j >= count($pages)) {
+                    if ($rows !== (int) ($table['rows_exported'] ?? -1)) {
+                        return $bad;
+                    }
+                    $j = $rows = 0;
+                    ++$i;
+                }
+                if (!$writer && isset($tables[$i]) && microtime(true) >= $deadline) {
+                    return ['status' => 'running', 'cursor' => ['identity' => $identity, 'table' => $i, 'page' => $j, 'rows' => $rows]];
+                }
+            }
+            clearstatcache(true, $path);
+            $after = stat($path);
+            foreach (['ino', 'ctime', 'mtime', 'size'] as $field) {
+                if (!$after || $after[$field] !== $stat[$field]) {
+                    return ['status' => 'changed'];
+                }
+            }
+            return ['status' => 'verified'];
+        } catch (\Throwable $error) {
+            return $bad;
+        } finally {
+            if ($opened) {
+                $zip->close();
+            }
+            fclose($lock);
+        }
     }
 
     /** Authenticate a bounded legacy database payload before the caller publishes the downloaded copy. */

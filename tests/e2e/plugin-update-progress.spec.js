@@ -1,19 +1,20 @@
 const path = require('node:path');
 const { expect, test } = require('@playwright/test');
 
-for (const failure of ['noPackage', 'licence', 'disconnect']) {
-    test('bulk update handles ' + failure + ' without bypassing backups', async ({ page }) => {
+for (const failure of ['noPackage', 'licence', 'disconnect', 'single', 'bulk', 'external']) {
+    test('update dialog handles ' + failure + ' without bypassing backups', async ({ page }) => {
         const calls = [];
         await page.route('**/fixture', route => route.fulfill({
             contentType: 'text/html',
             body: `<form name="upgrade-plugins">
                 <input type="checkbox" name="checked[]" value="one/main.php" checked>
-                <input type="checkbox" name="checked[]" value="two/main.php" checked>
+                <input type="checkbox" name="checked[]" value="two/main.php" ${failure === 'single' ? '' : 'checked'}>
                 <button>Update Plugins</button></form>
                 <script>
                 window.ajaxurl = '/fixture-ajax';
                 window.shieldxPluginProgress = {
-                    title: 'Updates', batch: 'Start', next: 'Continue to next plugin', done: 'Done',
+                    dashboard: 'Go to dashboard', dashboardUrl: '${failure === 'external' ? 'https://elsewhere.invalid/' : '/site/wp-admin/network/index.php'}', dismiss: 'Close',
+                    title: 'Updates', begin: 'Start', batch: 'Start', next: 'Continue to next plugin', done: 'Done',
                     missingPackage: 'No package', uncertain: 'Unconfirmed', skip: 'Skip backup',
                     offers: {
                         'one/main.php': { name: 'One', slug: 'one', noPackage: ${failure === 'noPackage'} },
@@ -25,7 +26,7 @@ for (const failure of ['noPackage', 'licence', 'disconnect']) {
             const fields = Object.fromEntries(new URLSearchParams(route.request().postData()));
             calls.push(fields);
             if (failure === 'disconnect') return route.abort();
-            return route.fulfill({ json: fields.plugin === 'one/main.php'
+            return route.fulfill({ json: failure === 'licence' && fields.plugin === 'one/main.php'
                 ? { success: false, data: { errorMessage: '<b>Licence expired</b>' } }
                 : { success: true } });
         });
@@ -33,8 +34,24 @@ for (const failure of ['noPackage', 'licence', 'disconnect']) {
         await page.addScriptTag({ path: path.resolve(__dirname, '../../src/plugin/assets/js/plugin-update-progress.js') });
         await page.getByText('Update Plugins').click();
         await page.getByText('Start').click();
+        if (['single', 'bulk', 'external'].includes(failure)) {
+            await expect(page.getByRole('status')).toHaveText('Done');
+            const link = page.getByRole('link', { name: 'Go to dashboard' });
+            if (failure === 'external') {
+                await expect(page.getByRole('button', { name: 'Close' })).toBeVisible();
+                await expect(link).toHaveCount(0);
+            } else {
+                await expect(link).toBeFocused();
+                await expect(link).toHaveAttribute('href', new URL('/site/wp-admin/network/index.php', page.url()).href);
+                await expect(page.locator('#shieldx-update-progress button:visible')).toHaveCount(0);
+            }
+            expect(calls).toHaveLength(failure === 'single' ? 1 : 2);
+            for (const call of calls) expect(call.shieldx_skip_backup).toBe('');
+            return;
+        }
         const reason = { licence: 'Licence expired', noPackage: 'No package', disconnect: 'Unconfirmed' }[failure];
         await expect(page.getByRole('status')).toHaveText(reason);
+        await expect(page.getByRole('link', { name: 'Go to dashboard' })).toHaveCount(0);
         const next = page.getByText('Continue to next plugin');
         await expect(page.getByText('Skip backup')).toBeHidden();
         expect(calls).toHaveLength(failure === 'noPackage' ? 0 : 1);
@@ -45,6 +62,8 @@ for (const failure of ['noPackage', 'licence', 'disconnect']) {
         await next.click();
         await expect(page.getByRole('status')).toHaveText('Done');
         await expect(page.locator('li')).toHaveText('One — ' + reason);
+        await expect(page.getByRole('button', { name: 'Close' })).toBeVisible();
+        await expect(page.getByRole('link', { name: 'Go to dashboard' })).toHaveCount(0);
         expect(calls.at(-1)).toMatchObject({ plugin: 'two/main.php', shieldx_skip_backup: '' });
     });
 }
@@ -80,6 +99,7 @@ for (const width of [390, 1280]) {
         await page.addScriptTag({ path: path.resolve(__dirname, '../../src/plugin/assets/js/plugin-update-progress.js') });
         await page.getByRole('button', { name: 'Update Plugins' }).click();
         await expect(page.getByRole('dialog', { name: 'Updating plugins' })).toBeVisible();
+        await expect(page.locator('#shieldx-update-progress section')).toHaveCSS('padding-top', '24px');
         await expect(page.locator('body > h2')).not.toHaveCSS('margin-top', '0px');
         await expect(page.locator('#shieldx-update-title')).toHaveCSS('margin-top', '0px');
     });

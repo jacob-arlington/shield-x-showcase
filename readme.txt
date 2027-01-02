@@ -4,7 +4,7 @@ Tags: security, firewall, malware scanner, login security, hardening
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.9.5
+Stable tag: 3.0.0
 License: GPLv3
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -230,6 +230,23 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 
 == Changelog ==
 
+= 3.0.0 =
+
+* The firewall checks requests from visitors before other plugins run, finds PHP code hidden in uploaded pictures and files, and stops redirects to other sites that start with "//".
+* Requests that another site sends through the browser of a signed-in administrator are now checked. Work on your own admin pages is not affected, except for a virtual patch for a plugin with a known hole.
+* Comments and messages about PHP or jQuery, PayPal buttons and newsletter placeholders no longer count as attacks.
+* The rules for the uploads folder also refuse to run PHP files there, on servers that read .htaccess.
+* File scans compare themes from WordPress.org with the original files, find PHP code inside pictures, and know more ways to hide malicious code. Database scans know more ways too. The first scan after updating reads every file again.
+* SHIELD-X checks the newest database backup and restore point once a week, reports damage, and can send an email about it.
+* New WP-CLI commands save an encrypted copy of a backup that can be read without the site: "wp shield-x db keygen" and "wp shield-x db export-encrypted".
+* Long firewall lists and the vulnerability status no longer slow the site down. Each list of a reputation feed is limited to 10,000 entries. Your own lists have no limit.
+* If a cookie consent plugin is active, visitor profiles need the visitor's consent for statistics.
+* A recovery link stays valid after failed attempts with a wrong link.
+* After a plugin update, the progress window shows a link to your dashboard.
+* Extensions: You can connect an AI assistant to your site through MCP. It is off until you set it up, you choose what each assistant may do, and changes that can affect the site wait for your approval.
+* Extensions: The AI ranks long lists of plugin vulnerabilities in groups, so models with a smaller limit can be used too.
+* Extensions: AI cleanup suggestions are checked for PHP errors and for new code that runs other code, the Cloudflare rules cover more file names, and a task of the server can only be changed with fixed commands.
+
 = 2.9.5 =
 
 * The firewall finds many more attacks: hidden or split SQL, script and command attacks, attacks in long addresses, cookies and headers, and attacks inside WordPress batch requests.
@@ -243,31 +260,11 @@ SHIELD-X treats plugin delete/reinstall as a maintenance path by default. When W
 * WP-CLI: "wp plugin install --force" and "wp theme install --force" work again, with a SHIELD-X backup first.
 * When the firewall stops a request because its check took too long, the log shows where the time went.
 
-= 2.9.0 =
-
-* Security fixes: the hidden login page, the login challenge and the request limits recognize every way to write an address. The firewall checks every file name of an upload with several files. On a network, the administrator of one site can no longer switch off the 2FA check of a network administrator.
-* When two WordPress sites share one database, backups and restores leave out the tables of the other site. Back up each site separately.
-* Fix full restores after a Setup profile was applied, with emoji on older database settings, and after a slow step or a short connection drop. A missing table no longer blocks a database restore.
-* Fix full backups that stopped, and database backups that could not be restored, on sites with many medium-sized tables. Make a new database backup after updating.
-* Full restores of large sites need far fewer requests and finish much sooner. The restore page shows during every step that it still works.
-* File scans find more backdoors, upload scripts and hidden administrators. A file that only mentions a risky function, for example in a comment, is shown as Medium instead of High. The first scan after updating reads every file again.
-* File scans need less memory, and a scheduled scan that the server stopped continues by itself.
-* New optional setting "Keep shop pages open during cart refreshes" under Hardening, Rate Limiting: WooCommerce cart refreshes in many open tabs no longer use up the whole request limit. The setting is off until you turn it on.
-* Switching Lockdown off on WordPress 7.0 makes all files writable again.
-* "Block sensitive files" no longer blocks compressed pages of a page cache, and "Block direct core access" works when WordPress has its own folder.
-* Authors and editors can save relative links, and editors can save code examples in the block editor, while the firewall is in Enforce mode.
-* Scheduled backups stay small while Google Drive is full or signed out, and show the real reason.
-* One failing advisory no longer stops the vulnerability check, and short severity letters are understood.
-
-= 2.8.4 =
-
-* New optional Hardening setting "Protect paths outside WordPress": the web server itself refuses hidden files, error logs, keys and leftover installers, and answers missing images and .well-known paths without starting WordPress. The setting is off until you turn it on. SHIELD-X puts the earlier rules back when an important address stops working.
-* The download folders of UpdraftPlus, All-in-One WP Migration and BackUpWordPress can be closed for visitors.
-* File scans on large sites need much less memory.
-* Google Drive uploads and scheduled scans share the time of one request, so servers with strict time limits stop them less often.
-* A Hardening restore can test the earlier rules in your browser when the server cannot reach its own website.
-
 == Upgrade Notice ==
+
+= 3.0.0 =
+
+The firewall checks requests earlier and looks inside uploads, scans compare themes with their originals, and backups are checked every week. The first scan after updating reads every file again.
 
 = 2.9.5 =
 

@@ -661,7 +661,8 @@ test.describe('SHIELD-X firewall WAF', () => {
     await modeBand.locator('input[name="waf_mode"][value="enforce"]').check({ force: true });
     await modeBand.locator('input[name="temporary_rule_block_minutes"]').fill('15');
     await form.locator('input[name="max_body_inspection_bytes"]').fill('8192');
-    await form.locator('input[name="anomaly_threshold_enabled"]').check({ force: true });
+    // Without force, Playwright waits until the page stands still after scrolling.
+    await form.locator('input[name="anomaly_threshold_enabled"]').check();
     await form.locator('input[name="anomaly_challenge_threshold"]').fill('50');
     await form.locator('input[name="anomaly_block_threshold"]').fill('75');
     await ruleAction.selectOption('challenge');

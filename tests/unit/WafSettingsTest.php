@@ -1138,4 +1138,86 @@ final class WafSettingsTest extends TestCase
         self::assertSame('', $settings->whitelistedPluginForRequest(['uri' => '/wp-content/plugins/my-plugin/none', 'script' => '/index.php']));
         self::assertSame('', $settings->whitelistedPluginForRequest(['uri' => '/wp-content%252Fplugins/my-plugin/x', 'script' => '/index.php']));
     }
+
+    /** Saved lists skip cleaning only when cleaning would change nothing, on every PHP version. */
+    public function testFastListCleaningGivesTheSameResultAsCleaningEveryEntry(): void
+    {
+        $ips = ['', '0', ' 8.8.8.8 ', '08.8.8.8', '8.8.8.8/0', '8.8.8.8/08', '8.8.8.8/32', '8.8.8.8/33', "8.8.8.8\n", '8.8.8', '256.1.1.1', '2001:DB8::1', '2001:db8::/32', '::ffff:8.8.8.8', '::ffff:8.8.8.0/120', 'text'];
+        for ($first = 0; $first < 256; $first++) {
+            foreach (['0.0', '18.0', '51.100', '168.1', '254.169'] as $middle) {
+                array_push($ips, "$first.$middle.9", "$first.$middle.0/" . ($first % 34));
+            }
+        }
+        $texts = ['', '0', '00', ' a', "a\n", "a\tb", 'a<b>c', 'a < b', 'a>b', 'Bad Bot/1.0', 'badbot', '*.Example.com', 'https://example.com', 'example.com.', '-a', 'a-', 'a_b', '12', '1e1', '10', "\xC3\xA9a", "a\xC2\xA0",
+            str_repeat('a', 159), str_repeat('a', 160), str_repeat('a', 161), str_repeat('a', 159) . ' b', str_repeat('a', 159) . '.b'];
+        for ($byte = 0; $byte < 256; $byte++) {
+            array_push($texts, chr($byte), 'x' . chr($byte), chr($byte) . 'x', 'x' . chr($byte) . 'y');
+        }
+
+        $class = new \ReflectionClass(WafSettings::class);
+        $clean = new \ReflectionMethod(WafSettings::class, 'uniqueCleanList');
+        if (PHP_VERSION_ID < 80100) {
+            $clean->setAccessible(true);
+        }
+        foreach ([['sanitizeIpRange', 'CLEAN_IP_RANGE', $ips], ['sanitizeHostnameToken', 'CLEAN_HOSTNAME', $texts], ['sanitizeTextToken', 'CLEAN_TEXT', $texts]] as [$method, $pattern, $values]) {
+            $pattern = $class->getConstant($pattern);
+            self::assertNotEmpty(preg_grep($pattern, $values));
+            $slow = $clean->invoke(null, $values, [WafSettings::class, $method]);
+            self::assertSame($slow, $clean->invoke(null, $values, [WafSettings::class, $method], $pattern), $method);
+            // One value at a time, so that no duplicate can hide a difference.
+            foreach ($values as $value) {
+                self::assertSame($clean->invoke(null, [$value], [WafSettings::class, $method]), $clean->invoke(null, [$value], [WafSettings::class, $method], $pattern), $method . ' ' . bin2hex($value));
+            }
+        }
+    }
+
+    public function testRangesAndParentDomainsStillMatchInLongLists(): void
+    {
+        $filler = [];
+        for ($i = 0; $i < 3000; $i++) {
+            $filler[] = '11.' . intdiv($i, 250) . '.' . ($i % 250) . '.0/24';
+        }
+        foreach ([
+            ['203.0.113.7', '203.0.113.0/24'], ['203.0.113.7', '203.0.113.99/24'], ['203.0.113.7', '192.0.0.0/3'], ['203.0.113.7', '200.0.0.0/5'],
+            ['203.0.113.7', '203.64.0.0/9'], ['203.0.113.7', '203.1.0.0/10'], ['203.0.113.7', '203.0.113.7/32'], ['203.0.113.7', '203.0.113.7'],
+            ['2400:cb00:1::5', '2400:cb00::/32'], ['2400:cb00:1::5', '2000::/3'], ['::ffff:203.0.113.7', '203.0.113.0/24'],
+        ] as [$ip, $entry]) {
+            foreach (['ip_blocklist', 'reputation_ip_blocklist'] as $list) {
+                $decision = (new WafSettings(['reputation_enabled' => true, $list => array_merge($filler, [$entry])]))->assessRequest(['ip' => $ip]);
+                self::assertSame('block', $decision['action'], $list . ' ' . $entry);
+                self::assertSame($entry, $decision['matched_value']);
+            }
+        }
+        $settings = new WafSettings(['reputation_enabled' => true, 'ip_blocklist' => array_merge($filler, ['20.0.0.0/8', '203.0.112.0/24']), 'reputation_hostname_blocklist' => ['example.net', 'bad.example.org', 'example.org', '.0']]);
+        self::assertNotSame('block', $settings->assessRequest(['ip' => '203.0.113.7'])['action']);
+        self::assertNotSame('block', $settings->assessRequest(['ip' => '2.0.0.7'])['action']);
+        foreach (['example.net' => 'example.net', 'a.b.example.net' => 'example.net', 'x.bad.example.org' => 'bad.example.org', 'notexample.net' => '', 'example.net.evil.test' => '', 'net' => '', 'host.0' => ''] as $host => $match) {
+            $decision = $settings->assessRequest(['ip' => '203.0.113.7', 'remote_host' => $host]);
+            self::assertSame($match, $decision['action'] === 'block' ? $decision['matched_value'] : '', $host);
+        }
+    }
+
+    /** Only the lists of the feed are limited, and the owner can see it. */
+    public function testLongReputationFeedIsLimitedWithANoticeButOwnListsAreNot(): void
+    {
+        $ips = [];
+        for ($i = 0; $i < 10001; $i++) {
+            $ips[] = '11.' . intdiv($i, 62500) . '.' . intdiv($i % 62500, 250) . '.' . ($i % 250 + 1);
+        }
+        self::assertCount(10001, (new WafSettings(['ip_blocklist' => $ips, 'reputation_ip_blocklist' => $ips]))->all()['ip_blocklist']);
+
+        $apply = new \ReflectionMethod(ReputationFeed::class, 'limitLists');
+        if (PHP_VERSION_ID < 80100) {
+            $apply->setAccessible(true);
+        }
+        $long = $apply->invoke(null, ReputationFeed::settingsFromPayload(['ips' => $ips, 'hostnames' => ['bad.example.org']]));
+        self::assertSame(array_slice($ips, 0, 10000), $long['reputation_ip_blocklist']);
+        self::assertSame(['bad.example.org'], $long['reputation_hostname_blocklist']);
+        self::assertStringContainsString('10,000', $long['reputation_last_error']);
+        self::assertSame($long['reputation_last_error'], (new WafSettings($long))->all()['reputation_last_error']);
+
+        $exact = $apply->invoke(null, ReputationFeed::settingsFromPayload(['ips' => array_slice($ips, 0, 10000)]));
+        self::assertCount(10000, $exact['reputation_ip_blocklist']);
+        self::assertSame('', $exact['reputation_last_error']);
+    }
 }

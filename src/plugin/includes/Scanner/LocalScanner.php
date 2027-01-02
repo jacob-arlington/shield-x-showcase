@@ -89,6 +89,9 @@ final class LocalScanner
     /** @var PluginFileVerifier|null */
     private $pluginVerifier;
 
+    /** @var ThemeFileVerifier|null */
+    private $themeVerifier;
+
     /** @var array<string,int>|null Official packages this scan already tried to download. Null: download when a file needs it. */
     private $packageAttempts;
 
@@ -134,7 +137,7 @@ final class LocalScanner
     /** @var array<string,array{file_count:int,count_truncated:bool}> */
     private static $scopeCountCache = [];
 
-    public function __construct(ScanRepository $repository, ScanRuleEngine $engine, string $rootDir, string $contentDir, ?DatabaseScanner $databaseScanner = null, ?FileShadowCopyManager $shadowCopies = null, ?CoreFileVerifier $coreVerifier = null, ?FileStorage $storage = null, ?PluginFileVerifier $pluginVerifier = null, ?FileTypeSettings $fileTypes = null, ?DurableJobStore $durableJobs = null, ?ResumableJobStore $resumableJobs = null)
+    public function __construct(ScanRepository $repository, ScanRuleEngine $engine, string $rootDir, string $contentDir, ?DatabaseScanner $databaseScanner = null, ?FileShadowCopyManager $shadowCopies = null, ?CoreFileVerifier $coreVerifier = null, ?FileStorage $storage = null, ?PluginFileVerifier $pluginVerifier = null, ?FileTypeSettings $fileTypes = null, ?DurableJobStore $durableJobs = null, ?ResumableJobStore $resumableJobs = null, ?ThemeFileVerifier $themeVerifier = null)
     {
         $this->repository = $repository;
         $this->engine = $engine;
@@ -145,6 +148,7 @@ final class LocalScanner
         $this->coreVerifier = $coreVerifier;
         $this->storage = $storage;
         $this->pluginVerifier = $pluginVerifier;
+        $this->themeVerifier = $themeVerifier;
         $this->fileTypes = $fileTypes ?: FileTypeSettings::fromWordPress();
         $this->durableJobs = $durableJobs ?: new DurableJobStore();
         $this->resumableJobs = $resumableJobs ?: new ResumableJobStore($storage ?: FileStorage::fromWordPress());
@@ -155,7 +159,7 @@ final class LocalScanner
         $root = WordPressPaths::root();
         $content = WordPressPaths::contentDir();
 
-        return new self(ScanRepository::fromWordPress(), new ScanRuleEngine(), $root, $content, DatabaseScanner::fromWordPress(), FileShadowCopyManager::fromWordPress(), CoreFileVerifier::fromWordPress(), FileStorage::fromWordPress(), PluginFileVerifier::fromWordPress(), FileTypeSettings::fromWordPress(), new DurableJobStore());
+        return new self(ScanRepository::fromWordPress(), new ScanRuleEngine(), $root, $content, DatabaseScanner::fromWordPress(), FileShadowCopyManager::fromWordPress(), CoreFileVerifier::fromWordPress(), FileStorage::fromWordPress(), PluginFileVerifier::fromWordPress(), FileTypeSettings::fromWordPress(), new DurableJobStore(), null, ThemeFileVerifier::fromWordPress());
     }
 
     /**
@@ -874,6 +878,8 @@ final class LocalScanner
         try {
             if ($core) {
                 $this->coreVerifier->prepareRelease();
+            } elseif ($this->themeVerifier && strpos($key, 'theme:') === 0) {
+                $this->themeVerifier->refreshHashesFor($path);
             } elseif ($this->pluginVerifier) {
                 $this->pluginVerifier->refreshHashesFor($path);
             }
@@ -892,12 +898,8 @@ final class LocalScanner
         return $job;
     }
 
-    /** Whether this file has to wait until the next batch has downloaded its official package. */
-    private function waitsForPackage(string $path): bool
+    private function pendingPackageKey(string $path): string
     {
-        if ($this->packageAttempts === null) {
-            return false;
-        }
         $key = '';
         try {
             if ($this->coreVerifier && $this->coreVerifier->needsDownload($path)) {
@@ -905,9 +907,23 @@ final class LocalScanner
             } elseif ($this->pluginVerifier) {
                 $key = $this->pluginVerifier->downloadNeededFor($path);
             }
+            if ($key === '' && $this->themeVerifier) {
+                $key = $this->themeVerifier->downloadNeededFor($path);
+            }
         } catch (\Throwable $error) {
+            return '';
+        }
+
+        return $key;
+    }
+
+    /** Whether this file has to wait until the next batch has downloaded its official package. */
+    private function waitsForPackage(string $path): bool
+    {
+        if ($this->packageAttempts === null) {
             return false;
         }
+        $key = $this->pendingPackageKey($path);
         if ($key === '' || ($this->packageAttempts[$key] ?? 0) >= self::PACKAGE_ATTEMPTS) {
             return false;
         }
@@ -1344,8 +1360,12 @@ final class LocalScanner
         if ($context === FileTypeSettings::CONTEXT_MALWARE && is_link($path) && is_dir($path)) {
             return true;
         }
-        return $this->fileTypes->allowsPath($this->relativePath($path), $context)
-            || ($context === FileTypeSettings::CONTEXT_MALWARE && !is_link($path) && $this->withinScanRoots($path) && ScanFile::hasEmbeddedPhp($path));
+        if ($this->fileTypes->allowsPath($this->relativePath($path), $context)) {
+            return true;
+        }
+        // Discovery only decides whether to queue the path. The file can change before hashing.
+        return $context === FileTypeSettings::CONTEXT_MALWARE && !is_link($path)
+            && $this->withinScanRoots($path) && ScanFile::hasEmbeddedPhp($path);
     }
 
     /**
@@ -1742,7 +1762,7 @@ final class LocalScanner
 
         $contents = '';
         $size = (int) ($metadata['size'] ?? 0);
-        $metadata['embedded_php'] = ScanFile::hasEmbeddedPhp($filePath);
+        $metadata['embedded_php'] = !empty($metadata['embedded_php']) || ScanFile::hasEmbeddedPhp($filePath);
         $text = $metadata['embedded_php'] || ScanFile::isTextCandidate($filePath);
         $contentRead = !$text;
         if ($size <= self::MAX_CONTENT_BYTES && $text) {
@@ -1761,6 +1781,53 @@ final class LocalScanner
         $metadata['content_read'] = $contentRead;
 
         return $metadata;
+    }
+
+    /** @param array<string,mixed> $file
+     * @return array<string,mixed>|null
+     */
+    private function checksumIssue(array $file, string $hash, bool $savedOnly = false): ?array
+    {
+        $path = (string) $file['path'];
+        try {
+            if ($this->coreVerifier && $this->coreVerifier->isCorePath($path)) {
+                $status = $this->coreVerifier->reviewChecksum($path, $hash, $savedOnly);
+                $component = 'core';
+            } elseif ($this->themeVerifier && strpos(WordPressPaths::corePath($path), 'wp-content/themes/') === 0) {
+                $status = $this->themeVerifier->reviewChecksum($path, $hash);
+                $component = 'theme';
+            } elseif ($this->pluginVerifier && strpos(WordPressPaths::corePath($path), 'wp-content/plugins/') === 0) {
+                $status = $this->pluginVerifier->reviewChecksum($path, $hash, true);
+                $component = 'plugin';
+            } else {
+                return null;
+            }
+        } catch (\Throwable $error) {
+            return null;
+        }
+
+        return $this->engine->checksumIssue($file, $component, $status);
+    }
+
+    /** An unchanged local baseline may predate the official package.
+     * @param array<string,mixed> $file
+     */
+    private function baselineNeedsReview(array $file, string $hash, bool $discovery = false): bool
+    {
+        $path = (string) $file['path'];
+        if ($discovery && $this->pendingPackageKey($path) !== '') {
+            return true;
+        }
+        return $this->checksumIssue($file, $hash, true) !== null;
+    }
+
+    private function verifiedTheme(string $path, string $hash): bool
+    {
+        try {
+            return $this->themeVerifier && $this->themeVerifier->reviewChecksum($path, $hash) === 'verified';
+        } catch (\Throwable $error) {
+            return false;
+        }
     }
 
     private function resetContentBudget(): void
@@ -1822,7 +1889,9 @@ final class LocalScanner
         try {
             return $this->pluginVerifier->isOfficialPluginMatch(
                 $path,
-                (string) ($file['hash'] ?? '')
+                (string) ($file['hash'] ?? ''),
+                false,
+                true
             );
         } catch (\Throwable $error) {
             return false;
@@ -2169,7 +2238,7 @@ final class LocalScanner
      * @param array<int,string|\SplFileInfo> $files
      * @return array<string,mixed>
      */
-    private function prepareProgressiveFileQueue(array $files): array
+    private function prepareProgressiveFileQueue(array $files, bool $malware = true): array
     {
         $metadataList = $this->fileMetadataList($files);
         $paths = $this->metadataPaths($metadataList);
@@ -2204,7 +2273,8 @@ final class LocalScanner
             $preserveExistingBaseline = false;
 
             if (is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !isset($activeIssueLookup[$path]) && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)
-                && !($catchUp && $this->shadowCopyMissing($path, $knownHash, true))) {
+                && !($catchUp && $this->shadowCopyMissing($path, $knownHash, true))
+                && (!$malware || !$this->baselineNeedsReview($file, $knownHash, true))) {
                 $skipped++;
                 continue;
             }
@@ -2285,8 +2355,8 @@ final class LocalScanner
                         }
                     }
                     if ($precheck) {
-                        $queue = StageTiming::run('unchanged_check', function () use ($group): array {
-                            return $this->prepareProgressiveFileQueue($group);
+                        $queue = StageTiming::run('unchanged_check', function () use ($group, $malware): array {
+                            return $this->prepareProgressiveFileQueue($group, $malware);
                         });
                         $group = $queue['files'];
                         $state['skipped'] += $queue['files_prechecked_skipped'];
@@ -2578,7 +2648,13 @@ final class LocalScanner
             $earlierFindings = false;
             $copyMissing = $catchUp && $this->shadowCopyMissing($path, $knownHash, !$hasActiveIssue && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION);
 
-            if (!$copyMissing && is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !$hasActiveIssue && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)) {
+            if ($this->waitsForPackage($path)) {
+                $timeLimited = true;
+                break;
+            }
+
+            if (!$copyMissing && is_array($known) && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && $knownHash !== '' && !$hasActiveIssue && $this->metadataMatchesBaseline($knownModified, $currentModified, $knownSize, $currentSize, $knownChanged, $currentChanged)
+                && !$this->baselineNeedsReview($file, $knownHash)) {
                 $filesSkipped++;
                 $addFileBytes($file);
                 $inputProcessed = $fileIndex + 1;
@@ -2594,11 +2670,6 @@ final class LocalScanner
                 $addFileBytes($file);
                 $inputProcessed = $fileIndex + 1;
                 continue;
-            }
-
-            if ($this->waitsForPackage($path)) {
-                $timeLimited = true;
-                break;
             }
 
             if (is_array($known) && $knownHash !== '') {
@@ -2625,7 +2696,7 @@ final class LocalScanner
                         continue;
                     }
 
-                    if (!$hasActiveIssue && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION) {
+                    if (!$hasActiveIssue && ($known['engine_version'] ?? '') === ScanRuleEngine::ENGINE_VERSION && !$this->baselineNeedsReview($file, $hash)) {
                         $this->repository->refreshFileMetadata($file);
                         $filesSkipped++;
                         $addFileBytes($file);
@@ -2646,9 +2717,10 @@ final class LocalScanner
                         continue;
                     }
 
-                    if ($this->isOfficialPluginMatch($file)) {
+                    $theme = $this->verifiedTheme($path, $hash);
+                    if ($theme || $this->isOfficialPluginMatch($file)) {
                         $this->noteMissingCopy($path, $hash);
-                        $file['official_plugin_verified'] = true;
+                        $file[$theme ? 'official_theme_verified' : 'official_plugin_verified'] = true;
                         $this->repository->recordFileBaseline($file);
                         $this->repository->resolveVerifiedCoreFileIssues($path);
                         $inspectedPaths[] = $path;
@@ -2688,6 +2760,9 @@ final class LocalScanner
 
             if ($this->isOfficialCoreMatch($payload)) {
                 $payload['official_core_verified'] = true;
+                $this->repository->resolveVerifiedCoreFileIssues($path);
+            } elseif ($this->verifiedTheme($path, $hash)) {
+                $payload['official_theme_verified'] = true;
                 $this->repository->resolveVerifiedCoreFileIssues($path);
             } elseif ($this->isOfficialPluginMatch($payload)) {
                 $payload['official_plugin_verified'] = true;
@@ -2735,6 +2810,13 @@ final class LocalScanner
             }
             StageTiming::leave($stage);
             $outOfTime = $outOfTime || $this->engine->ranOutOfTime();
+            if ($streamComplete && empty($payload['official_core_verified']) && empty($payload['official_plugin_verified']) && empty($payload['official_theme_verified'])) {
+                $checksum = $this->checksumIssue($payload, $hash);
+                if ($checksum !== null) {
+                    $preserveExistingBaseline = true;
+                    $evaluatedIssues[] = $checksum;
+                }
+            }
             foreach ($evaluatedIssues as $issue) {
                 $issue['content_hash'] = $hash;
                 $issues[] = $issue;
@@ -2759,6 +2841,7 @@ final class LocalScanner
                 $preserveExistingBaseline = true;
                 $this->repository->requireRescan($path);
             }
+            $preserveExistingBaseline = $preserveExistingBaseline || $outOfTime;
             if (!$preserveExistingBaseline) {
                 $payload['engine_version'] = ScanRuleEngine::ENGINE_VERSION;
                 $this->repository->recordFileBaseline($payload);

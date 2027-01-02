@@ -737,7 +737,8 @@ final class BackupStorageManager
         return $this->withDownloadLock(function () use ($restoreId): array {
             $error = __('The private Drive catalog could not be changed. Nothing was deleted.', 'xerotact-shield-x-security');
             $list = '';
-            $saved = $this->updateCatalogLocked(function (array &$catalog) use ($restoreId, &$error, &$list): bool {
+            $retiredDatabase = '';
+            $saved = $this->updateCatalogLocked(function (array &$catalog) use ($restoreId, &$error, &$list, &$retiredDatabase): bool {
                 $points = $catalog['restore_points'];
                 $entry = $points[$restoreId] ?? null;
                 if (!is_array($entry) || ($entry['restore_id'] ?? '') !== $restoreId) {
@@ -781,6 +782,7 @@ final class BackupStorageManager
                     return false;
                 }
                 $catalog['restore_points'] = $points;
+                $retiredDatabase = !$shared ? $databaseId : '';
                 return true;
             });
             if (!$saved) {
@@ -788,6 +790,13 @@ final class BackupStorageManager
                     $this->driveCleanup()->cancel($list);
                 }
                 return ['ok' => false, 'message' => $error];
+            }
+            // Update expectations only after the catalog commit and only for the last copy.
+            if (!is_dir($this->restorePointDirectory() . '/' . $restoreId)) {
+                BackupIntegrity::retired('point', $restoreId);
+            }
+            if ($retiredDatabase !== '' && $this->localDatabaseBackupPath($retiredDatabase) === '') {
+                BackupIntegrity::retired('database', $retiredDatabase);
             }
             SchedulerBridge::ensureSingleEvent(DriveFileCleanup::HOOK, 5);
 
@@ -1213,9 +1222,67 @@ final class BackupStorageManager
         return ['ok' => true, 'message' => 'Google Drive restore point uploaded.'];
     }
 
-    /**
-     * @return array<string,mixed>
-     */
+    /** Only the provider's metadata is checked. No archive downloads or cleanup. */
+    public function integrityMetadata(string $id, bool $point): string
+    {
+        if (!$this->settings->usesGoogle()) {
+            return 'disabled';
+        }
+        $catalog = $this->readCatalog(false);
+        $entry = $catalog[$point ? 'restore_points' : 'database_backups'][$id] ?? [];
+        if ($this->catalogReadFailed) {
+            return 'unavailable';
+        }
+        $paired = false;
+        if (!$point && !$entry) {
+            foreach ($catalog['restore_points'] ?? [] as $candidate) {
+                if (($candidate['database_backup_id'] ?? '') === $id) {
+                    $entry = $candidate;
+                    $paired = true;
+                    break;
+                }
+            }
+        }
+        if (!$entry) {
+            return 'no_receipt';
+        }
+        if (empty($entry['destination']) || $entry['destination'] !== $this->driveDestination()) {
+            return 'other_destination';
+        }
+        $result = $this->withChecks('integrity-' . ($point ? 'point' : 'database'), function () use ($entry, $point, $paired): array {
+            $this->limitStep(3.0);
+            try {
+                if ($paired) {
+                    $result = $this->verifyRestorePointGoogleDatabaseFile($entry, true);
+                    if (empty($result['step_limit']) && $this->proof !== null) {
+                        $this->proof->clear();
+                    }
+                    return $result;
+                }
+                $parents = $point ? $this->verifyRemoteParents($entry) : ['ok' => true];
+                $result = empty($parents['ok']) ? $parents : ($point
+                    ? $this->verifyRestorePointGoogleFiles($entry, true)
+                    : $this->verifyDatabaseBackupGoogleFile($entry));
+                if (empty($result['step_limit']) && $this->proof !== null) {
+                    $this->proof->clear();
+                }
+                return $result;
+            } finally {
+                $this->limitStep(0);
+            }
+        }, static function (): array {
+            return ['ok' => false];
+        });
+        if (!empty($result['step_limit'])) {
+            return 'running';
+        }
+        if (($result['status'] ?? '') === 'missing') {
+            return 'missing';
+        }
+        return !empty($result['ok']) ? 'metadata_only' : (!empty($result['receipt_mismatch']) ? 'mismatch' : 'unavailable');
+    }
+
+    /** @return array<string,mixed> */
     public function summary(): array
     {
         $catalog = $this->readCatalog();
@@ -1227,6 +1294,7 @@ final class BackupStorageManager
             'google' => $this->googleSettings->summary() + [
                 'pending_cleanup' => count((array) get_option(self::CLEANUP_OPTION, [])),
             ],
+            'integrity' => BackupIntegrity::summary(),
             'remote_counts' => [
                 'database_backups' => count((array) ($catalog['database_backups'] ?? [])),
                 'restore_points' => count((array) ($catalog['restore_points'] ?? [])),
@@ -5629,7 +5697,7 @@ final class BackupStorageManager
     /**
      * @return array<string,mixed>
      */
-    private function readCatalog(): array
+    private function readCatalog(bool $quarantine = true): array
     {
         $sharded = $this->readShardedCatalog();
         if ($sharded !== null) {
@@ -5648,7 +5716,7 @@ final class BackupStorageManager
         $decoded = is_string($raw) ? \ShieldX\Support\Json::decodeArrayRaw($raw, 0) : null;
         if (!is_array($decoded)) {
             $this->catalogReadFailed = true;
-            if (is_string($raw) && trim($raw) !== '') {
+            if ($quarantine && is_string($raw) && trim($raw) !== '') {
                 $this->quarantineCatalog($path);
             }
 
@@ -5658,7 +5726,9 @@ final class BackupStorageManager
         $hmac = isset($decoded['catalog_hmac']) && is_scalar($decoded['catalog_hmac']) ? (string) $decoded['catalog_hmac'] : '';
         if ($hmac === '' || !hash_equals($hmac, $this->catalogHmac($decoded))) {
             $this->catalogReadFailed = true;
-            $this->quarantineCatalog($path);
+            if ($quarantine) {
+                $this->quarantineCatalog($path);
+            }
 
             return $this->emptyCatalog();
         }

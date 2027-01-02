@@ -7,6 +7,8 @@ namespace ShieldX\WPCLI;
 defined('ABSPATH') || exit;
 
 use ShieldX\Maintenance\DatabaseBackupManager;
+use ShieldX\Maintenance\PortableBackup;
+use ShieldX\Support\PrivateStoragePath;
 use ShieldX\Maintenance\RestorePointManager;
 use ShieldX\Maintenance\SetupScopeRestore;
 use ShieldX\Core\SetupModeJob;
@@ -16,7 +18,7 @@ final class DatabaseCommand
     /**
      * Create, list, or restore SHIELD-X database backups and restore points.
      *
-     * @synopsis [<backup|backups|list|restore|restore-point|restore-points|restore-point-restore|restore-point-manual|restore-setup|recover-setup>] [<id>] [<restore-id>] [--tables=<tables>] [--max-rows=<rows>] [--limit=<limit>] [--reason=<reason>] [--paths=<paths>] [--skip-db] [--detach] [--batch-size=<batch-size>] [--source=<auto|local|google>] [--yes] [--format=<format>]
+     * @synopsis [<keygen|export-encrypted|backup|backups|list|restore|restore-point|restore-points|restore-point-restore|restore-point-manual|restore-setup|recover-setup>] [<id>] [<restore-id>] [--key-file=<file>] [--output=<file>] [--key-id=<id>] [--tables=<tables>] [--max-rows=<rows>] [--limit=<limit>] [--reason=<reason>] [--paths=<paths>] [--skip-db] [--detach] [--batch-size=<batch-size>] [--source=<auto|local|google>] [--yes] [--format=<format>]
      *
      * @param array<int,string>   $args
      * @param array<string,mixed> $assocArgs
@@ -32,6 +34,35 @@ final class DatabaseCommand
         $json = CommandOutput::isJson($assocArgs);
 
         switch ($subcommand) {
+            case 'keygen':
+            case 'export-encrypted':
+                try {
+                    $keyFile = (string) ($assocArgs['key-file'] ?? '');
+                    PrivateStoragePath::assertOutsideServedRoot(dirname($keyFile));
+                    $key = PortableBackup::key($keyFile, $subcommand === 'keygen');
+                    $fingerprint = PortableBackup::fingerprint($key);
+                    if ($subcommand === 'keygen') {
+                        \WP_CLI::success('Store an offline copy of the key before exporting. Key ID ' . $fingerprint);
+                        return;
+                    }
+                    $output = (string) ($assocArgs['output'] ?? '');
+                    $id = $args[1] ?? '';
+                    PrivateStoragePath::assertOutsideServedRoot(dirname($output));
+                    if (!hash_equals($fingerprint, (string) ($assocArgs['key-id'] ?? '')) || !preg_match('/^(restore|db)-\d{8}-\d{6}-[a-f0-9]{32}$/D', $id)) {
+                        throw new \RuntimeException('Confirm the recovery key ID and backup ID.');
+                    }
+                    $scope = hash('sha256', site_url() . '|' . \ShieldX\Maintenance\BackupScope::binding() . '|' . $id);
+                    PortableBackup::seal($output, $key, $scope, static function ($write) use ($id) {
+                        return strpos($id, 'db-') === 0
+                            ? DatabaseBackupManager::fromWordPress()->verifyArchiveIntegrity($id, 0, [], $write)
+                            : RestorePointManager::fromWordPress()->verifyPointIntegrity($id, 0, [], $write);
+                    });
+                    \WP_CLI::success('Verified encrypted export. Save this source ID for offline recovery ' . $scope);
+                } catch (\Throwable $error) {
+                    \WP_CLI::error('Encrypted backup operation failed. Check the private paths, source archive and recovery key ID.');
+                }
+                return;
+
             case 'backup':
                 $this->backup($assocArgs, $json);
                 return;

@@ -14,6 +14,8 @@ final class ReputationFeed
 
     private const MAX_RESPONSE_BYTES = 524288;
     private const REFRESH_DELAY_SECONDS = 60;
+    /** WordPress loads these lists on every request. This limits only the lists of the feed, never those of the owner. */
+    private const MAX_LIST_ENTRIES = 10000;
 
     /** @var array<int,string> */
     private static $feedListKeys = [
@@ -89,6 +91,7 @@ final class ReputationFeed
                     $next[$key] = (array) ($refresh['settings'][$key] ?? []);
                 }
                 $next['reputation_last_refresh'] = (int) ($refresh['settings']['reputation_last_refresh'] ?? time());
+                $next['reputation_last_error'] = (string) ($refresh['settings']['reputation_last_error'] ?? '');
             }
 
             // A request can outlive a settings edit. Merge only our fields into the current row.
@@ -174,11 +177,31 @@ final class ReputationFeed
             return self::result(false, [], $schemaError);
         }
 
-        $settings = self::settingsFromPayload($decoded);
+        $settings = self::limitLists(self::settingsFromPayload($decoded));
         $settings['reputation_last_refresh'] = time();
-        $settings['reputation_last_error'] = '';
 
-        return self::result(true, $settings, __('Reputation feed refreshed.', 'xerotact-shield-x-security'));
+        return self::result(true, $settings, trim(__('Reputation feed refreshed.', 'xerotact-shield-x-security') . ' ' . $settings['reputation_last_error']));
+    }
+
+    /**
+     * @param array<string,mixed> $settings
+     * @return array<string,mixed>
+     */
+    private static function limitLists(array $settings): array
+    {
+        $settings['reputation_last_error'] = '';
+        foreach (['reputation_ip_blocklist', 'reputation_hostname_blocklist', 'reputation_user_agent_blocklist'] as $key) {
+            if (count($settings[$key]) > self::MAX_LIST_ENTRIES) {
+                $settings[$key] = array_slice($settings[$key], 0, self::MAX_LIST_ENTRIES);
+                $settings['reputation_last_error'] = sprintf(
+                    /* translators: %s is the largest number of entries used from one list of the feed. */
+                    __('The feed is too long. Only the first %s entries of each list are used.', 'xerotact-shield-x-security'),
+                    number_format(self::MAX_LIST_ENTRIES)
+                );
+            }
+        }
+
+        return $settings;
     }
 
     /**

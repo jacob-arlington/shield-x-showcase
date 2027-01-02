@@ -29,3 +29,6 @@ tests/unit/ThreatIntelligencePipelineTest.php text eol=lf
 
 # Keep the 2.0.258 package and feed inputs byte-identical after a Windows checkout.
 src/plugin/includes/Maintenance/ScheduledTransferQueue.php text eol=lf
+
+# Keep multiline SQL fixtures consistent across platforms.
+/tests/unit/DatabaseExactRestoreTest.php text eol=lf

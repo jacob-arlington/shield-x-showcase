@@ -13,7 +13,7 @@ final class FileTypeSettings
     public const CONTEXT_BACKUP = 'backup';
     private const DEFAULT_TYPES = [
         'php', 'php0', 'php1', 'php2', 'php3', 'php4', 'php5', 'php6', 'php7', 'php8', 'php9',
-        'phtml', 'phar', 'inc', 'js',
+        'phtml', 'pht', 'phps', 'phar', 'inc', 'js',
         'htaccess', 'env', 'sql', 'json',
         'other',
     ];
@@ -150,6 +150,8 @@ final class FileTypeSettings
                     'php8' => 'PHP8',
                     'php9' => 'PHP9',
                     'phtml' => 'PHTML',
+                    'pht' => 'PHT',
+                    'phps' => 'PHPS',
                     'phar' => 'PHAR',
                     'inc' => 'INC',
                     'js' => 'JavaScript',

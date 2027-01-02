@@ -335,6 +335,7 @@ final class Plugin
         // reliable for add-on handlers. This remains a narrow, action-prefixed
         // preflight and does not load extensions on normal public requests.
         add_action('init', [$this, 'bootstrapAddonRequestHooks'], -9);
+        add_action('plugins_loaded', [$this, 'inspectEarlyRequest'], -99);
         add_action('init', [$this, 'inspectRequest'], 0);
         add_action('init', [Activator::class, 'runDeferredActivationTasks'], 20);
         // WordPress creates the tables of a new site at priority 10.
@@ -514,6 +515,15 @@ final class Plugin
                 \ShieldX\Support\ErrorLog::write('SHIELD-X setup backup cleanup could not run.');
             }
         });
+        $verifyBackup = function (): void {
+            try {
+                \ShieldX\Maintenance\BackupIntegrity::run($this->logger());
+            } catch (\Throwable $error) {
+                \ShieldX\Support\ErrorLog::write('SHIELD-X backup integrity check could not run.');
+            }
+        };
+        add_action('shieldx_hourly_maintenance', $verifyBackup, 20);
+        add_action('shieldx_verify_backup_step', $verifyBackup);
         foreach (['shieldx_hourly_maintenance' => 'maintain', \ShieldX\Maintenance\DriveFileCleanup::HOOK => 'cleanDrive'] as $hook => $work) {
             add_action($hook, static function () use ($work): void {
                 try {
@@ -916,6 +926,49 @@ final class Plugin
         return $readOnly;
     }
 
+    public function inspectEarlyRequest(): void
+    {
+        if (PHP_SAPI === 'cli' || (defined('WP_CLI') && WP_CLI)
+            || self::isEarlyStaticAssetBypassUri($this->serverText('REQUEST_URI'))
+            || !in_array($this->wafSettings()->mode(), ['enforce', 'temporary'], true)) {
+            return;
+        }
+        $request = MinimalWaf::earlyRequest($this->wafSettings());
+        if ($this->wafSettings()->allowsIp($request['ip']) || $this->wafSettings()->isPluginWhitelistedRequest($request)) {
+            return;
+        }
+        // Who sends this is not known yet. The full inspection at init knows it, and an article of an editor may name such code.
+        $request['patches_only'] = self::claimsSignIn();
+        $result = $this->waf()->evaluate($request, true);
+        if ($result['action'] !== 'block') {
+            return;
+        }
+        // The request ends here. WordPress would only note that a text is translated before init.
+        add_filter('doing_it_wrong_trigger_error', '__return_false');
+        $temporaryBlock = $result['mode'] === 'temporary' && !$request['patches_only']
+            ? $this->syncWafRuleTemporaryBlock($request + ['trusted_proxy' => \ShieldX\Security\ClientIpResolver::isTrustedProxy($_SERVER, $this->wafSettings())], $result) : [];
+        $userAgent = $this->serverText('HTTP_USER_AGENT');
+        $context = [
+            'mode' => $result['mode'],
+            'action' => 'block',
+            'reason' => $temporaryBlock !== [] ? 'temporary_rule_match' : 'early_rule_match',
+            'rules' => $result['rules'],
+            'rule_details' => $result['rule_details'],
+            'blocking_rules' => $result['blocking_rules'],
+            'temporary_id' => (string) ($temporaryBlock['temporary_id'] ?? ''),
+            'expires_at' => (int) ($temporaryBlock['expires_at'] ?? 0),
+            'score' => $result['score'],
+            'engine_version' => $result['engine_version'],
+            'ip' => $request['ip'],
+            'browser' => MinimalWaf::browserFromUserAgent($userAgent),
+            'user_agent' => $userAgent,
+            'method' => $this->serverText('REQUEST_METHOD'),
+            'uri' => $this->serverText('REQUEST_URI'),
+        ];
+        $this->logger()->warning('waf.block', $context);
+        $this->blockWafRequest($context);
+    }
+
     public function inspectRequest(): void
     {
         // Command-line processes do not represent HTTP requests. In particular,
@@ -950,17 +1003,15 @@ final class Plugin
             return;
         }
 
-        if (self::isInspectionBypassRequest($request)) {
+        if (self::isInspectionBypassRequest($request)
+            && (self::isVerifiedCronSpawn($request) || self::verifiedAdminAction($request))) {
             return;
         }
 
-        // Authenticated SHIELD-X administrators should not be blocked by
-        // SHIELD-X inspection. This intentionally checks the manage capability,
-        // not merely whether the visitor is logged in, so customers/subscribers
-        // remain protected.
-        if ($this->isTrustedAdminRequest($request)) {
-            return;
-        }
+        // Preserve administrator access during IP lockouts. Virtual patches still apply, and so do the content rules when another
+        // site could have made the browser of the administrator send this.
+        $administrator = $this->isTrustedAdminRequest($request);
+        $request['patches_only'] = $administrator && self::sentFromSamePage($request);
 
         // Profiling is opt-in, so avoid creating its database-backed service on
         // the default public-request path.
@@ -968,7 +1019,7 @@ final class Plugin
             $this->userProfiler()->recordRequest($request);
         }
 
-        $lockdownDecision = $this->lockdown()->assessRequest($request);
+        $lockdownDecision = $administrator ? [] : $this->lockdown()->assessRequest($request);
         if (($lockdownDecision['action'] ?? '') === 'block') {
             $context = [
                 'mode' => 'lockdown',
@@ -989,7 +1040,7 @@ final class Plugin
             $this->blockWafRequest($context);
         }
 
-        $rateLimit = $this->rateLimiter()->assessRequest($request);
+        $rateLimit = $administrator ? [] : $this->rateLimiter()->assessRequest($request);
 
         if (!empty($rateLimit['limited']) && !empty($rateLimit['log_event'])) {
             $this->logger()->warning('rate.limit', [
@@ -1017,7 +1068,7 @@ final class Plugin
             $this->blockRateLimitedRequest($rateLimit);
         }
 
-        $wafDecision = $this->wafSettings()->assessRequest($request);
+        $wafDecision = $administrator ? [] : $this->wafSettings()->assessRequest($request);
         if (($wafDecision['action'] ?? '') === 'allow') {
             $this->logger()->info('waf.allow', [
                 'reason' => (string) ($wafDecision['reason'] ?? ''),
@@ -1092,6 +1143,9 @@ final class Plugin
         }
 
         if ($result['matched'] === true) {
+            if ($result['action'] === 'log' && (int) ($result['score'] ?? 0) > 0 && function_exists('do_action')) {
+                do_action('shieldx_waf_near_miss');
+            }
             $this->logger()->warning('waf.match', [
                 'mode' => $result['mode'],
                 'rules' => $result['rules'],
@@ -1120,7 +1174,7 @@ final class Plugin
                 $truncationOnly = in_array(MinimalWaf::TRUNCATED_BODY_RULE, $blockingRules, true)
                     && array_diff($blockingRules, (array) ($result['challenge_rules'] ?? []), [MinimalWaf::TRUNCATED_BODY_RULE]) === [];
                 $reason = $result['reason'] ?: ($truncationOnly ? 'body_inspection_limit' : 'rule_match');
-                $temporaryBlock = $reason === 'rule_match' && (string) ($result['mode'] ?? '') === 'temporary'
+                $temporaryBlock = !$administrator && $reason === 'rule_match' && (string) ($result['mode'] ?? '') === 'temporary'
                     ? $this->syncWafRuleTemporaryBlock($request, $result)
                     : [];
                 $blockContext = [
@@ -1212,11 +1266,73 @@ final class Plugin
         return isset($_POST['shieldx_cap_challenge']) && is_scalar($_POST['shieldx_cap_challenge']);
     }
 
+    /** Only the exact action authorized by the administrator can skip generic content rules.
+     * @param array<string,mixed> $request
+     */
+    private static function verifiedAdminAction(array $request): bool
+    {
+        if (!MinimalWaf::sentFromOwnPage($request) || !function_exists('wp_verify_nonce')) {
+            return false;
+        }
+        $path = self::inspectionBypassPath((string) ($request['uri'] ?? ''));
+        $page = basename($path);
+        if (!in_array($path, self::adminPagePaths($page), true) || (!empty($request['script']) && $request['script'] !== $path)) {
+            return false;
+        }
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Compare the nonce and action WordPress will dispatch, without altering their bytes.
+        $action = wp_unslash($_REQUEST['action'] ?? '');
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Verified below against the exact endpoint action.
+        $nonce = wp_unslash($_REQUEST['_wpnonce'] ?? ($_REQUEST['_ajax_nonce'] ?? ''));
+        if (!is_string($nonce) || $nonce === '' || !is_string($action) || $action !== self::requestActionName($request)) {
+            return false;
+        }
+        if ($page === 'update.php' && in_array($action, ['upload-plugin', 'upload-theme'], true)) {
+            $kind = $action === 'upload-plugin' ? 'plugin' : 'theme';
+            return current_user_can('install_' . $kind . 's') && wp_verify_nonce($nonce, $kind . '-upload') !== false;
+        }
+        return in_array($page, ['admin-post.php', 'admin-ajax.php'], true)
+            && strpos($action, 'shieldx_') === 0 && self::currentUserCanManageShieldX() && wp_verify_nonce($nonce, $action) !== false;
+    }
+
+    /** A valid login cookie, or a login that WordPress checks only later. A made-up one is inspected in full at init. */
+    private static function claimsSignIn(): bool
+    {
+        if (!empty($_SERVER['HTTP_AUTHORIZATION']) || !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) || !empty($_SERVER['PHP_AUTH_USER'])
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Only the presence of a Jetpack signature, which Jetpack verifies.
+            || isset($_GET['signature'], $_GET['token'])) {
+            return true;
+        }
+
+        return function_exists('wp_validate_auth_cookie') && defined('LOGGED_IN_COOKIE') && !empty($_COOKIE[LOGGED_IN_COOKIE])
+            && wp_validate_auth_cookie('', 'logged_in') !== false;
+    }
+
+    /**
+     * The browser says that a page of this address sent the request. No other site can change these headers.
+     *
+     * @param array<string,mixed> $request
+     */
+    private static function sentFromSamePage(array $request): bool
+    {
+        if (MinimalWaf::sentFromOwnPage($request)) {
+            return true;
+        }
+        $headers = (array) ($request['headers'] ?? []);
+        if (isset($headers['sec-fetch-site'])) {
+            return $headers['sec-fetch-site'] === 'same-origin';
+        }
+        $source = wp_parse_url((string) ($headers['origin'] ?? ($headers['referer'] ?? '')));
+        $host = strtolower((string) ($headers['host'] ?? ''));
+
+        return $host !== '' && is_array($source) && !empty($source['host']) && !isset($source['user']) && !isset($source['pass'])
+            && strtolower($source['host'] . (isset($source['port']) ? ':' . $source['port'] : '')) === $host;
+    }
+
     private function isTrustedAdminRequest(array $request): bool
     {
         unset($request);
-
-        return self::currentUserCanManageShieldX();
+        return self::currentUserCanManageShieldX() && function_exists('wp_validate_auth_cookie')
+            && get_current_user_id() > 0 && (int) wp_validate_auth_cookie('', 'logged_in') === get_current_user_id();
     }
 
     /**

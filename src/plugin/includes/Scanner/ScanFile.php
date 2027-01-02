@@ -268,7 +268,7 @@ final class ScanFile
      */
     public static function payload(array $file, string $path, string $hash): array
     {
-        $file['embedded_php'] = self::hasEmbeddedPhp($path);
+        $file['embedded_php'] = !empty($file['embedded_php']) || self::hasEmbeddedPhp($path);
         $file['contents'] = '';
         $file['hash'] = $hash;
         $file['content_read'] = true;
@@ -283,12 +283,33 @@ final class ScanFile
 
     public static function hasEmbeddedPhp(string $path): bool
     {
-        if (is_link($path) || !is_file($path) || !is_readable($path) || preg_match('~\.(?:php[0-9]?|inc|phtml|phar)$~i', $path)) {
+        if (preg_match('~\.(?:php[0-9]?|inc|phtml|pht|phps|phar)$~iD', $path) || is_link($path) || !is_file($path) || !is_readable($path)) {
             return false;
         }
-        $prefix = file_get_contents($path, false, null, 0, 4096);
-
-        return is_string($prefix) && (stripos($prefix, '<?php') !== false || strpos($prefix, '<?=') !== false);
+        $stream = fopen($path, 'rb');
+        if (!$stream) {
+            return false;
+        }
+        try {
+            $remaining = preg_match('~\.(?:jpe?g|png|gif|webp|bmp|ico|avif|svg)$~iD', $path) ? 1048576 : 4096;
+            $tail = '';
+            while ($remaining > 0 && !feof($stream)) {
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread -- Read only the bounded scan sample from the open stream.
+                $chunk = fread($stream, min(65536, $remaining));
+                if ($chunk === '' || $chunk === false) {
+                    break;
+                }
+                $remaining -= strlen($chunk);
+                $window = $tail . $chunk;
+                if (preg_match('~<\?(?:php\b|=\s{0,16}(?:\$[a-z_]|[a-z_][a-z0-9_]{0,63}\s{0,16}\(|[\x20-\x7e]{1,128}?\?>|[\x20-\x7e]{12})|\s{0,32}(?:\$[a-z_][\t\r\n\x20-\x7e]{12}|@?(?:eval|assert|system|exec|shell_exec|passthru|base64_decode|gzinflate)\s{0,16}\(|@(?:include|require)\b))~i', $window)) {
+                    return true;
+                }
+                $tail = substr($window, -160);
+            }
+            return false;
+        } finally {
+            fclose($stream);
+        }
     }
 
     public static function isTextCandidate(string $path): bool
@@ -302,7 +323,7 @@ final class ScanFile
         }
 
         return (bool) preg_match('~^php[0-9]?$~', $extension)
-            || in_array($extension, ['phtml', 'phar', 'inc', 'js', 'css', 'html', 'htm', 'txt', 'log', 'sql', 'xml', 'json', 'md', 'bak', 'old', 'orig', 'save', 'swp'], true);
+            || in_array($extension, ['phtml', 'pht', 'phps', 'phar', 'inc', 'js', 'css', 'html', 'htm', 'txt', 'log', 'sql', 'xml', 'json', 'md', 'bak', 'old', 'orig', 'save', 'swp'], true);
     }
 
     /**

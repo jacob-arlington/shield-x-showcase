@@ -1649,6 +1649,27 @@ PHP;
         return array_column(array_reverse((new ScanRuleEngine())->evaluateFile(['path' => $path, 'contents' => $this->sample($code)] + $extra)), 'severity', 'rule_id');
     }
 
+    public function testAdditionalScannerIndicators(): void
+    {
+        foreach (['$p = tempnam($d, "a"); {PUT}($p, {DECODE}($x)); include $p;',
+            '$d = pack("H*", $hex); $h = fopen($p, "w"); fwrite($h, $d); require_once($p);'] as $code) {
+            self::assertSame('critical', $this->sampleFindings($code)['SX-SCAN-MALWARE-021'] ?? '', $code);
+        }
+        foreach (['"s"."y"."s"."t"."e"."m"', 'pack("H*", "73797374656d")', '~"\x8c\x86\x8c\x8b\x9a\x92"', '"rxrudl" ^ "\x01\x01\x01\x01\x01\x01"'] as $expression) {
+            self::assertSame('high', $this->sampleFindings('$f = ' . $expression . '; $f({POST}[0]);')['SX-SCAN-MALWARE-002'] ?? '', $expression);
+        }
+        self::assertSame('high', $this->sampleFindings('{SYSTEM}($' . '{"_P"."OST"}["c"]);')['SX-SCAN-MALWARE-002'] ?? '');
+        self::assertSame('high', $this->sampleFindings('ob_start("{SYSTEM}"); echo {GET}["c"];')['SX-SCAN-MALWARE-015'] ?? '');
+        self::assertArrayNotHasKey('SX-SCAN-MALWARE-012', $this->sampleFindings('$tab = {GET}["tab"]; {ASSERT}($entity instanceof WP_Post); /** Avoid {EVAL}() */'));
+        self::assertArrayNotHasKey('SX-SCAN-MALWARE-019', $this->sampleFindings('$tab = {GET}["tab"]; $font = gzinflate({DECODE}("YQ=="));'));
+        self::assertSame('high', $this->sampleFindings('echo 1;', 'wp-content/uploads/photo.ico', ['embedded_php' => true])['SX-SCAN-UPLOAD-001'] ?? '');
+        self::assertSame('medium', $this->sampleFindings('function page() { echo {GET}["q"]; } function assign($r) { $u->set_role($r); }')['SX-SCAN-MALWARE-005'] ?? '');
+        self::assertSame('high', $this->sampleFindings('function assign() { $u->set_role({GET}["r"]); }')['SX-SCAN-MALWARE-005'] ?? '');
+        foreach (['pht', 'phps'] as $ext) {
+            self::assertArrayHasKey('SX-SCAN-UPLOAD-001', $this->sampleFindings('echo 1;', 'wp-content/uploads/file.' . $ext));
+        }
+    }
+
     public function testIssue1442RequestDataFromEverySourceIsFollowedToCommandsAndEvaluation(): void
     {
         $sources = [
@@ -1796,7 +1817,6 @@ PHP;
         }
         foreach ([
             '@{EVAL}({POST}["x"]);', '{EVAL} /* a */ ( {POST}["x"] );', '\{ASSERT}({POST}["x"]);', '$x = {POST}["x"]; {EVAL}("?>" . $x);',
-            '{ASSERT}($a === {GET}["a"]);', '{ASSERT}(is_string({GET}["b"]));',
             '{PUT}("a.php", \'<?php {EVAL}({POST}["x"]);\');',
             '$c = <<<\'A\'' . "\n" . '<?php {EVAL}({POST}["x"]);' . "\nA;\n" . 'store($c);',
             '?><? {EVAL}({POST}["x"]); ?><?php ',
@@ -1931,9 +1951,9 @@ PHP;
                 self::assertSame('high', $this->sampleFindings('{ASSERT}(' . $value . ');', $path)['SX-SCAN-' . $rule] ?? '', $value);
             }
         }
-        foreach (['true', '!{POST}["a"]', '$a == {POST}["x"] && !$b', 'isset({GET}["a"])', '{GET}["a"] === ($b ? 1 : 2)', 'strlen({GET}["a"])', '$a instanceof B'] as $value) {
-            // An assertion is code. Whether its condition is harmless is not examined.
-            self::assertSame('high', $this->sampleFindings('{ASSERT}(' . $value . '); $x = {POST}["y"];')['SX-SCAN-MALWARE-012'] ?? '', $value);
+        foreach (['true', '!{POST}["a"]', '$a == {POST}["x"] && !$b', 'isset({GET}["a"])', '{GET}["a"] === ($b ? 1 : 2)', 'is_string({GET}["b"])', '$a instanceof B'] as $value) {
+            $findings = $this->sampleFindings('{ASSERT}(' . $value . '); $x = {POST}["y"];');
+            self::assertNotSame('high', $findings['SX-SCAN-MALWARE-012'] ?? '', $value);
         }
     }
 

@@ -14,7 +14,7 @@ final class ScanRuleEngine
 {
     private const DECODER = '(?:base64_decode|gzinflate|str_rot13|gzuncompress|gzdecode|hex2bin|strrev|convert_uudecode|rawurldecode)';
     private const DANGEROUS_CALLABLE = '(?:eval|assert|system|exec|shell_exec|passthru|popen|proc_open|include|require|create_function|preg_replace)';
-    public const ENGINE_VERSION = 'shieldx-scanner-0.6.4';
+    public const ENGINE_VERSION = 'shieldx-scanner-0.7.0';
     private const FILE_EVALUATION_BUDGET_SECONDS = 0.1;
     /** Error suppression, brackets and short quoted text that may precede an evaluated expression. */
     private const EVAL_PREFIX = '\s*+(?:(?:[@(]|\'[^\'\r\n]{0,32}\'\s*\.|"[^"\r\n]{0,32}"\s*\.)\s*+){0,8}+';
@@ -70,7 +70,7 @@ final class ScanRuleEngine
         $this->extraTime = 0.0;
         $this->systemCommand = null;
 
-        if (!empty($file['official_core_verified']) || !empty($file['official_plugin_verified'])) {
+        if (!empty($file['official_core_verified']) || !empty($file['official_plugin_verified']) || !empty($file['official_theme_verified'])) {
             return [];
         }
 
@@ -96,12 +96,14 @@ final class ScanRuleEngine
             );
         }
 
-        if ($this->isExecutableUpload($path) && !$this->isInertUploadIndex($path, $contents)) {
+        $embeddedImage = !empty($file['embedded_php']) && strpos('/' . $path, '/uploads/') !== false
+            && preg_match('~\.(?:jpe?g|png|gif|webp|bmp|ico|avif)$~iD', $path);
+        if (($embeddedImage || $this->isExecutableUpload($path)) && !$this->isInertUploadIndex($path, $contents)) {
             $issues[] = $this->issue(
                 'SX-SCAN-UPLOAD-001',
                 'executable_upload',
                 'high',
-                'Executable PHP-like file was found inside uploads.',
+                $embeddedImage ? 'An image in uploads contains a PHP opening tag.' : 'Executable PHP-like file was found inside uploads.',
                 $path,
                 pathinfo($path, PATHINFO_EXTENSION)
             );
@@ -125,6 +127,10 @@ final class ScanRuleEngine
         $phpLike = $this->isPhpLikePath($path) || !empty($file['embedded_php']);
         $trustedCompatibilityFile = $this->isTrustedWordPressCompatibilityFile($path);
 
+        if ($phpLike && $this->loadsWrittenCode($contents)) {
+            $issues[] = $this->issue('SX-SCAN-MALWARE-021', 'decoded_include_loader', 'critical',
+                'Decoded or downloaded data is written to a file and loaded as PHP.', $path, 'Write followed by include or require');
+        }
         if ($phpLike && !$trustedCompatibilityFile && empty($file['stream_window'])) {
             $issues = array_merge($issues, $this->indicatorFindings($path, $this->scanIndicators($contents, [])));
         }
@@ -263,7 +269,9 @@ final class ScanRuleEngine
 
         if ($phpLike && !$trustedCompatibilityFile && preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~', $contents)
             && preg_match('~\b(?:wp_insert_user|wp_update_user)\s*\([^;]{0,500}[\'"]role[\'"]\s*=>\s*\$|\b(?:add_role|set_role)\s*\(\s*\$~i', $contents)) {
-            $issues[] = $this->issue('SX-SCAN-MALWARE-005', 'dynamic_role_assignment', 'high',
+            $separate = $completeFile && !preg_match('~\b(?:wp_insert_user|wp_update_user)\s*\([^;]{0,500}[\'"]role[\'"]\s*=>\s*\$~i', $contents)
+                && $this->ask($contents, static function (PhpCodeFlow $flow): bool { return $flow->separateRoleInputs(); });
+            $issues[] = $this->issue('SX-SCAN-MALWARE-005', 'dynamic_role_assignment', $separate ? 'medium' : 'high',
                 'Review the source and authorization of the role assigned to this account.', $path, 'variable role and request input');
         }
 
@@ -459,7 +467,7 @@ final class ScanRuleEngine
         $flags = (array) ($file['scan_indicators'] ?? []);
         $relative = self::normalizePath((string) ($file['path'] ?? ''));
         $inspect = ($this->isPhpLikePath($relative) || !empty($file['embedded_php'])) && !$this->isTrustedWordPressCompatibilityFile($relative)
-            && empty($file['official_core_verified']) && empty($file['official_plugin_verified']);
+            && empty($file['official_core_verified']) && empty($file['official_plugin_verified']) && empty($file['official_theme_verified']);
         $chunks = 0;
         $nextOffset = $startOffset;
         $complete = $startOffset >= $fileSize;
@@ -553,7 +561,7 @@ final class ScanRuleEngine
             'dynamic PHP evaluation' => self::EVALUATION,
             'dynamic include' => '~\b(?:include|require)(?:_once)?\s*\(?\s*(?:\$_(?:GET|POST|REQUEST|COOKIE)|[\'"](?:php://|data:))~i',
             'shell interpolation' => '~\x60[^\x60\r\n]{0,240}\$[^\x60\r\n]{0,240}\x60~',
-            'dangerous callback' => '~\b(?:array_map|array_filter|usort|register_shutdown_function)\s*\([^;]{0,160}[\'"](?:system|exec|assert|shell_exec|passthru)[\'"]~i',
+            'dangerous callback' => '~\b(?:array_map|array_filter|array_walk(?:_recursive)?|array_reduce|u[ak]?sort|register_shutdown_function|register_tick_function|ob_start|preg_replace_callback|header_register_callback|forward_static_call(?:_array)?)\s*\([^;]{0,160}[\'"](?:system|exec|assert|shell_exec|passthru)[\'"]~i',
             'request-driven write' => '~\b(?:move_uploaded_file|file_put_contents)\s*\([^;]{0,320}\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~i',
             'conditional authentication' => '~\bif\s*\([^;{}]{0,180}\$_(?:GET|POST|REQUEST|COOKIE)[^;]{0,240}\b(?:wp_set_auth_cookie|wp_set_current_user|wp_signon)\s*\(~is',
             'encoded callable' => '~(\$[a-z_]\w*)\s*=\s*(?:[\'"][a-z]{2,7}[\'"]\s*\.\s*[\'"][a-z]{2,7}[\'"]|"(?:\\\\x[0-9a-f]{2}){3}"|"(?:[^"\\\\]{0,32}\\\\(?:x[0-9a-f]{2}|[0-7]{1,3})){4,}[^"]{0,32}")\s*;[^{}]{0,512}?(?:\1\s*\(|(?:call_user_func(?:_array)?|array_map)\s*\(\s*\1\b)~is',
@@ -566,7 +574,7 @@ final class ScanRuleEngine
             }
             // Backticks in documentation and quoted SQL are not PHP operators.
             // Retain the conservative match when lexical context is incomplete.
-            if ($key === 'shell interpolation' && $completeFile && strlen($contents) <= 262144
+            if ($key === 'shell interpolation' && $completeFile
                 && preg_match('~\A<\?php\s~i', $contents) && $this->isReadable($contents)
                 && !in_array(chr(96), token_get_all($contents), true)) {
                 continue;
@@ -590,6 +598,13 @@ final class ScanRuleEngine
             unset($flags['dynamic PHP evaluation']);
         }
         $flow = $completeFile ? $this->requestFlow($contents) : null;
+        if ($completeFile && !empty($flags['decoder chain']) && !empty($flags['request'])
+            && !preg_match('~\b(?:eval|assert|create_function|include|require|include_once|require_once|file_put_contents|fwrite|fputs|exec|system|shell_exec|passthru|popen|proc_open|call_user_func\w*|array_map)\b|\$\w+\s*\(~i', $contents)
+            && preg_match('~\b' . self::DECODER . '\s*\(\s*' . self::DECODER . '\s*\(\s*(?:"[a-z0-9+/=]+"|\x27[a-z0-9+/=]+\x27)\s*\)\s*\)~i', $contents)
+            && preg_match_all('~\b' . self::DECODER . '\s*\(~i', $contents) === 2
+            && $this->ask($contents, static function (PhpCodeFlow $analysis): bool { return $analysis->isComplete(); })) {
+            unset($flags['decoder chain']);
+        }
         $evaluation = $flow['evaluation'] ?? '';
         $followed = array_filter(['followed evaluation' => $evaluation === '' ? $level : $evaluation, 'followed write' => $flow['write'] ?? '']);
         if (empty($flow['complete']) && preg_match('~(?<![>:$\w])(?:eval|assert|create_function)' . self::DIRECT_CALL . '~i', $contents) === 1) {
@@ -622,7 +637,9 @@ final class ScanRuleEngine
         $command = !$other ? $names . '\s*(?:#|/[*/])~i' : $names . $called . '|^(?!\s*(?:\*|//))[^\r\n\x60]*+(?:\x60[^\x60\r\n$]*+\x60[^\r\n\x60]*+)*+\x60[^\x60]{0,240}\$|\$\w+\s*\(\s*(?:\$_SERVER|\$GLOBALS)~im';
         $write = $other || preg_match('~\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b~i', $contents) === 1 ? '~\b(?:move_uploaded_file|copy|file_put_contents|fwrite|fputs)' . $called . '~i' : '';
 
-        if (preg_match($command, $contents) !== 1 && ($write === '' || preg_match($write, $contents) !== 1)) {
+        $indirect = preg_match('~\$\{|\b(?:extract|parse_str)\s*\(|\$\w+\s*\(~', $contents)
+            && preg_match('~\$\{|\$_(?:GET|POST|COOKIE|REQUEST|FILES)\b~', $contents);
+        if (!$indirect && preg_match($command, $contents) !== 1 && ($write === '' || preg_match($write, $contents) !== 1)) {
             return null;
         }
 
@@ -987,7 +1004,7 @@ final class ScanRuleEngine
             return false;
         }
 
-        return (bool) preg_match('~\.(?:php[0-9]?|phtml|phar|inc|shtml|cgi)$~i', $path);
+        return (bool) preg_match('~\.(?:php[0-9]?|phtml|pht|phps|phar|inc|shtml|cgi)$~i', $path);
     }
 
     private function isUploadExtensionEvasion(string $path): bool
@@ -996,8 +1013,8 @@ final class ScanRuleEngine
             return false;
         }
 
-        return (bool) preg_match('~\.(?:php[0-9]?|phtml|phar|shtml|cgi)\.(?:jpe?g|png|gif|webp|txt|pdf|zip)$~i', $path)
-            || (bool) preg_match('~\.(?:jpe?g|png|gif|webp|txt|pdf)\.(?:php[0-9]?|phtml|phar|shtml|cgi)$~i', $path);
+        return (bool) preg_match('~\.(?:php[0-9]?|phtml|pht|phps|phar|shtml|cgi)\.(?:jpe?g|png|gif|webp|txt|pdf|zip)$~i', $path)
+            || (bool) preg_match('~\.(?:jpe?g|png|gif|webp|txt|pdf)\.(?:php[0-9]?|phtml|pht|phps|phar|shtml|cgi)$~i', $path);
     }
 
     /** @param array<string,mixed> $file */
@@ -1019,7 +1036,7 @@ final class ScanRuleEngine
             || (strpos('/' . $path, '/uploads/') !== false && preg_match('~\b(?:AddType|AddHandler|SetHandler)\s+["\']?application/x-httpd-php~i', $active))
             || (bool) preg_match('~\b(?:auto_prepend_file|auto_append_file)\b~i', $contents)
             || $this->hasExternalRewrite($active)
-            || (bool) preg_match('~\bbase64_decode\s*\(|FilesMatch\s+["]?\.\*\.(?:php|phtml|phar)~i', $contents);
+            || (bool) preg_match('~\bbase64_decode\s*\(|FilesMatch\s+["]?\.\*\.(?:php|phtml|pht|phps|phar)~i', $contents);
     }
 
     /** Hosting panels map only PHP extensions to the PHP handler. Any other extension, or no limit at all, is unexpected. */
@@ -1242,7 +1259,7 @@ final class ScanRuleEngine
 
     private function isUnexpectedAdminAssetPhp(string $path): bool
     {
-        return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|phar|inc)$~i', WordPressPaths::corePath($path));
+        return (bool) preg_match('~^wp-admin/(?:css|images|js|maint)/[^?]{1,240}\.(?:php[0-9]?|phtml|pht|phps|phar|inc)$~i', WordPressPaths::corePath($path));
     }
 
     /** 'high', 'medium' or an empty text. */
@@ -1636,6 +1653,52 @@ final class ScanRuleEngine
             && !preg_match('~\b(?:echo|print)\b~i', $text);
     }
 
+    private function loadsWrittenCode(string $contents): bool
+    {
+        if (!preg_match('~\b(?:include|require)(?:_once)?\s*\(?\s*\$~i', $contents)
+            || !preg_match('~\b(?:file_put_contents|fwrite|fputs)\s*\(~i', $contents)
+            || !preg_match('~\b(?:pack|' . self::DECODER . '|' . self::REMOTE_FETCH . ')\s*\(~i', $contents)) {
+            return false;
+        }
+        if ($this->isReadable($contents)) {
+            $contents = $this->withoutComments($contents);
+        }
+        $source = $handles = $written = [];
+        $pattern = '~(\$\w{1,64})\s*=(?!=|>)\s*|(\bfile_put_contents|\bfwrite|\bfputs)\s*\(\s*(\$\w{1,64})\s*,\s*|\b(?:include|require)(?:_once)?\s*\(?\s*(\$\w{1,64})(?=\s*(?:\)\s*)?;)|[{}]~i';
+        $offset = 0;
+        for ($n = 0; $n < self::MAX_EVALUATED_ASSIGNMENTS && preg_match($pattern, $contents, $m, 0, $offset); ++$n) {
+            $offset = (int) strpos($contents, $m[0], $offset) + strlen($m[0]);
+            if (isset($m[4])) {
+                if (isset($written[$m[4]]) && $offset - $written[$m[4]] <= 4000) {
+                    return true;
+                }
+            } elseif (isset($m[1])) {
+                $value = substr($contents, $offset, 512);
+                $value = explode(';', $value, 2)[0];
+                $kind = $this->assignedSourceKind($value, $source);
+                if (preg_match('~^pack\s*\(\s*["\x27]h\*["\x27]~i', $value)) {
+                    $kind = 'encoded';
+                }
+                if (isset($m[3])) {
+                    $path = strtolower($m[2]) === 'file_put_contents' ? $m[3] : ($handles[$m[3]] ?? '');
+                    if ($path !== '' && (in_array($kind, ['encoded', 'remote'], true)
+                        || (preg_match('~^(\$\w+)\s*\)~', $value, $var) && in_array($source[$var[1]]['kind'] ?? '', ['encoded', 'remote'], true)))) {
+                        $written[$path] = $offset;
+                    }
+                } else {
+                    unset($handles[$m[1]], $written[$m[1]]);
+                    $source[$m[1]] = ['kind' => $kind, 'end' => $offset];
+                    if (preg_match('~^fopen\s*\(\s*(\$\w+)\s*,~i', $value, $handle)) {
+                        $handles[$m[1]] = $handle[1];
+                    }
+                }
+            } else {
+                $source = $handles = $written = [];
+            }
+        }
+        return false;
+    }
+
     private function hasObfuscationPattern(string $contents, bool $completeFile): bool
     {
         if (preg_match('~preg_replace\s*\([^;]{0,180}/[a-df-z]*+e[a-z]*+[\'"]~is', $contents)) {
@@ -1646,6 +1709,13 @@ final class ScanRuleEngine
             return true;
         }
 
+        if (substr_count(strtolower($contents), 'goto') >= 20 && $this->isReadable($contents)) {
+            $code = $this->withoutComments($contents);
+            if (preg_match_all('~\bgoto\s+\w+\s*;~i', $code) >= 20
+                && (preg_match_all('~\\\\(?:x[\da-f]{2}|[0-7]{3})~i', $code) >= 20 || preg_match('~\$\w+\s*\(~', $code))) {
+                return true;
+            }
+        }
         if (preg_match_all('~\bchr\s*\(\s*\d+\s*\)~i', $contents) < 8) {
             return false;
         }
@@ -2287,9 +2357,31 @@ final class ScanRuleEngine
             || (bool) preg_match('~\$\{\s*\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,96}\]\s*\}\s*\(~i', $contents);
     }
 
+    /** @param array<string,mixed> $file
+     * @return array<string,mixed>|null
+     */
+    public function checksumIssue(array $file, string $component, string $status): ?array
+    {
+        $path = (string) $file['path'];
+        $php = $this->isPhpLikePath($path) || !empty($file['embedded_php']);
+        $executable = $php || preg_match('~(?:^|/)(?:\.htaccess|\.user\.ini)$|\.(?:cgi|shtml)$~iD', $path);
+        $core = $component === 'core';
+        $prefix = 'SX-SCAN-' . strtoupper($component) . '-';
+        if ($status === 'mismatch') {
+            $severity = $core ? ($php ? 'critical' : 'medium') : ($executable || preg_match('~\.js$~iD', $path) ? 'high' : 'low');
+            return $this->issue($prefix . '001', $component . '_file_modified', $severity,
+                'File differs from the official WordPress.org ' . $component . ' release. Review the differences before restoring it.', $path, 'SHA-256 mismatch');
+        }
+        if ($status !== 'unexpected' || ($core ? $this->isUnexpectedAdminAssetPhp($path) : !$executable)) {
+            return null;
+        }
+        return $this->issue($prefix . ($core ? '003' : '002'), 'unexpected_' . $component . '_file', $executable ? 'high' : 'low',
+            'File is absent from the official WordPress.org ' . $component . ' release.', $path, 'Not in release manifest');
+    }
+
     private function isPhpLikePath(string $path): bool
     {
-        return (bool) preg_match('~\.(?:php[0-9]?|phtml|phar|inc)(?:\.(?:bak|old|orig|save|swp))?$~i', $path);
+        return (bool) preg_match('~\.(?:php[0-9]?|phtml|pht|phps|phar|inc)(?:\.(?:bak|old|orig|save|swp))?$~i', $path);
     }
 
     private function isTrustedWordPressCompatibilityFile(string $path): bool

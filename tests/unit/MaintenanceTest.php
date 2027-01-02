@@ -2237,18 +2237,24 @@ final class MaintenanceTest extends TestCase
         }
         $memory = (string) ini_get('memory_limit');
         ini_set('memory_limit', '1G');
-        $manager = new DatabaseBackupManager($wpdb, $storage);
-        $id = (string) $manager->startProgressiveBackup(['wp_options', 'wp_posts'], 0, false, true)['backup_id'];
-        do {
-            $state = $manager->runProgressiveBackupBatch($id, 1000, 8);
-        } while (($state['status'] ?? '') === 'running');
+        try {
+            $manager = new DatabaseBackupManager($wpdb, $storage);
+            $id = (string) $manager->startProgressiveBackup(['wp_options', 'wp_posts'], 0, false, true)['backup_id'];
+            do {
+                $state = $manager->runProgressiveBackupBatch($id, 1000, 8);
+            } while (($state['status'] ?? '') === 'running');
 
-        self::assertSame(['completed', 34000], [$state['status'], $state['rows_exported']]);
-        self::assertNotSame([], $manager->siteArchiveIdentity((string) $state['path'], $id));
-        self::assertIsArray($manager->backupById($id, false));
-        $restored = $manager->restore($id, ['wp_options']);
-        self::assertSame([true, 17000], [$restored['ok'], $restored['rows_restored']]);
-        ini_set('memory_limit', $memory);
+            self::assertSame(['completed', 34000], [$state['status'], $state['rows_exported']]);
+            self::assertNotSame([], $manager->siteArchiveIdentity((string) $state['path'], $id));
+            self::assertIsArray($manager->backupById($id, false));
+            $restored = $manager->restore($id, ['wp_options']);
+            self::assertSame([true, 17000], [$restored['ok'], $restored['rows_restored']]);
+        } finally {
+            unset($manager, $wpdb, $state, $restored);
+            gc_collect_cycles();
+            gc_mem_caches();
+            ini_set('memory_limit', $memory);
+        }
     }
 
     public function testBackupThatCouldNeverBeReadAgainIsReportedAsFailed(): void

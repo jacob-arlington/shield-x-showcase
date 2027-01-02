@@ -560,6 +560,7 @@ final class WafFilesWordPressCoverageTest extends TestCase
                 2 => ['a.php.jpg', 'a.phtml.png'],
                 4 => ['filename=x/.htaccess', 'name = web.config ', 'name=.user.ini', 'filename=".htpasswd"'],
                 5 => ['x=auto_prepend_file=a', '"a":"auto_append_file = /a', 'x=AddHandler x-php', 'x=<FilesMatch "a"> SetHandler php', 'x=addtype x-php'],
+                6 => ["filename*=UTF-8''a.pht", 'filename="tool.exe"', 'filename = php.ini'],
             ],
             'SX-WAF-CRS-012' => [
                 0 => ['0=id', 'cmd = whoami', '&pwd=cat /etc/hosts', '?exec=shell_exec', '&shell=powershell'],

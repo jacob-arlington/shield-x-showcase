@@ -20,6 +20,24 @@ final class DatabaseScannerTest extends TestCase
         return array_column((new DatabaseScanner(new DatabaseScannerFakeWpdb(), []))->inspectRepairContent($kind, $row), 'rule_id');
     }
 
+    public function testCommonContentAndMixedInjections(): void
+    {
+        $safe = '<iframe src="https://calendly.com/site"></iframe><link onload="this.onload=null;this.rel=\'stylesheet\'" rel="preload"><script>window.location.href="/thanks";</script>';
+        self::assertSame([], $this->contentRules('posts', $safe));
+        self::assertSame([], $this->contentRules('posts', '<iframe src="https://loom.com/video?width=1" width="600"></iframe>'));
+        $scanner = new DatabaseScanner(new DatabaseScannerFakeWpdb(), [], 'https://example.com:8443/');
+        $frame = ['ID' => 7, 'post_content' => '<iframe src="https://example.com:8443/video"></iframe>'];
+        self::assertSame([], $scanner->inspectRepairContent('posts', $frame));
+        $frame['post_content'] = '<iframe src="https://example.com:8443/caf%C3%A9/video"></iframe>';
+        self::assertSame([], $scanner->inspectRepairContent('posts', $frame));
+        $frame['post_content'] = '<iframe src="https://example.com:8444/video"></iframe>';
+        self::assertNotEmpty($scanner->inspectRepairContent('posts', $frame));
+        self::assertContains('SX-DB-SCRIPT-002', $this->contentRules('posts', $safe . '<iframe src="https://loom.com/video" style="opacity:0"></iframe>'));
+        foreach (['"//external.example"', '"/" + destination', 'target'] as $expression) {
+            self::assertContains('SX-DB-REDIRECT-003', $this->contentRules('posts', $safe . 'window.location=' . $expression . ';'));
+        }
+    }
+
     public function testIssue1231OrdinaryTextIsNotCodeButPayloadsStillAre(): void
     {
         foreach (['We use a Content Management System (CMS) here.', 'Heating system (HVAC) repairs', 'The solar system (all eight planets).',

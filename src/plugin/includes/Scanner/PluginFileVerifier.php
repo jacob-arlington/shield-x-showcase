@@ -552,7 +552,7 @@ final class PluginFileVerifier
         if (!$this->isPluginPath($path)) {
             return '';
         }
-        $plugin = $this->installedPluginForPath($this->pluginPath($path));
+        $plugin = $this->scanPluginForPath($this->pluginPath($path));
         if ($plugin === []) {
             return '';
         }
@@ -852,12 +852,11 @@ final class PluginFileVerifier
         return $this->isOfficialPluginMatch($path, $localHash !== '' ? $localHash : (string) ($file['hash'] ?? ''));
     }
 
-    /** Compare the scanned digest with the installed version's prepared official checksums. */
-    public function reviewChecksum(string $path, string $hash): string
+    /** @return array<string,mixed> */
+    private function scanPluginForPath(string $path): array
     {
-        $path = $this->pluginPath($path);
         if (!preg_match('~^wp-content/plugins/([^/]+)(/|$)~D', $path, $match)) {
-            return 'unexpected';
+            return [];
         }
         if ($this->reviewPlugins === null) {
             $this->reviewPlugins = [];
@@ -866,9 +865,16 @@ final class PluginFileVerifier
                 $this->reviewPlugins[$key] = $this->reviewPlugins[$key] ?? $plugin;
             }
         }
-        $plugin = $this->reviewPlugins[$match[1] . $match[2]] ?? null;
-        if ($plugin === null) {
-            return 'unexpected';
+        return $this->reviewPlugins[$match[1] . $match[2]] ?? [];
+    }
+
+    /** Compare the scanned digest with the installed version's prepared official checksums. */
+    public function reviewChecksum(string $path, string $hash, bool $requireManifest = false): string
+    {
+        $path = $this->pluginPath($path);
+        $plugin = $this->scanPluginForPath($path);
+        if (!$plugin) {
+            return $requireManifest ? 'unverified' : 'unexpected';
         }
         $entry = $this->recordFor((array) ($this->readState()['plugins'] ?? []), $plugin);
         if (($entry['source'] ?? '') !== 'wordpress.org' || ($entry['version'] ?? '') !== $plugin['version']
@@ -885,7 +891,7 @@ final class PluginFileVerifier
         return hash_equals(strtolower($expected), strtolower($hash)) ? 'verified' : 'mismatch';
     }
 
-    public function isOfficialPluginMatch(string $path, string $localHash = '', bool $requireWordPressOrg = false): bool
+    public function isOfficialPluginMatch(string $path, string $localHash = '', bool $requireWordPressOrg = false, bool $scan = false): bool
     {
         $path = $this->sanitizeRelativePath($path);
         $plain = $this->pluginPath($path);
@@ -906,7 +912,7 @@ final class PluginFileVerifier
             return false;
         }
 
-        $plugin = $this->installedPluginForPath($plain);
+        $plugin = $scan ? $this->scanPluginForPath($plain) : $this->installedPluginForPath($plain);
         $slug = (string) ($plugin['slug'] ?? '');
         $version = (string) ($plugin['version'] ?? '');
         if ($slug === '' || $version === '') {
@@ -1330,6 +1336,30 @@ final class PluginFileVerifier
         return $package;
     }
 
+    /** Use the same isolated workspace and extraction limits for both package types.
+     * @return array<string,string>
+     */
+    public function themeHashes(string $slug, string $version, string $url): array
+    {
+        if (!preg_match('/^[a-z0-9_-]+$/D', $slug) || !preg_match('/^[a-zA-Z0-9._+-]+$/D', $version)
+            || $url !== 'https://downloads.wordpress.org/theme/' . $slug . '.' . $version . '.zip') {
+            throw new \InvalidArgumentException('Invalid official theme package.');
+        }
+        $workspace = $this->createTemporaryWorkspace('theme-package');
+        try {
+            $this->downloadArchive($url, $workspace . '/package.zip');
+            $this->makeDirectory($workspace . '/source');
+            $this->extractArchive($workspace . '/package.zip', $workspace . '/source');
+            $root = $workspace . '/source/' . $slug;
+            if (!is_file($root . '/style.css')) {
+                return [];
+            }
+            return $this->buildHashManifest($root, ['install_dir' => $slug], 'wp-content/themes');
+        } finally {
+            $this->removeTemporaryWorkspace($workspace);
+        }
+    }
+
     private function downloadArchive(string $url, string $archive): void
     {
         // Archives are permitted only while they are inside a registered
@@ -1577,7 +1607,7 @@ final class PluginFileVerifier
      * @return array<string,string>
      * @param array<string,mixed> $plugin
      */
-    private function buildHashManifest(string $sourceRoot, array $plugin): array
+    private function buildHashManifest(string $sourceRoot, array $plugin, string $prefix = 'wp-content/plugins'): array
     {
         $hashes = [];
         if (!is_dir($sourceRoot)) {
@@ -1585,9 +1615,7 @@ final class PluginFileVerifier
         }
 
         $installDir = (string) ($plugin['install_dir'] ?? '');
-        $localPrefix = $installDir !== ''
-            ? 'wp-content/plugins/' . trim($installDir, '/')
-            : 'wp-content/plugins';
+        $localPrefix = $installDir !== '' ? $prefix . '/' . trim($installDir, '/') : $prefix;
 
         $iterator = new \RecursiveIteratorIterator(
             new \RecursiveDirectoryIterator($sourceRoot, \FilesystemIterator::SKIP_DOTS),

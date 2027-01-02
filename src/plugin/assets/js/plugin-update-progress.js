@@ -191,11 +191,20 @@
                         return;
                     }
                     if (++index === plugins.length) {
-                        if (failures.childElementCount) {
-                            close.textContent = config.dismiss;
+                        close.textContent = config.dismiss;
+                        if (failures.childElementCount || !config.dashboardUrl || !config.dashboard) return;
+                        let url;
+                        try {
+                            url = new URL(config.dashboardUrl, window.location.href);
+                        } catch {
                             return;
                         }
-                        window.location.reload();
+                        if (url.origin !== window.location.origin || !/^https?:$/.test(url.protocol)) return;
+                        const dashboard = element(actions, 'a', config.dashboard);
+                        dashboard.className = 'button button-primary';
+                        dashboard.href = url.href;
+                        close.hidden = true;
+                        dashboard.focus();
                         return;
                     }
                     selectPlugin();
